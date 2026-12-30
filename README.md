@@ -2,7 +2,9 @@
 
 Native Linux Wayland + GPU desktop client and agent mission control for [Rex](https://www.superlogical.com/rex), written in [Blood](https://github.com/anomalyco/blood/tree/dev).
 
-![Vein launch tour](docs/demos/vein-demo.gif)
+![Vein product tour](docs/demos/vein-demo.webp)
+
+[Watch full 1080p 30fps demo with sound (`vein-demo.mp4`, 3.4 MB)](docs/demos/vein-demo.mp4)
 
 ---
 
