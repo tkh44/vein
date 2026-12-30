@@ -8,5 +8,4 @@ Package {
     deps: [Dep { name: "ui.tokens" }]
     caps: []
     test_caps: [.Env]
-    unloaded: ["pkg/vt/roundtrip_tests.blood"]
 }

@@ -28,6 +28,8 @@ static void ui_measure_forget_text(const UiText *t);
 
 #if UI_LINUX_HAS_WGPU
 UI_LINUX_DEP_LIB("wgpu_native");
+#include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -35,6 +37,7 @@ UI_LINUX_DEP_LIB("wgpu_native");
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include <webgpu/webgpu.h>
 #include <webgpu/wgpu.h>
 
@@ -1733,8 +1736,14 @@ static size_t zlib_deflate_fixed(const uint8_t *src, size_t n, uint8_t *out, siz
     return total + 4u;
 }
 
+static _Atomic uint64_t g_png_tmp_seq = 0uLL;
+
 static bool write_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h) {
-    if (!path || !rgba || w == 0u || h == 0u || (size_t)w > (SIZE_MAX - 1u) / 4u) return false;
+    if (!path || path[0] == '\0' || !rgba || w == 0u || h == 0u || (size_t)w > (SIZE_MAX - 1u) / 4u) return false;
+    const char *slash = strrchr(path, '/');
+    const char *base = slash ? slash + 1u : path;
+    if (base[0] == '\0' || strcmp(base, ".") == 0 || strcmp(base, "..") == 0) return false;
+    size_t dlen = slash ? (size_t)(slash - path + 1) : 0u;
     size_t bpr = (size_t)w * 4u;
     size_t row = bpr + 1u;
     if ((size_t)h > SIZE_MAX / row) return false;
@@ -1777,20 +1786,53 @@ static bool write_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_
         o += 4u;
     }
     free(raw);
-    FILE *fp = fopen(path, "wb");
-    bool ok = fp != NULL;
-    if (ok) {
-        static const uint8_t sig[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n' };
-        uint8_t ihdr[13];
-        put_be32(ihdr, w);
-        put_be32(ihdr + 4, h);
-        ihdr[8] = 8; ihdr[9] = 6; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
-        static const uint8_t srgb_intent[1] = { 0 }; // Perceptual sRGB
-        ok = fwrite(sig, 1, 8, fp) == 8 && write_chunk(fp, "IHDR", ihdr, 13) &&
-             write_chunk(fp, "sRGB", srgb_intent, 1) &&
-             write_chunk(fp, "IDAT", z, (uint32_t)o) && write_chunk(fp, "IEND", NULL, 0);
-        ok = fclose(fp) == 0 && ok;
+    size_t tmp_cap = dlen + 96u;
+    char *tmp = malloc(tmp_cap);
+    if (!tmp) { free(z); return false; }
+    int fd = -1;
+    struct timespec ts = { 0, 0 };
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    for (uint32_t attempt = 0u; attempt < 32u; attempt++) {
+        uint64_t seq = atomic_fetch_add_explicit(&g_png_tmp_seq, 1uLL, memory_order_relaxed) + 1uLL;
+        int n = snprintf(
+            tmp, tmp_cap, "%.*s.vein-png-%lx-%llx-%llx.tmp",
+            (int)dlen, path,
+            (unsigned long)getpid(),
+            (unsigned long long)((uint64_t)ts.tv_nsec ^ ((uint64_t)ts.tv_sec << 32)),
+            (unsigned long long)seq
+        );
+        if (n <= 0 || (size_t)n >= tmp_cap) break;
+        fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) break;
+        if (errno != EEXIST) break;
     }
+    if (fd < 0) {
+        free(tmp);
+        free(z);
+        return false;
+    }
+    FILE *fp = fdopen(fd, "wb");
+    if (!fp) {
+        close(fd);
+        unlink(tmp);
+        free(tmp);
+        free(z);
+        return false;
+    }
+    static const uint8_t sig[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n' };
+    uint8_t ihdr[13];
+    put_be32(ihdr, w);
+    put_be32(ihdr + 4, h);
+    ihdr[8] = 8; ihdr[9] = 6; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+    static const uint8_t srgb_intent[1] = { 0 }; // Perceptual sRGB
+    bool ok = fwrite(sig, 1, 8, fp) == 8 && write_chunk(fp, "IHDR", ihdr, 13) &&
+              write_chunk(fp, "sRGB", srgb_intent, 1) &&
+              write_chunk(fp, "IDAT", z, (uint32_t)o) && write_chunk(fp, "IEND", NULL, 0);
+    if (ok) ok = fflush(fp) == 0;
+    ok = fclose(fp) == 0 && ok;
+    if (ok && rename(tmp, path) != 0) ok = false;
+    if (!ok) unlink(tmp);
+    free(tmp);
     free(z);
     return ok;
 }

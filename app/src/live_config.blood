@@ -24,6 +24,10 @@ pub const VEIN_FONT_MAX_PT: f32 = 28.0
 pub const VEIN_DIR_MODE_PRIVATE: u32 = 448u32
 pub const VEIN_FILE_MODE_PRIVATE: u32 = 384u32
 
+/// Hard size caps for bounded regular-file reads (refuses symlinks, FIFOs, devices, oversized files).
+pub const VEIN_MAX_CONFIG_BYTES: u64 = 262_144u64
+pub const VEIN_MAX_STATE_BYTES: u64 = 524_288u64
+
 priv const LC_DIR_MODE_0700: u32 = VEIN_DIR_MODE_PRIVATE
 priv const LC_FILE_MODE_0600: u32 = VEIN_FILE_MODE_PRIVATE
 
@@ -691,8 +695,9 @@ pub fn default_vein_state_path() -> str needs { std.sys.Env } {
     "${dir}/state.json"
 }
 
-/// Ensures `dir` exists as a real non-symlink directory (with exact `0700` permissions on POSIX;
-/// skips POSIX `fchmod` on Windows where user profile directories are ACL-protected).
+/// Ensures `dir` exists as a real non-symlink directory owned by the current effective UID
+/// (with exact `0700` permissions on POSIX; skips POSIX `fchmod`/UID checks on Windows where
+/// user profile directories are ACL-protected).
 pub fn ensure_private_dir(dir: str) -> Result<(), str> needs { std.sys.Fs, std.os.Libc } {
     if dir.is_empty() {
         return .Err("empty private directory path")
@@ -704,6 +709,9 @@ pub fn ensure_private_dir(dir: str) -> Result<(), str> needs { std.sys.Fs, std.o
             .Ok(st) => if st.kind is .Dir { return .Ok(()) } else { return .Err("'${dir}' is not a directory") },
             .Err(_) => return .Err("failed to create private dir '${dir}'"),
         }
+    }
+    let .Some(my_uid) = std.os.current_euid() else {
+        return .Err("cannot determine effective uid for private dir '${dir}'")
     }
     let mk_res: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(dir, LC_DIR_MODE_0700)
     if mk_res is .Err(_) {
@@ -725,12 +733,77 @@ pub fn ensure_private_dir(dir: str) -> Result<(), str> needs { std.sys.Fs, std.o
         let _ = try std.sys.Fs.close(move dfd)
         return .Err("'${dir}' is not a directory")
     }
+    let cst_res: Result<std.sys.CStat, std.os.Errno> = try dfd.fstat()
+    let owner_ok: bool = match cst_res {
+        .Ok(cst) => std.sys.stat_uid(cst) == my_uid,
+        .Err(_) => false,
+    }
+    if !owner_ok {
+        let _ = try std.sys.Fs.close(move dfd)
+        return .Err("private dir '${dir}' is not owned by current user")
+    }
     let ch_res: Result<(), std.os.Errno> = try std.os.fchmod(dfd.borrow().raw_fd(), LC_DIR_MODE_0700)
     let _ = try std.sys.Fs.close(move dfd)
     if ch_res is .Err(e) {
         return .Err("failed to chmod 0700 '${dir}' (errno ${e.code})")
     }
     .Ok(())
+}
+
+/// Opens `path` with `O_NONBLOCK | O_NOFOLLOW`, verifies via `fstat` that it is a regular
+/// file (refusing symlinks, FIFOs, sockets, directories, and character devices like `/dev/zero`),
+/// and reads at most `max_bytes` UTF-8 bytes without blocking or unbounded allocation.
+pub fn read_bounded_regular_file(path: str, max_bytes: u64) -> Result<str, str> needs { std.sys.Fs } {
+    if path.is_empty() {
+        return .Err("empty file path")
+    }
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, .ReadNonBlockNoFollow)
+    let .Ok(fd) = move fd_res else {
+        return .Err("failed to open regular file '${path}'")
+    }
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(fd)
+    let .Ok(st) = st_res else {
+        let _ = try std.sys.Fs.close(move fd)
+        return .Err("failed to stat '${path}'")
+    }
+    if !(st.kind is .File) {
+        let _ = try std.sys.Fs.close(move fd)
+        return .Err("'${path}' is not a regular file")
+    }
+    if st.len > max_bytes {
+        let _ = try std.sys.Fs.close(move fd)
+        return .Err("'${path}' exceeds max size (${max_bytes} bytes)")
+    }
+    let init_cap: u64 = if st.len < 4096u64 { st.len } else { 4096u64 }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(init_cap)
+    let read_err: bool = false
+    while buf.len() <= max_bytes {
+        let rem: u64 = (max_bytes - buf.len()) + 1u64
+        let n_res: Result<u64, std.sys.IoError> = try std.sys.Fs.read_some_max(fd, mut buf, rem)
+        match n_res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+            }
+            .Err(_) => {
+                read_err = true
+                break
+            }
+        }
+    }
+    let _ = try std.sys.Fs.close(move fd)
+    if read_err {
+        return .Err("failed to read '${path}'")
+    }
+    if buf.len() > max_bytes {
+        return .Err("'${path}' exceeds max size (${max_bytes} bytes)")
+    }
+    let s_res: Result<str, std.Malformed> = try buf.to_str()
+    match s_res {
+        .Ok(s) => .Ok(s),
+        .Err(_) => .Err("'${path}' is not valid UTF-8"),
+    }
 }
 
 priv fn lc_ensure_parent_dir(path: str) needs { std.sys.Fs } {
@@ -827,14 +900,12 @@ pub fn VeinLiveConfig.reload_now(mut lc: VeinLiveConfig) -> bool needs { std.sys
     lc.last_mtime_ns = st.modified.ns
     lc.last_size = st.len
 
-    let raw_opt: Option<str> = try {
-        .Some(std.sys.Fs.read_text(lc.path)?)
-    } catch {
-        _ => .None,
-    }
-    let .Some(text) = raw_opt else {
-        lc.last_error = .Some("failed to read ${lc.path}")
-        return false
+    let text: str = match read_bounded_regular_file(lc.path, VEIN_MAX_CONFIG_BYTES) {
+        .Ok(s) => s,
+        .Err(err) => {
+            lc.last_error = .Some(err)
+            return false
+        }
     }
 
     match lc_apply_full_json(VeinThemeConfig.defaults(), "vein-obsidian", true, true, text, false) {
@@ -1084,15 +1155,11 @@ pub fn VeinSavedState.save(st: VeinSavedState) -> Result<(), str> needs { std.sy
     st.save_to(path)
 }
 
-/// Loads saved state from `path` without removing it, returning `.None` if absent or unreadable.
+/// Loads saved state from `path` without removing it, returning `.None` if absent,
+/// non-regular (symlink/FIFO/device), oversized (`> 512 KiB`), or malformed.
 pub fn VeinSavedState.load_from(path: str) -> Option<VeinSavedState> needs { std.sys.Fs } {
     if path.is_empty() { return .None }
-    let raw_opt: Option<str> = try {
-        .Some(std.sys.Fs.read_text(path)?)
-    } catch {
-        _ => .None,
-    }
-    let .Some(text) = raw_opt else { return .None }
+    let .Ok(text) = read_bounded_regular_file(path, VEIN_MAX_STATE_BYTES) else { return .None }
     VeinSavedState.from_json(text)
 }
 
@@ -1249,4 +1316,78 @@ test "VeinThemeConfig.terminal_theme uses high-contrast 78% selection tint" {
     let tt: ui.terminal.Theme = obs.terminal_theme()
     assert tt.selection_bg.r >= 165u8 && tt.selection_bg.r <= 180u8
     assert tt.selection_bg.r > tt.bg.r + 140u8
+}
+
+test "read_bounded_regular_file enforces size cap and rejects missing, symlinks, dirs, and /dev/zero" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let dir: str = "/tmp/vein-bounded-read-test-${std.os.current_pid()}"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        defer {
+            let _ = try std.sys.Fs.remove_tree(dir)
+        }
+
+        // Missing file -> Err.
+        assert read_bounded_regular_file("${dir}/missing.json", 64u64) is .Err(_)
+        assert read_bounded_regular_file("", 64u64) is .Err(_)
+
+        // Directory -> Err (not a regular file).
+        assert read_bounded_regular_file(dir, 64u64) is .Err(_)
+
+        // Regular file at exact boundary succeeds; 1 byte over fails.
+        let exact_path: str = "${dir}/exact.txt"
+        let _ = try std.sys.Fs.write(exact_path, std.bytes.of_str("0123456789"))
+        let .Ok(s_ok) = read_bounded_regular_file(exact_path, 10u64) else { assert false; return }
+        assert s_ok == "0123456789"
+        assert read_bounded_regular_file(exact_path, 9u64) is .Err(_)
+
+        // Symlink to a valid regular file -> Err (O_NOFOLLOW).
+        let link_path: str = "${dir}/link.txt"
+        let _ = try std.os.symlink(exact_path, link_path)
+        assert read_bounded_regular_file(link_path, 64u64) is .Err(_)
+
+        // Non-regular infinite character device `/dev/zero` -> Err immediately (no hang/OOM).
+        if !(std.os.target() is .Windows) {
+            assert read_bounded_regular_file("/dev/zero", 64u64) is .Err(_)
+        }
+    }
+}
+
+test "ensure_private_dir enforces ownership, non-symlink, directory kind, and 0700 mode" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let dir: str = "/tmp/vein-privdir-test-${std.os.current_pid()}"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        defer {
+            let _ = try std.sys.Fs.remove_tree(dir)
+        }
+
+        // Empty path rejected.
+        assert ensure_private_dir("") is .Err(_)
+
+        // Regular file rejected.
+        let fpath: str = "${dir}/not-a-dir"
+        let _ = try std.sys.Fs.write(fpath, std.bytes.of_str("hi"))
+        assert ensure_private_dir(fpath) is .Err(_)
+
+        // Symlink to directory rejected.
+        let real_sub: str = "${dir}/real-sub"
+        let link_sub: str = "${dir}/link-sub"
+        let _ = try std.sys.Fs.make_dir_all(real_sub)
+        let _ = try std.os.symlink(real_sub, link_sub)
+        assert ensure_private_dir(link_sub) is .Err(_)
+
+        // Owned directory succeeds and is tightened to 0700.
+        let owned_dir: str = "${dir}/owned"
+        let .Ok(_) = ensure_private_dir(owned_dir) else { assert false; return }
+        let .Ok(st) = (try std.sys.Fs.stat(owned_dir)) else { assert false; return }
+        assert (st.mode & 0o777u16) == 0o700u16
+
+        // Directory owned by another user (e.g. `/` owned by root when running non-root) rejected.
+        if !(std.os.target() is .Windows) {
+            if std.os.current_euid() is .Some(uid) && uid != 0u32 {
+                assert ensure_private_dir("/") is .Err(_)
+            }
+        }
+    }
 }

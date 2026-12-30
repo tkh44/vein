@@ -24,8 +24,8 @@ pub fn normalize_rex_server_path(raw: str) -> str {
 
 /// Resolve the local Rex server socket path across Linux, macOS, and Windows:
 /// - Always honors `$REX_SERVER` (stripping leading `unix://` / `unix:`).
-/// - macOS: checks `$HOME/Library/Application Support/rex/server.sock`, `$TMPDIR/rex/server.sock`,
-///   then `$XDG_RUNTIME_DIR/rex/server.sock`.
+/// - macOS: checks `$HOME/Library/Application Support/rex/server.sock`, then
+///   `$XDG_RUNTIME_DIR/rex/server.sock` (never predictable paths in world-writable `/tmp`).
 /// - Windows: returns `$REX_SERVER` (or `""` until Named Pipe transport is wired).
 /// - Linux: `$XDG_RUNTIME_DIR/rex/server.sock`, falling back to `/run/user/<uid>/rex/server.sock`.
 pub fn default_rex_socket_path() -> str needs { std.sys.Env, std.os.Libc } {
@@ -47,26 +47,13 @@ pub fn default_rex_socket_path() -> str needs { std.sys.Env, std.os.Libc } {
                     return home_sock
                 }
             }
-            if std.sys.Env.var("TMPDIR") is .Some(tmpd) && !tmpd.is_empty() {
-                let raw: Vec<u8> = std.bytes.of_str(tmpd)
-                let end: u64 = raw.len()
-                while end > 1u64 && raw[end - 1u64] == '/' {
-                    end -= 1u64
-                }
-                let clean_tmp: str = std.text.from_utf8_slice(raw.view_of()[0u64..end]) catch { _ => tmpd }
-                let tmp_sock: str = "${clean_tmp}/rex/server.sock"
-                if (std.os.exists(tmp_sock) catch { _ => false }) {
-                    return tmp_sock
-                }
-            }
             if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(dir) && !dir.is_empty() {
                 return "${dir}/rex/server.sock"
             }
             if !home_sock.is_empty() {
                 return home_sock
             }
-            let uid: u32 = std.os.current_euid() ?? 0u32
-            return "/tmp/rex-${uid}/server.sock"
+            return ""
         }
         _ => {
             if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(dir) && !dir.is_empty() {
@@ -78,53 +65,126 @@ pub fn default_rex_socket_path() -> str needs { std.sys.Env, std.os.Libc } {
     }
 }
 
-priv fn random_nonce16() -> [u8; 16] needs { std.sys.Random } {
-    let raw: Vec<u8> = std.sys.Random.bytes(16u64) catch { _ => [] }
-    if raw.len() >= 16u64 {
-        return [
-            raw[0u64], raw[1u64], raw[2u64], raw[3u64],
-            raw[4u64], raw[5u64], raw[6u64], raw[7u64],
-            raw[8u64], raw[9u64], raw[10u64], raw[11u64],
-            raw[12u64], raw[13u64], raw[14u64], raw[15u64],
-        ]
+priv fn random_nonce16() -> Result<[u8; 16], str> needs { std.sys.Random } {
+    let raw: Vec<u8> = std.sys.Random.bytes(16u64) catch {
+        _ => return .Err("CSPRNG failed generating WebSocket nonce")
     }
-    [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+    if raw.len() < 16u64 {
+        return .Err("CSPRNG returned short WebSocket nonce")
+    }
+    .Ok([
+        raw[0u64], raw[1u64], raw[2u64], raw[3u64],
+        raw[4u64], raw[5u64], raw[6u64], raw[7u64],
+        raw[8u64], raw[9u64], raw[10u64], raw[11u64],
+        raw[12u64], raw[13u64], raw[14u64], raw[15u64],
+    ])
 }
 
-priv fn random_mask4() -> [u8; 4] needs { std.sys.Random } {
-    let raw: Vec<u8> = std.sys.Random.bytes(4u64) catch { _ => [] }
-    if raw.len() >= 4u64 {
-        return [raw[0u64], raw[1u64], raw[2u64], raw[3u64]]
+priv fn verify_socket_parent_private(socket_path: str) -> Result<(), str> needs { std.os.Libc } {
+    if std.os.target() is .Windows {
+        return .Ok(())
     }
-    [0x37u8, 0xfau8, 0x21u8, 0x3du8]
+    let parent: str = std.path.parent(socket_path) catch { _ => return .Err("invalid socket path") }
+    if parent.is_empty() {
+        return .Err("socket path missing parent directory")
+    }
+    let st: std.sys.CStat = std.os.lstat(parent) catch {
+        e => return .Err("cannot lstat socket parent '${parent}' (errno ${e.code})")
+    }
+    let lay: std.sys.StatLayout = std.sys.stat_layout()
+    let raw_mode: u64 = (st.words[lay.mode_at].to_u64() >> lay.mode_shift.to_u64()) & 0o177777u64
+    let ftype: u64 = raw_mode & 0o170000u64
+    if ftype != 0o040000u64 {
+        return .Err("socket parent '${parent}' is not a real directory")
+    }
+    let perm: u64 = raw_mode & 0o7777u64
+    let dir_uid: u32 = ((st.words[lay.uid_at].to_u64() >> lay.uid_shift) & 0xffff_ffffu64).to_u32()
+    let .Some(my_uid) = std.os.current_euid() else {
+        return .Err("effective UID unavailable")
+    }
+    if dir_uid != my_uid {
+        return .Err("socket parent '${parent}' is owned by uid ${dir_uid}, expected ${my_uid}")
+    }
+    if (perm & 0o022u64) != 0u64 {
+        return .Err("socket parent '${parent}' is group/world writable (mode ${perm})")
+    }
+    .Ok(())
 }
 
-/// Non-blocking Unix socket paired with an `http.WsClient` state machine and reusable 64 KiB read buffer.
+/// Non-blocking Unix socket paired with an `http.WsClient` state machine and cached CSPRNG mask entropy.
 pub struct RexWs {
     pub raw_fd: i32,
     pub client: http.WsClient,
-    pub rx_buf: Vec<u8>,
+    pub mask_buf: Vec<u8>,
+    pub mask_pos: u64,
     pub eof: bool,
     pub err: Option<str>,
+}
+
+priv fn RexWs.next_mask4(mut ws: RexWs) -> Result<[u8; 4], str> needs { std.sys.Random } {
+    if ws.mask_pos + 4u64 > ws.mask_buf.len() {
+        let raw: Vec<u8> = std.sys.Random.bytes(64u64) catch {
+            _ => return .Err("CSPRNG failed generating WebSocket mask batch")
+        }
+        if raw.len() < 4u64 {
+            return .Err("CSPRNG returned short WebSocket mask batch")
+        }
+        ws.mask_buf = move raw
+        ws.mask_pos = 0u64
+    }
+    let pos: u64 = ws.mask_pos
+    ws.mask_pos = pos + 4u64
+    .Ok([
+        ws.mask_buf[pos],
+        ws.mask_buf[pos + 1u64],
+        ws.mask_buf[pos + 2u64],
+        ws.mask_buf[pos + 3u64],
+    ])
 }
 
 pub fn RexWs.connect(socket_path: str, target: str, protocol: str) -> Result<RexWs, str>
     needs { std.os.Libc, std.sys.Random }
 {
+    if socket_path.is_empty() {
+        return .Err("Rex socket path is empty")
+    }
+    if verify_socket_parent_private(socket_path) is .Err(pe) {
+        return .Err(pe)
+    }
     let fd_res: Result<std.os.Fd, std.os.Errno> = try std.os.unix_connect_nonblocking(socket_path)
     let fd: std.os.Fd = match move fd_res {
         .Ok(f) => move f,
         .Err(e) => return .Err("unix connect ${socket_path} failed (errno ${e.code})"),
+    }
+    // Verify peer UID on Unix domain sockets so another local user cannot impersonate Rex.
+    if !(std.os.target() is .Windows) {
+        let my_uid_opt: Option<u32> = std.os.current_euid()
+        let peer_res: Result<std.os.UnixPeer, std.os.Errno> = try std.os.unix_peer(fd)
+        let peer_ok: bool = match (my_uid_opt, peer_res) {
+            (.Some(my_uid), .Ok(peer)) => peer.uid() == my_uid,
+            (_, .Err(e)) => e.code == std.os.ENOTCONN || e.code == std.os.EINPROGRESS,
+            _ => false,
+        }
+        if !peer_ok {
+            std.os.close_quiet(move fd)
+            return .Err("socket peer UID mismatch on ${socket_path}")
+        }
     }
     let nb_res: Result<(), std.os.Errno> = try std.os.set_nonblocking(fd)
     if nb_res is .Err(e) {
         std.os.close_quiet(move fd)
         return .Err("set_nonblocking failed (errno ${e.code})")
     }
-    let nonce: [u8; 16] = random_nonce16()
+    let nonce: [u8; 16] = match random_nonce16() {
+        .Ok(n) => n,
+        .Err(e) => {
+            std.os.close_quiet(move fd)
+            return .Err(e)
+        }
+    }
     let cfg: http.WsClientConfig = http.WsClientConfig {
-        max_frame_bytes: 16_777_216u64,
-        max_message_bytes: 33_554_432u64,
+        max_frame_bytes: 8_388_608u64,
+        max_message_bytes: 8_388_608u64,
         max_header_bytes: 16_384u64,
         auto_pong: true,
     }
@@ -141,7 +201,8 @@ pub fn RexWs.connect(socket_path: str, target: str, protocol: str) -> Result<Rex
     let ws: RexWs = RexWs {
         raw_fd,
         client: move client,
-        rx_buf: Vec.filled<u8>(WS_RX_BUF_CAP, 0u8),
+        mask_buf: [],
+        mask_pos: 0u64,
         eof: false,
         err: .None,
     }
@@ -202,7 +263,13 @@ pub fn RexWs.send_text(mut ws: RexWs, text: str) -> bool needs { std.os.Libc, st
             return false
         }
     }
-    let mask: [u8; 4] = random_mask4()
+    let mask: [u8; 4] = match ws.next_mask4() {
+        .Ok(m) => m,
+        .Err(e) => {
+            ws.err = .Some(e)
+            return false
+        }
+    }
     let ok: bool = try {
         ws.client.send_text(text, mask)?
         true
@@ -228,7 +295,13 @@ pub fn RexWs.send_binary(mut ws: RexWs, data: [u8]) -> bool needs { std.os.Libc,
             return false
         }
     }
-    let mask: [u8; 4] = random_mask4()
+    let mask: [u8; 4] = match ws.next_mask4() {
+        .Ok(m) => m,
+        .Err(e) => {
+            ws.err = .Some(e)
+            return false
+        }
+    }
     let ok: bool = try {
         ws.client.send_binary(data, mask)?
         true
@@ -244,24 +317,22 @@ pub fn RexWs.send_binary(mut ws: RexWs, data: [u8]) -> bool needs { std.os.Libc,
     ok
 }
 
-/// Drains available socket reads until `EAGAIN` (capped at `WS_MAX_READ_ITERS`) using the
-/// persistent 64 KiB `rx_buf` (zero heap allocation per tick) and pushes decoded `http.WsEvent`s.
-pub fn RexWs.poll(mut ws: RexWs, mut events: Vec<http.WsEvent>) -> bool
+/// Drains available socket reads until `EAGAIN` (capped at `WS_MAX_READ_ITERS`) into a caller-supplied
+/// shared read buffer (zero per-socket buffer allocation) and pushes decoded `http.WsEvent`s.
+pub fn RexWs.poll_into(mut ws: RexWs, mut events: Vec<http.WsEvent>, mut rx_buf: [u8]) -> bool
     needs { std.os.Libc, std.sys.Random }
 {
-    if ws.raw_fd < 0i32 || ws.eof || ws.err is .Some(_) {
+    if ws.raw_fd < 0i32 || ws.eof || ws.err is .Some(_) || rx_buf.len() == 0u64 {
         return false
     }
     ws.flush_tx()
-    if ws.rx_buf.len() < WS_RX_BUF_CAP {
-        ws.rx_buf = Vec.filled<u8>(WS_RX_BUF_CAP, 0u8)
-    }
+    let cap: u64 = if rx_buf.len() > WS_RX_BUF_CAP { WS_RX_BUF_CAP } else { rx_buf.len() }
     let got_any: bool = false
     let iter: u64 = 0u64
     while iter < WS_MAX_READ_ITERS {
         iter += 1u64
         let n: i64 = try {
-            std.os.Libc.read(ws.raw_fd, mut ws.rx_buf.items.slice_mut(0u64, WS_RX_BUF_CAP))?
+            std.os.Libc.read(ws.raw_fd, mut rx_buf[0u64..cap])?
         } catch {
             e => {
                 if e.code == std.os.EINTR {
@@ -286,7 +357,7 @@ pub fn RexWs.poll(mut ws: RexWs, mut events: Vec<http.WsEvent>) -> bool
         got_any = true
         let n_u64: u64 = n.to_u64()
         let recv_err: Option<str> = try {
-            ws.client.receive(ws.rx_buf.view_of()[0u64..n_u64], mut events)?
+            ws.client.receive(rx_buf[0u64..n_u64], mut events)?
             .None
         } catch {
             e => .Some("ws receive: ${e}")
@@ -294,7 +365,15 @@ pub fn RexWs.poll(mut ws: RexWs, mut events: Vec<http.WsEvent>) -> bool
         // Always encode & flush pending RFC 6455 Pong/Close replies BEFORE setting `ws.err`,
         // so protocol-error Close frames are actually transmitted to the peer.
         while ws.client.has_pending_reply() {
-            let mask: [u8; 4] = random_mask4()
+            let mask: [u8; 4] = match ws.next_mask4() {
+                .Ok(m) => m,
+                .Err(e) => {
+                    if recv_err is .None {
+                        recv_err = .Some(e)
+                    }
+                    break
+                }
+            }
             if !ws.client.encode_next_reply(mask) {
                 break
             }
@@ -309,6 +388,14 @@ pub fn RexWs.poll(mut ws: RexWs, mut events: Vec<http.WsEvent>) -> bool
         }
     }
     got_any
+}
+
+/// Convenience wrapper for standalone callers (e.g. `vein_cli.blood`); `RexClient` uses `poll_into` with one shared 64 KiB buffer.
+pub fn RexWs.poll(mut ws: RexWs, mut events: Vec<http.WsEvent>) -> bool
+    needs { std.os.Libc, std.sys.Random }
+{
+    let tmp: Vec<u8> = Vec.filled<u8>(WS_RX_BUF_CAP, 0u8)
+    ws.poll_into(mut events, mut tmp.items.slice_mut(0u64, WS_RX_BUF_CAP))
 }
 
 pub fn RexWs.close(mut ws: RexWs) needs { std.os.Libc } {

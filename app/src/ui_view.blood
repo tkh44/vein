@@ -1363,19 +1363,22 @@ priv fn draw_icon_down_arrow(ink: ui.Color, mut v: ui.View<VeinMsg>) {
     v.decorative()
 }
 
-/// Aggregates 24-bucket `rx_spark` telemetry + semantic agent states across all panes in a session.
-priv fn aggregate_session_ghost(rc: RexClient, session_id: str) -> (Vec<u32>, u32, bool, bool, bool) {
-    let buckets: Vec<u32> = Vec.filled<u32>(24u64, 0u32)
+/// Aggregates 24-bucket `rx_spark` telemetry + semantic agent states + attention count across a session (zero heap allocs).
+priv fn aggregate_session_ghost(rc: RexClient, session_id: str) -> ([u32; 24], u32, bool, bool, bool, u64) {
+    let buckets: [u32; 24] = [0u32; 24]
     let any_working: bool = false
     let any_blocked: bool = false
     let any_done: bool = false
+    let attn_count: u64 = 0u64
     for i in 0u64..rc.block_meta.len() {
         let bm = rc.block_meta[i]
         if bm.session_id != session_id { continue }
         let st: str = bm.agent_state
         if st == "working" { any_working = true }
-        else if st == "blocked" || st == "error" { any_blocked = true }
-        else if st == "done" { any_done = true }
+        else if st == "blocked" || st == "error" {
+            any_blocked = true
+            attn_count += 1u64
+        } else if st == "done" { any_done = true }
         if rc.find_pane_idx(bm.block_id) is .Some(pi) {
             let sp = rc.panes[pi].rx_spark.view_of()
             let lim: u64 = if sp.len() < 24u64 { sp.len() } else { 24u64 }
@@ -1389,12 +1392,12 @@ priv fn aggregate_session_ghost(rc: RexClient, session_id: str) -> (Vec<u32>, u3
     for b in 0u64..24u64 {
         if buckets[b] > max_spark { max_spark = buckets[b] }
     }
-    (buckets, max_spark, any_working, any_blocked, any_done)
+    (buckets, max_spark, any_working, any_blocked, any_done, attn_count)
 }
 
-/// Aggregates 24-bucket `rx_spark` telemetry + semantic agent states across all panes in a window.
-priv fn aggregate_window_ghost(rc: RexClient, w: RexWindowView) -> (Vec<u32>, u32, bool, bool, bool) {
-    let buckets: Vec<u32> = Vec.filled<u32>(24u64, 0u32)
+/// Aggregates 24-bucket `rx_spark` telemetry + semantic agent states across all panes in a window (zero heap allocs).
+priv fn aggregate_window_ghost(rc: RexClient, w: RexWindowView) -> ([u32; 24], u32, bool, bool, bool) {
+    let buckets: [u32; 24] = [0u32; 24]
     let any_working: bool = false
     let any_blocked: bool = false
     let any_done: bool = false
@@ -1425,19 +1428,16 @@ priv fn ghost_activity_rgb(_any_working: bool, _any_blocked: bool, _any_done: bo
     t.accent_rgb
 }
 
-/// Smooth Catmull-Rom cubic spline interpolation over control points `pts` at `u in [0, 1]`.
-priv fn eval_catmull_rom(pts: [f32], u: f32) -> f32 {
-    let n: u64 = pts.len()
-    if n == 0u64 { return 0.0 }
-    if n == 1u64 { return pts[0u64] }
+/// Smooth Catmull-Rom cubic spline interpolation over 24 stack control points at `u in [0, 1]`.
+priv fn eval_catmull_rom_24(pts: [f32; 24], u: f32) -> f32 {
     let uc: f32 = if u < 0.0 { 0.0 } else if u > 1.0 { 1.0 } else { u }
-    let scaled: f32 = uc * (n - 1u64).to_f32()
+    let scaled: f32 = uc * 23.0
     let raw_i1: u64 = scaled.to_u64()
-    let i1: u64 = if raw_i1 + 1u64 >= n { n - 2u64 } else { raw_i1 }
+    let i1: u64 = if raw_i1 >= 23u64 { 22u64 } else { raw_i1 }
     let frac: f32 = scaled - i1.to_f32()
     let i0: u64 = if i1 > 0u64 { i1 - 1u64 } else { 0u64 }
     let i2: u64 = i1 + 1u64
-    let i3: u64 = if i1 + 2u64 < n { i1 + 2u64 } else { n - 1u64 }
+    let i3: u64 = if i1 + 2u64 < 24u64 { i1 + 2u64 } else { 23u64 }
     let p0: f32 = pts[i0]
     let p1: f32 = pts[i1]
     let p2: f32 = pts[i2]
@@ -1453,20 +1453,20 @@ priv fn eval_catmull_rom(pts: [f32], u: f32) -> f32 {
     if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
 }
 
-priv fn normalize_spark_ctrl(buckets: [u32], max_spark: u32) -> Vec<f32> {
+priv fn normalize_spark_ctrl_arr(buckets: [u32; 24], max_spark: u32) -> [f32; 24] {
+    if max_spark == 0u32 {
+        return [0.0; 24]
+    }
     let denom: f32 = if max_spark > 96u32 { max_spark.to_f32() } else { 96.0 }
-    let raw: Vec<f32> = Vec.filled<f32>(24u64, 0.0)
-    if max_spark > 0u32 {
-        let lim: u64 = if buckets.len() < 24u64 { buckets.len() } else { 24u64 }
-        for i in 0u64..lim {
-            let val: u32 = buckets[i]
-            if val > 0u32 {
-                let r: f32 = std.f32.sqrt(val.to_f32() / denom)
-                raw[i] = if r > 1.0 { 1.0 } else { r }
-            }
+    let raw: [f32; 24] = [0.0; 24]
+    for i in 0u64..24u64 {
+        let val: u32 = buckets[i]
+        if val > 0u32 {
+            let r: f32 = std.f32.sqrt(val.to_f32() / denom)
+            raw[i] = if r > 1.0 { 1.0 } else { r }
         }
     }
-    let out: Vec<f32> = Vec.filled<f32>(24u64, 0.0)
+    let out: [f32; 24] = [0.0; 24]
     for i in 0u64..24u64 {
         let pv: f32 = if i > 0u64 { raw[i - 1u64] } else { raw[0u64] }
         let cv: f32 = raw[i]
@@ -1476,11 +1476,11 @@ priv fn normalize_spark_ctrl(buckets: [u32], max_spark: u32) -> Vec<f32> {
     out
 }
 
-/// Dual-layer Catmull-Rom Liquid Glass Activity Waveform rendered behind active/blocked sidebar rows.
-/// Draws nothing when completely idle (`!is_active && max_spark == 0`), never intercepts clicks.
+/// Dual-layer Catmull-Rom Liquid Glass Activity Waveform rendered behind active sidebar rows.
+/// Unified 36-sample zero-alloc stack pass with angle-addition trig recurrence; draws nothing when idle.
 priv fn draw_ghost_activity_bg(
     key: str,
-    buckets: [u32],
+    buckets: [u32; 24],
     max_spark: u32,
     is_active: bool,
     rgb: u32,
@@ -1497,33 +1497,78 @@ priv fn draw_ghost_activity_bg(
         return
     }
 
-    let ctrl: Vec<f32> = normalize_spark_ctrl(buckets, max_spark)
+    let has_real: bool = max_spark > 0u32
+    let ctrl: [f32; 24] = normalize_spark_ctrl_arr(buckets, max_spark)
     let base_y: f32 = h_pt - 0.8
     let max_amp: f32 = h_pt * 0.64
     let t_anim: f32 = (ghost_phase.to_f32() * 0.08) + phase_offset
-    let has_real: bool = max_spark > 0u32
     let span_x: f32 = w_pt - 8.0
 
-    // Sample 60 points for back & front Gouraud liquid fills (59 segs * 2 = 118 <= CTX_TRIS 128)
-    // and 72 points for the 2-pass front specular meniscus (71 * 2 = 142 <= CTX_STROKES 256).
-    let n_fill: u64 = 60u64
-    let n_crest: u64 = 72u64
-    let back_ys: Vec<f32> = Vec.filled<f32>(n_fill, base_y)
-    let front_ys: Vec<f32> = Vec.filled<f32>(n_fill, base_y)
-    let crest_ys: Vec<f32> = Vec.filled<f32>(n_crest, base_y)
-    let crest_amps: Vec<f32> = Vec.filled<f32>(n_crest, 0.0)
+    // Unified 36-sample stack pass (35 segs * 2 = 70 tris <= CTX_TRIS 128; 35 * 2 = 70 strokes <= CTX_STROKES 256).
+    let n_pts: u64 = 36u64
+    let inv_n: f32 = 1.0 / 35.0
+    let back_ys: [f32; 36] = [base_y; 36]
+    let front_ys: [f32; 36] = [base_y; 36]
+    let front_amps: [f32; 36] = [0.0; 36]
 
+    // Angle-addition trig recurrence for all 4 harmonics (1 sin/cos setup per harmonic, 0 sin() inside loop).
     let bt: f32 = t_anim * 0.62 + 1.85
-    for i in 0u64..n_fill {
-        let u: f32 = i.to_f32() / (n_fill - 1u64).to_f32()
-        let sp_f: f32 = eval_catmull_rom(ctrl.view_of(), u)
-        let sp_b: f32 = eval_catmull_rom(ctrl.view_of(), if u > 0.05 { u - 0.05 } else { 0.0 })
-        let env: f32 = if u < 0.08 { u / 0.08 } else { 1.0 }
+    let s_b1: f32 = 0.0
+    let c_b1: f32 = 1.0
+    let sd_b1: f32 = 0.0
+    let cd_b1: f32 = 1.0
+    let s_b2: f32 = 0.0
+    let c_b2: f32 = 1.0
+    let sd_b2: f32 = 0.0
+    let cd_b2: f32 = 1.0
+    let s_f1: f32 = 0.0
+    let c_f1: f32 = 1.0
+    let sd_f1: f32 = 0.0
+    let cd_f1: f32 = 1.0
+    let s_f2: f32 = 0.0
+    let c_f2: f32 = 1.0
+    let sd_f2: f32 = 0.0
+    let cd_f2: f32 = 1.0
+    if is_active {
+        let a_b1: f32 = -bt * 1.15
+        let d_b1: f32 = 4.2 * inv_n
+        s_b1 = std.f32.sin(a_b1)
+        c_b1 = std.f32.cos(a_b1)
+        sd_b1 = std.f32.sin(d_b1)
+        cd_b1 = std.f32.cos(d_b1)
+
+        let a_b2: f32 = bt * 0.85 + 0.7
+        let d_b2: f32 = 7.5 * inv_n
+        s_b2 = std.f32.sin(a_b2)
+        c_b2 = std.f32.cos(a_b2)
+        sd_b2 = std.f32.sin(d_b2)
+        cd_b2 = std.f32.cos(d_b2)
+
+        let a_f1: f32 = -t_anim * 1.5
+        let d_f1: f32 = (3.2 * 3.14159265) * inv_n
+        s_f1 = std.f32.sin(a_f1)
+        c_f1 = std.f32.cos(a_f1)
+        sd_f1 = std.f32.sin(d_f1)
+        cd_f1 = std.f32.cos(d_f1)
+
+        let a_f2: f32 = t_anim * 2.2
+        let d_f2: f32 = (6.4 * 3.14159265) * inv_n
+        s_f2 = std.f32.sin(a_f2)
+        c_f2 = std.f32.cos(a_f2)
+        sd_f2 = std.f32.sin(d_f2)
+        cd_f2 = std.f32.cos(d_f2)
+    }
+
+    for i in 0u64..n_pts {
+        let u: f32 = i.to_f32() * inv_n
+        let sp_f: f32 = if has_real { eval_catmull_rom_24(ctrl, u) } else { 0.0 }
+        let sp_b: f32 = if has_real { eval_catmull_rom_24(ctrl, if u > 0.05 { u - 0.05 } else { 0.0 }) } else { 0.0 }
+        let env: f32 = if u < 0.08 { u * 12.5 } else { 1.0 }
 
         // Back parallax tide (slower, softer organic swell)
         let b_rip: f32 = if is_active {
-            let sw: f32 = 0.5 + 0.5 * std.f32.sin(u * 4.2 - bt * 1.15)
-            let sw2: f32 = 0.5 + 0.5 * std.f32.sin(u * 7.5 + bt * 0.85 + 0.7)
+            let sw: f32 = 0.5 + 0.5 * s_b1
+            let sw2: f32 = 0.5 + 0.5 * s_b2
             0.16 + 0.22 * (0.68 * sw + 0.32 * sw2)
         } else {
             0.0
@@ -1532,36 +1577,32 @@ priv fn draw_ghost_activity_bg(
         let b_amp: f32 = (if b_amp_raw > 1.0 { 1.0 } else { b_amp_raw }) * env
         back_ys[i] = base_y - b_amp * max_amp
 
-        // Front primary liquid tide
+        // Front primary liquid tide + specular crest amplitude
         let f_rip: f32 = if is_active {
-            let r1: f32 = std.f32.sin(u * 3.2 * 3.14159 - t_anim * 1.5)
-            let r2: f32 = 0.45 * std.f32.sin(u * 6.4 * 3.14159 + t_anim * 2.2)
-            let norm_r: f32 = 0.5 + 0.34 * (r1 + r2)
+            let norm_r: f32 = 0.5 + 0.34 * (s_f1 + 0.45 * s_f2)
             0.15 + 0.23 * (if norm_r < 0.0 { 0.0 } else if norm_r > 1.0 { 1.0 } else { norm_r })
         } else {
             0.0
         }
         let f_amp_raw: f32 = if sp_f > f_rip { sp_f + f_rip * 0.14 } else { f_rip + sp_f * 0.28 }
         let f_amp: f32 = (if f_amp_raw > 1.0 { 1.0 } else { f_amp_raw }) * env
+        front_amps[i] = f_amp
         front_ys[i] = base_y - f_amp * max_amp
-    }
 
-    for i in 0u64..n_crest {
-        let u: f32 = i.to_f32() / (n_crest - 1u64).to_f32()
-        let sp_f: f32 = eval_catmull_rom(ctrl.view_of(), u)
-        let env: f32 = if u < 0.08 { u / 0.08 } else { 1.0 }
-        let f_rip: f32 = if is_active {
-            let r1: f32 = std.f32.sin(u * 3.2 * 3.14159 - t_anim * 1.5)
-            let r2: f32 = 0.45 * std.f32.sin(u * 6.4 * 3.14159 + t_anim * 2.2)
-            let norm_r: f32 = 0.5 + 0.34 * (r1 + r2)
-            0.15 + 0.23 * (if norm_r < 0.0 { 0.0 } else if norm_r > 1.0 { 1.0 } else { norm_r })
-        } else {
-            0.0
+        if is_active {
+            let nb1: f32 = s_b1 * cd_b1 + c_b1 * sd_b1
+            c_b1 = c_b1 * cd_b1 - s_b1 * sd_b1
+            s_b1 = nb1
+            let nb2: f32 = s_b2 * cd_b2 + c_b2 * sd_b2
+            c_b2 = c_b2 * cd_b2 - s_b2 * sd_b2
+            s_b2 = nb2
+            let nf1: f32 = s_f1 * cd_f1 + c_f1 * sd_f1
+            c_f1 = c_f1 * cd_f1 - s_f1 * sd_f1
+            s_f1 = nf1
+            let nf2: f32 = s_f2 * cd_f2 + c_f2 * sd_f2
+            c_f2 = c_f2 * cd_f2 - s_f2 * sd_f2
+            s_f2 = nf2
         }
-        let f_amp_raw: f32 = if sp_f > f_rip { sp_f + f_rip * 0.14 } else { f_rip + sp_f * 0.28 }
-        let f_amp: f32 = (if f_amp_raw > 1.0 { 1.0 } else { f_amp_raw }) * env
-        crest_amps[i] = f_amp
-        crest_ys[i] = base_y - f_amp * max_amp
     }
 
     let base_col: ui.Color = col(rgb)
@@ -1578,9 +1619,9 @@ priv fn draw_ghost_activity_bg(
     // Layer A: Back parallax tide fill + whisper crest
     v.canvas_static("${key}_b", ui.Size.new(w_pt, h_pt), |mut c| {
         let c_bot: ui.Color = base_col.with_alpha(0.0)
-        for i in 0u64..(n_fill - 1u64) {
-            let t0: f32 = i.to_f32() / (n_fill - 1u64).to_f32()
-            let t1: f32 = (i + 1u64).to_f32() / (n_fill - 1u64).to_f32()
+        for i in 0u64..(n_pts - 1u64) {
+            let t0: f32 = i.to_f32() * inv_n
+            let t1: f32 = (i + 1u64).to_f32() * inv_n
             let e0: f32 = t0 * (0.30 + 0.70 * t0)
             let e1: f32 = t1 * (0.30 + 0.70 * t1)
             let x0: f32 = 4.0 + t0 * span_x
@@ -1603,12 +1644,12 @@ priv fn draw_ghost_activity_bg(
     })
     v.decorative()
 
-    // Layer B: Front liquid tide fill + 72-sample 2-pass specular meniscus
+    // Layer B: Front liquid tide fill + 2-pass specular meniscus (unified 36-sample curve)
     v.canvas_static("${key}_f", ui.Size.new(w_pt, h_pt), |mut c| {
         let c_bot: ui.Color = base_col.with_alpha(0.0)
-        for i in 0u64..(n_fill - 1u64) {
-            let t0: f32 = i.to_f32() / (n_fill - 1u64).to_f32()
-            let t1: f32 = (i + 1u64).to_f32() / (n_fill - 1u64).to_f32()
+        for i in 0u64..(n_pts - 1u64) {
+            let t0: f32 = i.to_f32() * inv_n
+            let t1: f32 = (i + 1u64).to_f32() * inv_n
             let e0: f32 = t0 * (0.30 + 0.70 * t0)
             let e1: f32 = t1 * (0.30 + 0.70 * t1)
             let x0: f32 = 4.0 + t0 * span_x
@@ -1624,29 +1665,16 @@ priv fn draw_ghost_activity_bg(
                 let b1: ui.canvas.Pt = ui.canvas.Pt.new(x1, base_y)
                 c.tri(p0, p1, b1, base_col.with_alpha(fa0), base_col.with_alpha(fa1), c_bot, 0u32)
                 c.tri(p0, b1, b0, base_col.with_alpha(fa0), c_bot, c_bot, 0u32)
-            }
-        }
-        // Pass 1: 2.5pt subsurface liquid glow right below the surface
-        // Pass 2: 1.0pt bright specular surface-tension highlight crest
-        for i in 0u64..(n_crest - 1u64) {
-            let t0: f32 = i.to_f32() / (n_crest - 1u64).to_f32()
-            let t1: f32 = (i + 1u64).to_f32() / (n_crest - 1u64).to_f32()
-            let em: f32 = ((t0 + t1) * 0.5)
-            let ease: f32 = em * (0.30 + 0.70 * em)
-            let x0: f32 = 4.0 + t0 * span_x
-            let x1: f32 = 4.0 + t1 * span_x
-            let y0: f32 = crest_ys[i]
-            let y1: f32 = crest_ys[i + 1u64]
-            if y0 < base_y - 0.12 || y1 < base_y - 0.12 {
-                let p0_sub: ui.canvas.Pt = ui.canvas.Pt.new(x0, y0 + 0.9)
-                let p1_sub: ui.canvas.Pt = ui.canvas.Pt.new(x1, y1 + 0.9)
-                c.line(p0_sub, p1_sub, ui.canvas.StrokeStyle {
+
+                let em: f32 = (t0 + t1) * 0.5
+                let ease: f32 = em * (0.30 + 0.70 * em)
+                c.line(ui.canvas.Pt.new(x0, y0 + 0.9), ui.canvas.Pt.new(x1, y1 + 0.9), ui.canvas.StrokeStyle {
                     width: 2.5, ink: base_col.with_alpha(0.025 + sub_hi * ease), caps: ui.CAP_ROUND,
                 })
-                let peak: f32 = (crest_amps[i] + crest_amps[i + 1u64]) * 0.5
+                let peak: f32 = (front_amps[i] + front_amps[i + 1u64]) * 0.5
                 let ca: f32 = crest_lo + (crest_hi - crest_lo) * ease * (0.72 + 0.28 * peak)
                 let ink_c: ui.Color = if peak > 0.35 { spec_col.with_alpha(ca) } else { base_col.with_alpha(ca) }
-                c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), ui.canvas.StrokeStyle {
+                c.line(p0, p1, ui.canvas.StrokeStyle {
                     width: 1.0, ink: ink_c, caps: ui.CAP_ROUND,
                 })
             }
@@ -1655,10 +1683,11 @@ priv fn draw_ghost_activity_bg(
     v.decorative()
 }
 
-/// Smooth miniature Catmull-Rom Liquid Activity Sparkline + Specular Meniscus for Mission Control cards.
+/// Smooth miniature Catmull-Rom Liquid Activity Sparkline + Specular Meniscus for Mission Control cards (zero heap allocs).
 priv fn draw_mission_sparkline(
     key: str,
-    buckets: [u32],
+    rc: RexClient,
+    pane_idx: Option<u64>,
     w_pt: f32,
     h_pt: f32,
     rgb: u32,
@@ -1668,11 +1697,9 @@ priv fn draw_mission_sparkline(
     phase_offset: f32,
     mut v: ui.View<VeinMsg>,
 ) {
-    let max_spark: u32 = 0u32
-    for i in 0u64..buckets.len() {
-        if buckets[i] > max_spark {
-            max_spark = buckets[i]
-        }
+    let max_spark: u32 = match pane_idx {
+        .Some(pi) => rc.panes[pi].spark_max,
+        .None => 0u32,
     }
     let base_y: f32 = h_pt - 1.2
     let base_st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: 0.85, ink: base_ink.with_alpha(0.65), caps: ui.CAP_ROUND }
@@ -1684,30 +1711,72 @@ priv fn draw_mission_sparkline(
         return
     }
 
-    let ctrl: Vec<f32> = normalize_spark_ctrl(buckets, max_spark)
-    let n_pts: u64 = 48u64
-    let ys: Vec<f32> = Vec.filled<f32>(n_pts, base_y)
-    let amps: Vec<f32> = Vec.filled<f32>(n_pts, 0.0)
+    let has_real: bool = max_spark > 0u32
+    let ctrl: [f32; 24] = [0.0; 24]
+    if has_real {
+        if pane_idx is .Some(pi) {
+            let src = rc.panes[pi].spark_ctrl.view_of()
+            let lim: u64 = if src.len() < 24u64 { src.len() } else { 24u64 }
+            for i in 0u64..lim {
+                ctrl[i] = src[i]
+            }
+        }
+    }
+    let n_pts: u64 = 36u64
+    let inv_n: f32 = 1.0 / 35.0
+    let ys: [f32; 36] = [base_y; 36]
+    let amps: [f32; 36] = [0.0; 36]
     let max_amp: f32 = if h_pt > 5.0 { h_pt - 3.2 } else { 2.0 }
     let t_anim: f32 = (ghost_phase.to_f32() * 0.08) + phase_offset
     let span_x: f32 = if w_pt > 5.0 { w_pt - 4.0 } else { 2.0 }
 
+    let s_f1: f32 = 0.0
+    let c_f1: f32 = 1.0
+    let sd_f1: f32 = 0.0
+    let cd_f1: f32 = 1.0
+    let s_f2: f32 = 0.0
+    let c_f2: f32 = 1.0
+    let sd_f2: f32 = 0.0
+    let cd_f2: f32 = 1.0
+    if is_active {
+        let a_f1: f32 = -t_anim * 1.5
+        let d_f1: f32 = (3.2 * 3.14159265) * inv_n
+        s_f1 = std.f32.sin(a_f1)
+        c_f1 = std.f32.cos(a_f1)
+        sd_f1 = std.f32.sin(d_f1)
+        cd_f1 = std.f32.cos(d_f1)
+
+        let a_f2: f32 = t_anim * 2.2
+        let d_f2: f32 = (6.4 * 3.14159265) * inv_n
+        s_f2 = std.f32.sin(a_f2)
+        c_f2 = std.f32.cos(a_f2)
+        sd_f2 = std.f32.sin(d_f2)
+        cd_f2 = std.f32.cos(d_f2)
+    }
+
     for i in 0u64..n_pts {
-        let u: f32 = i.to_f32() / (n_pts - 1u64).to_f32()
-        let sp: f32 = eval_catmull_rom(ctrl.view_of(), u)
+        let u: f32 = i.to_f32() * inv_n
+        let sp: f32 = if has_real { eval_catmull_rom_24(ctrl, u) } else { 0.0 }
         let rip: f32 = if is_active {
-            let r1: f32 = std.f32.sin(u * 3.2 * 3.14159 - t_anim * 1.5)
-            let r2: f32 = 0.45 * std.f32.sin(u * 6.4 * 3.14159 + t_anim * 2.2)
-            let nr: f32 = 0.5 + 0.34 * (r1 + r2)
+            let nr: f32 = 0.5 + 0.34 * (s_f1 + 0.45 * s_f2)
             0.14 + 0.24 * (if nr < 0.0 { 0.0 } else if nr > 1.0 { 1.0 } else { nr })
         } else {
             0.0
         }
         let a_raw: f32 = if sp > rip { sp + rip * 0.12 } else { rip + sp * 0.25 }
-        let env: f32 = if u < 0.08 { u / 0.08 } else { 1.0 }
+        let env: f32 = if u < 0.08 { u * 12.5 } else { 1.0 }
         let a: f32 = (if a_raw > 1.0 { 1.0 } else { a_raw }) * env
         amps[i] = a
         ys[i] = base_y - a * max_amp
+
+        if is_active {
+            let nf1: f32 = s_f1 * cd_f1 + c_f1 * sd_f1
+            c_f1 = c_f1 * cd_f1 - s_f1 * sd_f1
+            s_f1 = nf1
+            let nf2: f32 = s_f2 * cd_f2 + c_f2 * sd_f2
+            c_f2 = c_f2 * cd_f2 - s_f2 * sd_f2
+            s_f2 = nf2
+        }
     }
 
     let base_col: ui.Color = col(rgb)
@@ -1717,8 +1786,8 @@ priv fn draw_mission_sparkline(
         c.line(ui.canvas.Pt.new(1.5, base_y), ui.canvas.Pt.new(w_pt - 1.5, base_y), base_st)
         let c_bot: ui.Color = base_col.with_alpha(0.0)
         for i in 0u64..(n_pts - 1u64) {
-            let t0: f32 = i.to_f32() / (n_pts - 1u64).to_f32()
-            let t1: f32 = (i + 1u64).to_f32() / (n_pts - 1u64).to_f32()
+            let t0: f32 = i.to_f32() * inv_n
+            let t1: f32 = (i + 1u64).to_f32() * inv_n
             let e0: f32 = t0 * (0.28 + 0.72 * t0)
             let e1: f32 = t1 * (0.28 + 0.72 * t1)
             let x0: f32 = 2.0 + t0 * span_x
@@ -1875,13 +1944,12 @@ priv fn draw_semantic_status_pill(state: str, prog: Option<u8>, t: VeinThemeConf
 priv fn draw_session_mode_switcher(
     m: VeinModel,
     si: u64,
-    session_id: str,
+    has_att: bool,
     is_active_session: bool,
     mut tip: TooltipSlot,
     mut v: ui.View<VeinMsg>,
 ) {
     let t: VeinThemeConfig = m.theme
-    let has_att: bool = session_needs_attention(m.rex, session_id)
     let wrap_st: ui.StyleId = v.style(ui.Style {
         bg: .Some(if is_active_session { col(t.bg_rgb) } else { col_a(t.bg_rgb, 0.55) }),
         border: .Some(if is_active_session { col(t.border_rgb) } else { col_a(t.border_rgb, 0.55) }),
@@ -2200,7 +2268,7 @@ priv fn draw_sidebar_window_row(
         if w_ghost_active || w_max_spark > 0u32 {
             draw_ghost_activity_bg(
                 "wg_${si}_${wi}",
-                w_buckets.view_of(),
+                w_buckets,
                 w_max_spark,
                 w_ghost_active,
                 w_ghost_rgb,
@@ -2308,9 +2376,8 @@ priv fn draw_sidebar_sessions_tree(m: VeinModel, sb_w: f32, mut tip: TooltipSlot
             let is_act_s: bool = s.session_id == active_sid
             let is_collapsed: bool = vein_is_session_collapsed(m, s.session_id)
             let s_label: str = if s.label.is_empty() { s.session_id.clone() } else { s.label.clone() }
-            let s_att_cnt: u64 = session_attention_count(m.rex, s.session_id)
+            let (s_buckets, s_max_spark, s_working, s_blocked, s_done, s_att_cnt) = aggregate_session_ghost(m.rex, s.session_id)
             let s_short: str = truncate_str(s_label, if is_collapsed && s_att_cnt > 0u64 { 12u64 } else { 15u64 })
-            let (s_buckets, s_max_spark, s_working, s_blocked, s_done) = aggregate_session_ghost(m.rex, s.session_id)
             let s_ghost_active: bool = s_working
             let s_ghost_rgb: u32 = ghost_activity_rgb(s_working, s_blocked, s_done, s_max_spark, t)
             let s_hdr_w: f32 = if sb_w > 32.0 { sb_w - 16.0 } else { 120.0 }
@@ -2351,7 +2418,7 @@ priv fn draw_sidebar_sessions_tree(m: VeinModel, sb_w: f32, mut tip: TooltipSlot
                     if s_ghost_active || s_max_spark > 0u32 {
                         draw_ghost_activity_bg(
                             "sg_${si}",
-                            s_buckets.view_of(),
+                            s_buckets,
                             s_max_spark,
                             s_ghost_active,
                             s_ghost_rgb,
@@ -2442,19 +2509,11 @@ priv fn draw_sidebar_sessions_tree(m: VeinModel, sb_w: f32, mut tip: TooltipSlot
                         w: .Fill, h: .Hug,
                         pad: ui.Insets { left: 10.0, top: 2.0, right: 2.0, bottom: 5.0, specified: true },
                     }) { mut v =>
-                        draw_session_mode_switcher(m, si, s.session_id, is_act_s, mut tip, mut v)
+                        draw_session_mode_switcher(m, si, s_att_cnt > 0u64, is_act_s, mut tip, mut v)
                     }
 
                     let drew_windows: bool = false
-                    if m.rex.find_session_view_idx(s.session_id) is .Some(svi) {
-                        let sv = m.rex.session_views[svi]
-                        for wi in 0u64..sv.windows.len() {
-                            let w = sv.windows[wi]
-                            let is_act_w: bool = is_act_s && w.window_id == active_wid
-                            draw_sidebar_window_row(m, si, wi, w, is_act_w, sb_w, mut tip, mut v)
-                            drew_windows = true
-                        }
-                    } else if is_act_s {
+                    if is_act_s {
                         if m.rex.active_view is .Some(av) {
                             for wi in 0u64..av.windows.len() {
                                 let w = av.windows[wi]
@@ -2462,6 +2521,13 @@ priv fn draw_sidebar_sessions_tree(m: VeinModel, sb_w: f32, mut tip: TooltipSlot
                                 draw_sidebar_window_row(m, si, wi, w, is_act_w, sb_w, mut tip, mut v)
                                 drew_windows = true
                             }
+                        }
+                    } else if m.rex.find_session_view_idx(s.session_id) is .Some(svi) {
+                        let sv = m.rex.session_views[svi]
+                        for wi in 0u64..sv.windows.len() {
+                            let w = sv.windows[wi]
+                            draw_sidebar_window_row(m, si, wi, w, false, sb_w, mut tip, mut v)
+                            drew_windows = true
                         }
                     }
 
@@ -3474,10 +3540,12 @@ priv fn mission_matches_filter(state: str, filter: VeinMissionFilter) -> bool {
 }
 
 priv fn find_latest_coord_for_block(rc: RexClient, block_id: str, app_name: str) -> str {
-    let i: u64 = rc.coord_items.len()
+    let n: u64 = rc.coord_items.len()
+    let i: u64 = n
     while i > 0u64 {
         i -= 1u64
-        let ci = rc.coord_items[i]
+        let phys: u64 = (rc.coord_head + i) % n
+        let ci = rc.coord_items[phys]
         if (!ci.block_id.is_empty() && ci.block_id == block_id)
             || (!app_name.is_empty() && str_contains_ci(ci.agent, app_name))
         {
@@ -3514,8 +3582,8 @@ priv fn draw_mission_worker_card(
     let short_dir: str = shorten_cwd(bm.pwd, m.home_dir, 30u64)
     let elapsed: str = format_elapsed(bm.agent_updated_at, m.now_epoch_secs)
     let spark_base: ui.Color = col(t.border_rgb)
-    let empty_spark: Vec<u32> = Vec.filled<u32>(24u64, 0u32)
     let is_working: bool = bm.agent_state == "working"
+    let pane_idx_opt: Option<u64> = m.rex.find_pane_idx(bm.block_id)
 
     let max_t: u64 = if card_w_hint > 240.0 { ((card_w_hint - 135.0) / 6.7).to_u64() } else { 18u64 }
     let title_disp: str = truncate_str(raw_title, if max_t >= 14u64 { max_t } else { 14u64 })
@@ -3622,33 +3690,19 @@ priv fn draw_mission_worker_card(
             }
             v.row("mc_r2r", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
                 if !is_coordinator {
-                    if m.rex.find_pane_idx(bm.block_id) is .Some(pi) {
-                        draw_mission_sparkline(
-                            "w_sp_${meta_idx}",
-                            m.rex.panes[pi].rx_spark.view_of(),
-                            68.0,
-                            16.0,
-                            t.accent_rgb,
-                            spark_base,
-                            is_working,
-                            m.ghost_phase,
-                            meta_idx.to_f32() * 0.9,
-                            mut v,
-                        )
-                    } else {
-                        draw_mission_sparkline(
-                            "w_sp_${meta_idx}",
-                            empty_spark.view_of(),
-                            68.0,
-                            16.0,
-                            t.accent_rgb,
-                            spark_base,
-                            is_working,
-                            m.ghost_phase,
-                            meta_idx.to_f32() * 0.9,
-                            mut v,
-                        )
-                    }
+                    draw_mission_sparkline(
+                        "w_sp_${meta_idx}",
+                        m.rex,
+                        pane_idx_opt,
+                        68.0,
+                        16.0,
+                        t.accent_rgb,
+                        spark_base,
+                        is_working,
+                        m.ghost_phase,
+                        meta_idx.to_f32() * 0.9,
+                        mut v,
+                    )
                     v.button_styled("mc_pin", "Pin", focus_btn_st, VeinMsg.PinMissionCoordinator(meta_idx))
                     tip_match(m, v.last_id(), "Pin as Primary", "", mut tip)
                 }
@@ -3660,33 +3714,19 @@ priv fn draw_mission_worker_card(
         // Coordinator gets a full-width 26pt smooth Liquid Sparkline strip
         if is_coordinator {
             let sp_w: f32 = if card_w_hint > 48.0 { card_w_hint - 26.0 } else { 220.0 }
-            if m.rex.find_pane_idx(bm.block_id) is .Some(pi) {
-                draw_mission_sparkline(
-                    "c_sp_${meta_idx}",
-                    m.rex.panes[pi].rx_spark.view_of(),
-                    sp_w,
-                    26.0,
-                    t.accent_rgb,
-                    spark_base,
-                    is_working,
-                    m.ghost_phase,
-                    0.4,
-                    mut v,
-                )
-            } else {
-                draw_mission_sparkline(
-                    "c_sp_${meta_idx}",
-                    empty_spark.view_of(),
-                    sp_w,
-                    26.0,
-                    t.accent_rgb,
-                    spark_base,
-                    is_working,
-                    m.ghost_phase,
-                    0.4,
-                    mut v,
-                )
-            }
+            draw_mission_sparkline(
+                "c_sp_${meta_idx}",
+                m.rex,
+                pane_idx_opt,
+                sp_w,
+                26.0,
+                t.accent_rgb,
+                spark_base,
+                is_working,
+                m.ghost_phase,
+                0.4,
+                mut v,
+            )
         }
 
         // Row 3: Status Message / Latest Coord Note Pill
@@ -4076,7 +4116,9 @@ priv fn draw_board_lane(
     let t: VeinThemeConfig = m.theme
     let active_sid: str = m.rex.active_session_id() ?? ""
     let lane_coords: Vec<u64> = []
-    for ci in 0u64..m.rex.coord_items.len() {
+    let n_coords: u64 = m.rex.coord_items.len()
+    for logical in 0u64..n_coords {
+        let ci: u64 = (m.rex.coord_head + logical) % n_coords
         let item = m.rex.coord_items[ci]
         if item.lane == coord_lane
             && (item.kind == "task" || item.kind == "blocker" || item.kind == "claim")
@@ -4270,7 +4312,9 @@ priv fn draw_mission_coord_strip(m: VeinModel, mut v: ui.View<VeinMsg>) {
     let t: VeinThemeConfig = m.theme
     let active_sid: str = m.rex.active_session_id() ?? ""
     let scoped_coords: Vec<u64> = []
-    for i in 0u64..m.rex.coord_items.len() {
+    let n_coords: u64 = m.rex.coord_items.len()
+    for logical in 0u64..n_coords {
+        let i: u64 = (m.rex.coord_head + logical) % n_coords
         if coord_item_in_scope(m, m.rex.coord_items[i], active_sid) {
             scoped_coords.push(i)
         }
@@ -4560,29 +4604,39 @@ priv fn draw_logs_view(m: VeinModel, ws_w: f32, mut tip: TooltipSlot, mut v: ui.
     let matched: Vec<u64> = []
     let total_matched: u64 = 0u64
     if !(m.log_filter is .Pty) {
-        let idx: u64 = m.rex.logs.len()
-        while idx > 0u64 {
-            idx -= 1u64
-            let entry = m.rex.logs[idx]
+        let is_sorted_desc: bool = true
+        let prev_seq: u64 = 0u64
+        let n_logs: u64 = m.rex.logs.len()
+        let logical: u64 = n_logs
+        while logical > 0u64 {
+            logical -= 1u64
+            let phys: u64 = (m.rex.log_head + logical) % n_logs
+            let entry = m.rex.logs[phys]
             if vein_log_matches_all(entry, active_sid, m.logs_all_sessions, m.log_filter, m.log_query, eff_frozen) {
                 total_matched += 1u64
                 if matched.len() < 256u64 {
-                    matched.push(idx)
+                    if !matched.is_empty() && entry.seq > prev_seq {
+                        is_sorted_desc = false
+                    }
+                    prev_seq = entry.seq
+                    matched.push(phys)
                 }
             }
         }
-        // Insertion-sort descending by `seq` so timestamps never invert even if seeded out-of-order.
-        let si: u64 = 1u64
-        while si < matched.len() {
-            let cur_li: u64 = matched[si]
-            let cur_seq: u64 = m.rex.logs[cur_li].seq
-            let sj: u64 = si
-            while sj > 0u64 && m.rex.logs[matched[sj - 1u64]].seq < cur_seq {
-                matched[sj] = matched[sj - 1u64]
-                sj -= 1u64
+        // Skip O(K^2) insertion sort when already monotonic descending by `seq` (common case).
+        if !is_sorted_desc {
+            let si: u64 = 1u64
+            while si < matched.len() {
+                let cur_li: u64 = matched[si]
+                let cur_seq: u64 = m.rex.logs[cur_li].seq
+                let sj: u64 = si
+                while sj > 0u64 && m.rex.logs[matched[sj - 1u64]].seq < cur_seq {
+                    matched[sj] = matched[sj - 1u64]
+                    sj -= 1u64
+                }
+                matched[sj] = cur_li
+                si += 1u64
             }
-            matched[sj] = cur_li
-            si += 1u64
         }
     }
 

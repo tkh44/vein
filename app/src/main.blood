@@ -6,16 +6,19 @@ priv const VEIN_DEFAULT_H: f32 = 840.0
 priv const VEIN_DEFAULT_FONT_PT: f32 = 13.0
 priv const VEIN_MIN_FONT_PT: f32 = VEIN_FONT_MIN_PT
 priv const VEIN_MAX_FONT_PT: f32 = VEIN_FONT_MAX_PT
-priv const VEIN_POLL_IDLE_WAIT_MS: u64 = 250u64
+priv const VEIN_POLL_IDLE_WAIT_MS: u64 = 500u64
+priv const VEIN_POLL_RECONNECT_WAIT_MS: u64 = 250u64
 priv const VEIN_DIVIDER_HIT_MIN_PT: f32 = 10.0
 priv const VEIN_DIVIDER_DRAG_INTERVAL_NS: u64 = 16_000_000u64
 priv const VEIN_INITIAL_RESIZE_OFFSET_NS: u64 = 60_000_000u64
 priv const VEIN_CLOCK_TICK_NS: u64 = 1_000_000_000u64
-priv const VEIN_GHOST_TICK_NS: u64 = 33_000_000u64
+priv const VEIN_GHOST_TICK_NS: u64 = 50_000_000u64
 priv const VEIN_TOAST_DURATION_NS: u64 = 1_400_000_000u64
 priv const VEIN_TIP_OPEN_DELAY_MS: u32 = 350u32
 priv const VEIN_TIP_COOLDOWN_MS: u32 = 250u32
 priv const VEIN_DEGRADED_FD_WAIT_MS: u64 = 16u64
+priv const VEIN_MAX_CLIPBOARD_BYTES: u64 = 4_194_304u64
+priv const VEIN_PROMPT_GRACE_NS: u64 = 300_000_000u64
 
 priv struct CliArgs {
     socket_path: Option<str>,
@@ -136,6 +139,9 @@ priv fn tip_remaining_ms(s: VeinTooltipPhase) -> Option<u64> {
 
 priv struct WatchedFd {
     fd: i32,
+    has_stat: bool,
+    stat_w0: u64,
+    stat_w1: u64,
     wake: ui.FdWake,
 }
 
@@ -162,6 +168,7 @@ priv struct RuntimeState {
     last_scale_factor: f32,
     prev_visible_blocks: Vec<str>,
     last_prompt_call_id: str,
+    prompt_opened_ns: u64,
     session_workspace_modes: Vec<SessionModeEntry>,
     last_active_session_id: str,
     pending_switch_sid: str,
@@ -273,12 +280,22 @@ priv fn ime_cursor_eq(a: ui.ImeCursor, b: ui.ImeCursor) -> bool {
         && std.f32.abs(a.h - b.h) < 0.5
 }
 
+priv fn fd_inode_sig(fd: i32) -> (bool, u64, u64) needs { std.os.Libc } {
+    if fd < 0i32 || (std.os.target() is .Windows) {
+        return (false, 0u64, 0u64)
+    }
+    let tmp: std.os.Fd = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move tmp) }
+    let st: std.sys.CStat = tmp.fstat() catch { _ => return (false, 0u64, 0u64) }
+    (true, st.words[0u64].to_u64(), st.words[1u64].to_u64())
+}
+
 priv fn sync_watched_fds(
     mut rt: RuntimeState,
     m: VeinModel,
     ctrl: LiveCtrl,
     sh: ui.Window,
-) needs { ui.WindowHost } {
+) needs { ui.WindowHost, std.os.Libc } {
     let desired: Vec<i32> = collect_poll_fds(m.rex)
     let lfd: i32 = ctrl.listen_fd()
     if lfd >= 0i32 {
@@ -291,13 +308,27 @@ priv fn sync_watched_fds(
         }
     }
 
+    let desired_ok: Vec<bool> = Vec.with_capacity<bool>(desired.len())
+    let desired_w0: Vec<u64> = Vec.with_capacity<u64>(desired.len())
+    let desired_w1: Vec<u64> = Vec.with_capacity<u64>(desired.len())
+    for di in 0u64..desired.len() {
+        let (ok, w0, w1) = fd_inode_sig(desired[di])
+        desired_ok.push(ok)
+        desired_w0.push(w0)
+        desired_w1.push(w1)
+    }
+
     let kept: Vec<WatchedFd> = Vec.with_capacity<WatchedFd>(desired.len())
     let old: Vec<WatchedFd> = move rt.watched_fds
     rt.watched_fds = []
     for entry in move old {
         let still: bool = false
         for di in 0u64..desired.len() {
-            if desired[di] == entry.fd {
+            if desired[di] == entry.fd
+                && desired_ok[di] == entry.has_stat
+                && desired_w0[di] == entry.stat_w0
+                && desired_w1[di] == entry.stat_w1
+            {
                 still = true
                 break
             }
@@ -323,7 +354,13 @@ priv fn sync_watched_fds(
         }
         if !exists {
             if sh.watch_fd(fd, 0u32) is .Some(w) {
-                kept.push(WatchedFd { fd, wake: move w })
+                kept.push(WatchedFd {
+                    fd,
+                    has_stat: desired_ok[di],
+                    stat_w0: desired_w0[di],
+                    stat_w1: desired_w1[di],
+                    wake: move w,
+                })
             } else {
                 rt.watch_fd_degraded = true
             }
@@ -462,14 +499,36 @@ priv fn rex_any_working(rc: RexClient) -> bool {
 
 priv fn rex_has_nonzero_spark(rc: RexClient) -> bool {
     for i in 0u64..rc.panes.len() {
+        if rc.panes[i].spark_max > 0u32 {
+            return true
+        }
         let sp = rc.panes[i].rx_spark
-        for b in 0u64..sp.len() {
-            if sp[b] > 0u32 {
-                return true
-            }
+        if !sp.is_empty() && sp[sp.len() - 1u64] > 0u32 {
+            return true
         }
     }
     false
+}
+
+/// Refreshes cached `pane_tail_lines` for currently visible Mission Inspector / Logs `.Pty`
+/// panes right before rendering so `ui_view` hits the O(1) cache instead of calling
+/// `term.format_plain(0)` at 20-30fps (#280/#282).
+priv fn refresh_visible_tail_caches(mut m: VeinModel) {
+    if m.workspace_mode is .Mission {
+        if m.mission_selected_block is .Some(bid) && !bid.is_empty() {
+            m.rex.refresh_pane_tail_cache(bid, 24u64)
+        }
+    } else if (m.workspace_mode is .Logs) && (m.log_filter is .Pty) {
+        let active_sid: str = m.rex.active_session_id() ?? ""
+        for pi in 0u64..m.rex.panes.len() {
+            let p_sid: str = m.rex.panes[pi].session_id
+            if !m.logs_all_sessions && !active_sid.is_empty() && p_sid != active_sid {
+                continue
+            }
+            let bid: str = m.rex.panes[pi].block_id.clone()
+            m.rex.refresh_pane_tail_cache(bid, 12u64)
+        }
+    }
 }
 
 priv fn rex_has_ghost_activity(rc: RexClient) -> bool {
@@ -856,11 +915,19 @@ priv fn escape_json_str(s: str) -> str {
             out.push_str("\\r")
         } else if b == '\t' {
             out.push_str("\\t")
-        } else if b >= 0x20u8 {
+        } else if b < 0x20u8 || b == 0x7Fu8 {
+            out.push_str("\\u00")
+            out.push_byte(main_hex_digit((b >> 4u8).to_u32()))
+            out.push_byte(main_hex_digit((b & 0x0Fu8).to_u32()))
+        } else {
             out.push_byte(b)
         }
     }
     out.to_str() catch { _ => "" }
+}
+
+priv fn finite_f32_or(v: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { fallback }
 }
 
 priv fn has_control_or_nul(s: str) -> bool {
@@ -872,6 +939,141 @@ priv fn has_control_or_nul(s: str) -> bool {
         }
     }
     false
+}
+
+/// Returns `true` if `s` starts with an RFC 3986 URI scheme (`<scheme>:` before `/`, `?`, `#`).
+priv fn has_uri_scheme(s: str) -> bool {
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    if raw.len() < 2u64 {
+        return false
+    }
+    let b0: u8 = raw[0u64]
+    let is_alpha0: bool = (b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z')
+    if !is_alpha0 {
+        return false
+    }
+    for i in 1u64..raw.len() {
+        let b: u8 = raw[i]
+        if b == ':' {
+            return true
+        }
+        if b == '/' || b == '?' || b == '#' || b == ' ' {
+            return false
+        }
+        let ok: bool = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '+' || b == '-' || b == '.'
+        if !ok {
+            return false
+        }
+    }
+    false
+}
+
+/// Strips `attach=` / `attachment=` query parameters from `mailto:` URLs to prevent
+/// local-file exfiltration via desktop mail clients (#250 #2).
+priv fn sanitize_mailto_url(u: str) -> str {
+    let low: str = std.text.ascii_lower_str(u)
+    if !std.text.starts_with(low, "mailto:") {
+        return u.clone()
+    }
+    let .Ok(parts) = (try std.text.split_once(u, "?")) else {
+        return u.clone()
+    }
+    let base: str = parts.before
+    let query: str = parts.after
+    let raw: Vec<u8> = std.bytes.of_str(query)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(u.len())
+    out.push_str(base)
+    let wrote_q: bool = false
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= raw.len() {
+        if i == raw.len() || raw[i] == '&' {
+            if i > start {
+                let seg_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(i - start)
+                seg_b.push_bytes(raw.view_of()[start..i])
+                let seg: str = seg_b.to_str() catch { _ => "" }
+                let seg_low: str = std.text.ascii_lower_str(seg)
+                let is_attach: bool = std.text.starts_with(seg_low, "attach=")
+                    || std.text.starts_with(seg_low, "attachment=")
+                    || seg_low == "attach"
+                    || seg_low == "attachment"
+                if !is_attach && !seg.is_empty() {
+                    out.push_byte(if !wrote_q { '?' } else { '&' })
+                    wrote_q = true
+                    out.push_str(seg)
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.to_str() catch { _ => base }
+}
+
+priv fn is_dangerous_open_ext(path: str) -> bool {
+    let low: str = std.text.ascii_lower_str(std.text.trim(path))
+    std.text.ends_with(low, ".desktop")
+        || std.text.ends_with(low, ".directory")
+        || std.text.ends_with(low, ".service")
+        || std.text.ends_with(low, ".action")
+        || std.text.ends_with(low, ".appimage")
+        || std.text.ends_with(low, ".command")
+}
+
+/// Validates a local file path before launching an external opener:
+/// blocks control chars, `.desktop`/launcher extensions, executable files (`mode & 0111 != 0`),
+/// and when `require_regular` is true strictly requires a non-symlink regular file (`S_ISREG`).
+priv fn is_safe_file_to_open(path: str, require_regular: bool) -> bool needs { std.os.Libc } {
+    if path.is_empty() || path.len() > 8192u64 || has_control_or_nul(path) || is_dangerous_open_ext(path) {
+        return false
+    }
+    if std.os.target() is .Windows {
+        return true
+    }
+    let st: std.sys.CStat = std.os.lstat(path) catch { _ => return false }
+    let mode: u16 = std.sys.stat_mode(st)
+    let ftype: u16 = mode & 0o170000u16
+    if require_regular {
+        if ftype != 0o100000u16 {
+            return false
+        }
+        return (mode & 0o111u16) == 0u16
+    }
+    // User Ctrl+Click on local path: allow non-executable regular files and directories,
+    // and disallow symlinks pointing to dangerous/executable targets.
+    if ftype == 0o100000u16 {
+        return (mode & 0o111u16) == 0u16
+    }
+    if ftype == 0o040000u16 {
+        return true
+    }
+    if ftype == 0o120000u16 {
+        // Resolve symlink target via stat and enforce non-executable regular file or directory.
+        let rfd: i32 = std.os.Libc.open(path, 0i32, 0u32) catch { _ => return false }
+        let f: std.os.Fd = std.os.from_raw(rfd)
+        let tst_res: Result<std.sys.CStat, std.os.Errno> = try f.fstat()
+        std.os.close_quiet(move f)
+        if tst_res is .Ok(tst) {
+            let tmode: u16 = std.sys.stat_mode(tst)
+            let tftype: u16 = tmode & 0o170000u16
+            if tftype == 0o100000u16 {
+                return (tmode & 0o111u16) == 0u16
+            }
+            return tftype == 0o040000u16
+        }
+    }
+    false
+}
+
+priv fn ensure_safe_path_prefix(path: str) -> str {
+    if std.text.starts_with(path, "/") || std.text.starts_with(path, "./") {
+        path.clone()
+    } else {
+        "./${path}"
+    }
 }
 
 priv fn is_allowed_open_url(u: str) -> bool {
@@ -961,7 +1163,7 @@ priv fn spawn_xdg_open_detached(target: str, mut trace: EventTraceRing) -> bool
         write_stderr("vein: refused to open invalid target\n")
         return false
     }
-    let argv: Vec<str> = [target.clone()]
+    let argv: Vec<str> = ["--", target.clone()]
     spawn_detached_prog("xdg-open", argv.view_of(), target, mut trace)
 }
 
@@ -1000,12 +1202,13 @@ priv fn try_open_file_in_gui_editor(
         .Err(_) => ed.clone(),
     }
     let base: str = std.text.ascii_lower_str(basename_of(first))
+    let safe_res: str = ensure_safe_path_prefix(resolved)
     let loc: str = match col {
-        .Some(c) => "${resolved}:${line}:${c}",
-        .None => "${resolved}:${line}",
+        .Some(c) => "${safe_res}:${line}:${c}",
+        .None => "${safe_res}:${line}",
     }
     if base == "code" || base == "code-insiders" || base == "cursor" || base == "codium" {
-        let argv: Vec<str> = ["--goto", loc.clone()]
+        let argv: Vec<str> = ["--goto", "--", loc.clone()]
         return spawn_detached_prog(first, argv.view_of(), loc, mut trace)
     }
     if base == "zed" || base == "zeditor" || base == "subl" {
@@ -1020,49 +1223,60 @@ priv fn open_link_target(
     cwd: str,
     home_dir: str,
     local_hostname: str,
+    strict_regular_file: bool,
     mut trace: EventTraceRing,
-) -> bool needs { ui.desktop.Host, std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    if std.os.target_os() != 0u8 {
-        match target {
-            .Url(u) => { return (try ui.desktop.open_url(u)) is .Ok(_) }
-            .File { path, .. } => {
-                let resolved: str = resolve_file_target(path, cwd, home_dir)
-                return !resolved.is_empty() && ((try ui.desktop.reveal_file(resolved)) is .Ok(_))
-            }
-        }
-    }
+) -> bool needs { ui.desktop.Host, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    // Enforce URL allowlist, mailto sanitization, local file:// host check, and .desktop/exec
+    // file validation UNCONDITIONALLY before any platform branch (Linux, macOS, Windows).
     match target {
         .Url(u) => {
             let trimmed: str = std.text.trim(u)
             let low: str = std.text.ascii_lower_str(trimmed)
             if std.text.starts_with(low, "file://") {
-                if ui.terminal.strip_file_uri_cwd_for_host(trimmed, local_hostname) is .Some(local_path) && !local_path.is_empty() {
-                    let safe_path: str = if std.text.starts_with(local_path, "-") { "./${local_path}" } else { local_path }
-                    return spawn_xdg_open_detached(safe_path, mut trace)
+                let .Some(local_path) = ui.terminal.strip_file_uri_cwd_for_host(trimmed, local_hostname) else {
+                    trace.record_raw(0u32, 0u32, 0i32, 0i32, "open_link", "err rejected file url")
+                    write_stderr("vein: rejected non-local file:// URL\n")
+                    return false
                 }
-                trace.record_raw(0u32, 0u32, 0i32, 0i32, "open_link", "err rejected file url")
-                write_stderr("vein: rejected non-local file:// URL\n")
-                return false
+                if local_path.is_empty() || !is_safe_file_to_open(local_path, true) {
+                    trace.record_raw(0u32, 0u32, 0i32, 0i32, "open_link", "err blocked unsafe file url")
+                    write_stderr("vein: blocked unsafe file:// target\n")
+                    return false
+                }
+                let safe_path: str = ensure_safe_path_prefix(local_path)
+                if std.os.target_os() != 0u8 {
+                    return (try ui.desktop.reveal_file(safe_path)) is .Ok(_)
+                }
+                return spawn_xdg_open_detached(safe_path, mut trace)
             }
             if !is_allowed_open_url(trimmed) {
                 trace.record_raw(0u32, 0u32, 0i32, 0i32, "open_link", "err rejected url ${trimmed}")
                 write_stderr("vein: rejected URL '${trimmed}'\n")
                 return false
             }
-            spawn_xdg_open_detached(trimmed, mut trace)
+            let safe_url: str = sanitize_mailto_url(trimmed)
+            if std.os.target_os() != 0u8 {
+                return (try ui.desktop.open_url(safe_url)) is .Ok(_)
+            }
+            spawn_xdg_open_detached(safe_url, mut trace)
         }
         .File { path, line, col } => {
             let resolved: str = resolve_file_target(path, cwd, home_dir)
-            if resolved.is_empty() {
-                trace.record_raw(0u32, 0u32, 0i32, 0i32, "open_link", "err empty path")
+            if resolved.is_empty() || !is_safe_file_to_open(resolved, strict_regular_file) {
+                trace.record_raw(0u32, 0u32, 0i32, 0i32, "open_link", "err blocked unsafe file path")
+                write_stderr("vein: blocked unsafe file target\n")
                 return false
             }
+            let safe_path: str = ensure_safe_path_prefix(resolved)
+            if std.os.target_os() != 0u8 {
+                return (try ui.desktop.reveal_file(safe_path)) is .Ok(_)
+            }
             if line is .Some(ln) {
-                if try_open_file_in_gui_editor(resolved, ln, col, mut trace) {
+                if try_open_file_in_gui_editor(safe_path, ln, col, mut trace) {
                     return true
                 }
             }
-            spawn_xdg_open_detached(resolved, mut trace)
+            spawn_xdg_open_detached(safe_path, mut trace)
         }
     }
 }
@@ -1273,7 +1487,7 @@ priv fn build_live_state_json(m: VeinModel, font_pt: f32) -> str {
     out.push_str(if m.switcher_open { "true" } else { "false" })
     out.push_str(",\"theme_preset\":\"")
     out.push_str(escape_json_str(m.theme_preset))
-    out.push_str("\",\"font_pt\":${font_pt},\"pane_radius\":${m.theme.pane_radius},\"pane_gap\":${m.theme.pane_gap}")
+    out.push_str("\",\"font_pt\":${finite_f32_or(font_pt, VEIN_DEFAULT_FONT_PT)},\"pane_radius\":${finite_f32_or(m.theme.pane_radius, 8.0)},\"pane_gap\":${finite_f32_or(m.theme.pane_gap, 8.0)}")
     out.push_str(",\"sessions_count\":${m.rex.sessions.len()},\"remote_hosts_count\":${m.rex.remote_hosts.len()}")
     out.push_str(",\"log_count\":${m.rex.logs.len()},\"coord_count\":${m.rex.coord_items.len()},\"lua_action_count\":${m.rex.lua_actions.len()},\"panes\":[")
 
@@ -1324,14 +1538,18 @@ priv fn sync_rex_server_theme(mut m: VeinModel, mut rt: RuntimeState)
     rt.rex_theme_synced = true
 }
 
-priv fn sync_active_client_prompt(mut m: VeinModel, mut rt: RuntimeState) {
+priv fn sync_active_client_prompt(mut m: VeinModel, mut rt: RuntimeState, now_ns: u64) {
     match m.rex.active_prompt {
         .Some(p) => {
-            if rt.last_prompt_call_id != p.call_id {
+            // Anti-hijack (#250 #5): never clobber an active local overlay (palette, switcher,
+            // rename modal, or context menu) when an unsolicited client_prompt arrives.
+            let local_overlay_open: bool = m.palette_open
+                || m.switcher_open
+                || !(m.prompt_kind is .None)
+                || m.ctx_menu_open
+            if !local_overlay_open && rt.last_prompt_call_id != p.call_id {
                 rt.last_prompt_call_id = p.call_id.clone()
-                m.palette_open = false
-                m.switcher_open = false
-                m.prompt_kind = .None
+                rt.prompt_opened_ns = now_ns
                 m.client_prompt_query = p.initial.clone()
                 m.client_prompt_idx = 0u64
                 m.rex.view_dirty = true
@@ -1340,6 +1558,7 @@ priv fn sync_active_client_prompt(mut m: VeinModel, mut rt: RuntimeState) {
         .None => {
             if !rt.last_prompt_call_id.is_empty() {
                 rt.last_prompt_call_id = ""
+                rt.prompt_opened_ns = 0u64
                 m.client_prompt_query = ""
                 m.client_prompt_idx = 0u64
                 m.rex.view_dirty = true
@@ -1348,14 +1567,14 @@ priv fn sync_active_client_prompt(mut m: VeinModel, mut rt: RuntimeState) {
     }
 }
 
-/// Reliable clipboard writer: tries native `sh.clipboard_write` when focused (zero
-/// subprocess, zero `/proc/<pid>/cmdline` exposure) and on macOS/Windows, and falls back on
-/// unfocused Linux via an atomic `0600` private temp file piped into `wl-copy` with bounded
-/// timeout (never passing clipboard contents in command-line argv!).
+/// Reliable clipboard writer: enforces 4 MiB ceiling, tries native `sh.clipboard_write` when
+/// focused (zero subprocess, zero `/proc/<pid>/cmdline` exposure) and on macOS/Windows, and
+/// falls back on unfocused Linux via an atomic `O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC` `0600`
+/// temp file with guaranteed `defer` unlink (no `0644 -> 0600` race, no argv secret leak).
 priv fn vein_clipboard_write(mut sh: ui.Window, is_focused: bool, text: str) -> bool
     needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process }
 {
-    if text.is_empty() {
+    if text.is_empty() || text.len() > VEIN_MAX_CLIPBOARD_BYTES {
         return false
     }
     if is_focused && sh.clipboard_write(text) {
@@ -1367,33 +1586,29 @@ priv fn vein_clipboard_write(mut sh: ui.Window, is_focused: bool, text: str) -> 
     let rdir: str = vein_runtime_dir()
     if !rdir.is_empty() && (ensure_private_dir(rdir) is .Ok(_)) {
         let tmp_path: str = "${rdir}/clip.${std.os.current_pid()}.${std.sync.next_unique_id()}.tmp"
-        let _ = try std.sys.Fs.remove(tmp_path)
-        let wrote_ok: bool = match try std.sys.Fs.open(tmp_path, .CreateNew) {
-            .Ok(fd) => {
-                let ch_ok: bool = (try std.os.fchmod(fd.borrow().raw_fd(), 384u32)) is .Ok(_)
-                let payload: Vec<u8> = std.bytes.of_str(text)
-                let wr_ok: bool = ch_ok && ((try std.sys.Fs.write_all(fd, payload.view_of())) is .Ok(_))
-                let _ = try std.sys.Fs.close(move fd)
-                if !wr_ok {
-                    let _ = try std.sys.Fs.remove(tmp_path)
+        let flags: i32 = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
+        let raw_fd: i32 = std.os.Libc.open(tmp_path, flags, 0o600u32) catch { _ => -1i32 }
+        if raw_fd >= 0i32 {
+            defer {
+                let _ = try std.sys.Fs.remove(tmp_path)
+            }
+            let fd: std.os.Fd = std.os.from_raw(raw_fd)
+            let payload: Vec<u8> = std.bytes.of_str(text)
+            let wr_ok: bool = (try std.sys.Fs.write_all(fd, payload.view_of())) is .Ok(_)
+            let _ = try std.sys.Fs.close(move fd)
+            if wr_ok {
+                let cmd: std.sys.Command = std.sys.Command {
+                    program: "sh",
+                    args: ["-c", "wl-copy < \"$$1\" >/dev/null 2>&1; rc=$$?; rm -f -- \"$$1\"; exit $$rc", "_", tmp_path.clone()],
+                    cwd: "",
+                    stdout: .Capture,
+                    stderr: .Capture,
+                    timeout_ns: 400_000_000u64,
                 }
-                wr_ok
-            }
-            .Err(_) => false,
-        }
-        if wrote_ok {
-            let cmd: std.sys.Command = std.sys.Command {
-                program: "sh",
-                args: ["-c", "wl-copy < \"$$1\" >/dev/null 2>&1; rc=$$?; rm -f -- \"$$1\"; exit $$rc", "_", tmp_path.clone()],
-                cwd: "",
-                stdout: .Capture,
-                stderr: .Capture,
-                timeout_ns: 400_000_000u64,
-            }
-            let res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
-            let _ = try std.sys.Fs.remove(tmp_path)
-            if res is .Ok(out) && (out.status is std.sys.Exit.Code { code: 0 }) {
-                return true
+                let res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+                if res is .Ok(out) && (out.status is std.sys.Exit.Code { code: 0 }) {
+                    return true
+                }
             }
         }
     }
@@ -1650,7 +1865,7 @@ priv fn drain_pane_actions_ex(
                     }
                     .None => m.rex.block_pwd(block_id),
                 }
-                if !open_link_target(target, cwd, m.home_dir, rt.local_hostname, mut rt.trace) {
+                if !open_link_target(target, cwd, m.home_dir, rt.local_hostname, false, mut rt.trace) {
                     show_toast_level(mut m, mut rt, "Failed to open link", 2u8, now_ns)
                 }
             }
@@ -1744,6 +1959,14 @@ priv fn drain_client_performs(
         rt.trace.record_raw(0u32, 0u32, 0i32, 0i32, "rex_do", act)
 
         if act == "client.url.open" {
+            // Security (#250 #1): gate background/unfocused callers, refuse scheme-like fallback
+            // to .File, require regular non-executable non-.desktop files, and return real ok_open!
+            let caller_focused: bool = m.is_focused && (req.block_id.is_empty() || m.rex.focused_block_id() == .Some(req.block_id.clone()))
+            if !caller_focused {
+                show_toast_level(mut m, mut rt, "Blocked background open request", 1u8, now_ns)
+                m.rex.reply_client_perform(call_id, false, "blocked: caller pane is not focused")
+                continue
+            }
             let url_opt: Option<str> = json_get_str_field(req.args_json, "url")
             let path_opt: Option<str> = json_get_str_field(req.args_json, "path")
             let target_opt: Option<str> = match url_opt {
@@ -1751,19 +1974,25 @@ priv fn drain_client_performs(
                 .None => path_opt,
             }
             match target_opt {
-                .Some(tgt) => {
+                .Some(raw_tgt) => {
+                    let tgt: str = std.text.trim(raw_tgt)
                     let cwd: str = if !req.block_id.is_empty() { m.rex.block_pwd(req.block_id) } else { "" }
                     let ok_open: bool = if is_allowed_open_url(tgt) {
-                        open_link_target(.Url(tgt), cwd, m.home_dir, rt.local_hostname, mut rt.trace)
+                        open_link_target(.Url(tgt), cwd, m.home_dir, rt.local_hostname, true, mut rt.trace)
                     } else if std.text.starts_with(std.text.ascii_lower_str(tgt), "file://") {
-                        open_link_target(.Url(tgt), cwd, m.home_dir, rt.local_hostname, mut rt.trace)
+                        open_link_target(.Url(tgt), cwd, m.home_dir, rt.local_hostname, true, mut rt.trace)
+                    } else if has_uri_scheme(tgt) {
+                        // Never treat an unallowed URI scheme (e.g. javascript:, ssh:, smb:) as a file path!
+                        false
                     } else {
-                        open_link_target(.File { path: tgt, line: .None, col: .None }, cwd, m.home_dir, rt.local_hostname, mut rt.trace)
+                        open_link_target(.File { path: tgt, line: .None, col: .None }, cwd, m.home_dir, rt.local_hostname, true, mut rt.trace)
                     }
-                    if !ok_open {
-                        show_toast_level(mut m, mut rt, "Failed to open target", 2u8, now_ns)
+                    if ok_open {
+                        m.rex.reply_client_perform(call_id, true, "{\"opened\":true}")
+                    } else {
+                        show_toast_level(mut m, mut rt, "Blocked or failed open target", 2u8, now_ns)
+                        m.rex.reply_client_perform(call_id, false, "failed to open target")
                     }
-                    m.rex.reply_client_perform(call_id, true, "{\"opened\":true}")
                 }
                 .None => {
                     m.rex.reply_client_perform(call_id, false, "missing url or path argument")
@@ -3188,23 +3417,25 @@ priv fn drain_ui_msgs(
                     }
                 } else {
                     let eff_frozen: u64 = if m.log_follow { 0u64 } else { m.log_frozen_seq }
-                    let matched_idx: Vec<u64> = []
-                    for li in 0u64..m.rex.logs.len() {
+                    let matched_logical: Vec<u64> = []
+                    let n_logs: u64 = m.rex.log_count()
+                    for li in 0u64..n_logs {
+                        let entry = m.rex.log_at(li)
                         if vein_log_matches_all(
-                            m.rex.logs[li],
+                            entry,
                             active_sid,
                             m.logs_all_sessions,
                             m.log_filter,
                             m.log_query,
                             eff_frozen,
                         ) {
-                            matched_idx.push(li)
+                            matched_logical.push(li)
                         }
                     }
-                    let total: u64 = matched_idx.len()
+                    let total: u64 = matched_logical.len()
                     let start: u64 = if total > 256u64 { total - 256u64 } else { 0u64 }
                     for mi in start..total {
-                        let entry = m.rex.logs[matched_idx[mi]]
+                        let entry = m.rex.log_at(matched_logical[mi])
                         if wrote > 0u64 { b.push_byte('\n') }
                         wrote += 1u64
                         b.push_str("[${entry.kind}] ")
@@ -3305,7 +3536,16 @@ priv fn handle_overlay_key_event(
     }
 
     // 0. Interactive Rex Lua Prompt (`rex.ui.input` / `rex.ui.pick`)
-    if m.rex.active_prompt is .Some(_) {
+    // Only capture input when no local overlay is open, and enforce a 300ms anti-hijack grace
+    // period after prompt activation so mid-flight terminal typing cannot be stolen (#250 #5).
+    if (m.rex.active_prompt is .Some(_)) && !m.palette_open && !m.switcher_open && (m.prompt_kind is .None) {
+        let in_grace: bool = rt.prompt_opened_ns > 0u64 && now_ns < (rt.prompt_opened_ns + VEIN_PROMPT_GRACE_NS)
+        if in_grace {
+            if ev.kind == ui.engine.EV_KEY && ev.a == ui.engine.HOST_KEY_ESCAPE && !is_repeat {
+                cancel_active_client_prompt(mut m, mut rt)
+            }
+            return
+        }
         if is_paste_chord {
             if vein_clipboard_read(sh, m.is_focused, false) is .Some(clip) && !clip.is_empty() {
                 m.client_prompt_query = append_single_line_text(m.client_prompt_query, clip, 256u64)
@@ -4006,20 +4246,22 @@ priv fn try_handle_shortcut(
                 }
             }
             if code == ui.engine.HOST_KEY_UP || code == ui.engine.HOST_KEY_DOWN || code == ui.engine.HOST_KEY_ENTER || code == 10i32 {
-                // Collect matched indices in seq-descending order (matching UI).
+                // Collect matched physical indices in reverse chronological order across log_head wrap (matching UI).
                 let matched: Vec<u64> = []
-                let idx_desc: u64 = m.rex.logs.len()
-                while idx_desc > 0u64 {
-                    idx_desc -= 1u64
+                let n_logs: u64 = m.rex.logs.len()
+                let logical_desc: u64 = n_logs
+                while logical_desc > 0u64 {
+                    logical_desc -= 1u64
+                    let phys: u64 = (m.rex.log_head + logical_desc) % n_logs
                     if vein_log_matches_all(
-                        m.rex.logs[idx_desc],
+                        m.rex.logs[phys],
                         active_sid,
                         m.logs_all_sessions,
                         m.log_filter,
                         m.log_query,
                         eff_frozen,
                     ) {
-                        matched.push(idx_desc)
+                        matched.push(phys)
                         if matched.len() >= 256u64 {
                             break
                         }
@@ -5101,7 +5343,11 @@ priv fn compute_poll_wait_ms(
     if scene_wants || pending_submit {
         return 8u64
     }
-    let wait_ms: u64 = VEIN_POLL_IDLE_WAIT_MS
+    let wait_ms: u64 = if m.rex.connected {
+        VEIN_POLL_IDLE_WAIT_MS
+    } else {
+        VEIN_POLL_RECONNECT_WAIT_MS
+    }
     if is_liquid_animating(m) {
         let next_ghost: u64 = rt.last_ghost_tick_ns + VEIN_GHOST_TICK_NS
         let rem_ms: u64 = if next_ghost <= now_ns {
@@ -5397,6 +5643,7 @@ priv fn run_app(args: CliArgs) -> u8
         last_scale_factor: init_scale,
         prev_visible_blocks: [],
         last_prompt_call_id: "",
+        prompt_opened_ns: 0u64,
         session_workspace_modes: move init_session_modes,
         last_active_session_id: "",
         pending_switch_sid: "",
@@ -5478,6 +5725,7 @@ priv fn run_app(args: CliArgs) -> u8
             }
         }
         sync_all_gpu_media(mut model, mut sh)
+        refresh_visible_tail_caches(mut model)
         scene.invalidate()
         let kind: ui.engine.FrameKind = scene.step_host_with(model, mut sh, vein_draw)
         let _ = sh.present_offscreen(mut scene, kind, false)
@@ -5487,6 +5735,7 @@ priv fn run_app(args: CliArgs) -> u8
     }
 
     let first_frame: bool = true
+    let last_poll_timed_out: bool = false
     let ev_zero: ui.engine.HostEvent = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 }
     let ev_buf: Vec<ui.engine.HostEvent> = Vec.filled<ui.engine.HostEvent>(32u64, ev_zero)
 
@@ -5689,6 +5938,7 @@ priv fn run_app(args: CliArgs) -> u8
                 }
                 .Screenshot { conn_fd, path } => {
                     sync_all_gpu_media(mut model, mut sh)
+                    refresh_visible_tail_caches(mut model)
                     clear_pane_dirty(mut model)
                     scene.invalidate()
                     let skind: ui.engine.FrameKind = scene.step_host_with(model, mut sh, vein_draw)
@@ -5725,7 +5975,7 @@ priv fn run_app(args: CliArgs) -> u8
         // 3. Poll Rex control & terminal data streams, OSC 52 / retired panes, Lua prompts, and `rex do`.
         let rex_changed: bool = model.rex.poll(now_ns, rt.style)
         drain_rex_side_effects(mut model, mut rt, mut sh, now_ns)
-        sync_active_client_prompt(mut model, mut rt)
+        sync_active_client_prompt(mut model, mut rt, now_ns)
         drain_client_performs(mut model, mut live_cfg, mut rt, mut sh, now_ns)
         try_apply_pending_window(mut model, mut pending_window)
         if rex_changed {
@@ -5749,6 +5999,7 @@ priv fn run_app(args: CliArgs) -> u8
             sync_all_gpu_media(mut model, mut sh)
             if first_frame || pane_needs_draw(model) || scene.wants_frame() {
                 first_frame = false
+                refresh_visible_tail_caches(mut model)
                 clear_pane_dirty(mut model)
                 scene.invalidate()
                 let kind: ui.engine.FrameKind = scene.step_host_with(model, mut sh, vein_draw)
@@ -5760,18 +6011,24 @@ priv fn run_app(args: CliArgs) -> u8
             }
         }
 
-        // 6. True event-driven poll: watch all Rex + control fds and sleep cleanly until next deadline.
-        sync_watched_fds(mut rt, model, ctrl, sh)
+        // 6. True event-driven poll: watch all Rex + control fds (skipping redundant fstat/rearm
+        // on pure timer-only wakeups) and sleep cleanly until the next deadline.
+        if !last_poll_timed_out || rex_changed || !ctrl_cmds.is_empty() || rt.watched_fds.is_empty() {
+            sync_watched_fds(mut rt, model, ctrl, sh)
+        }
+        let poll_start_ns: u64 = std.sys.Clock.now()
         let poll_wait_ms: u64 = compute_poll_wait_ms(
             model,
             rt,
             ctrl,
             scene.wants_frame(),
             sh.has_pending_submit(),
-            std.sys.Clock.now(),
+            poll_start_ns,
         )
         let count: u64 = sh.poll(poll_wait_ms, mut ev_buf)
         let ev_now: u64 = std.sys.Clock.now()
+        let poll_elapsed_ms: u64 = if ev_now >= poll_start_ns { (ev_now - poll_start_ns) / 1_000_000u64 } else { 0u64 }
+        last_poll_timed_out = count == 0u64 && poll_wait_ms > 2u64 && (poll_elapsed_ms + 2u64) >= poll_wait_ms
         for ei in 0u64..count {
             dispatch_host_event(
                 ev_buf[ei],

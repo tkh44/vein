@@ -659,7 +659,7 @@ static uint32_t emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, c
             uint32_t i = start, brk = UINT32_MAX;
             while (i < n) {
                 float a = shaped[i].adv;
-                bool space = s[p0 + shaped[i].cluster] == ' ';
+                bool space = shaped[i].cluster < (len - p0) && s[p0 + shaped[i].cluster] == ' ';
                 if (w + a > box_w && i > start) {
                     // HostText.wrap consumes the first space if none in this run fit.
                     if (space && brk != i - 1u) brk = i;

@@ -168,10 +168,12 @@ typedef struct X11ClipState {
     xcb_atom_t        atom_incr;
     uint8_t          *buf;
     size_t            len;
+    size_t            buf_cap;
     bool              owns_sel;
     bool              has_local;
     uint8_t          *pend;
     size_t            pend_len;
+    size_t            pend_cap;
     uint64_t          pend_ns;
     bool              reading;
     bool              read_done;
@@ -209,8 +211,11 @@ static X11ClipState *x11_clip_acquire(const LinuxShell *s) {
         if (!slot && g_x11_clip[i].owner == NULL) slot = &g_x11_clip[i];
     }
     if (slot) {
+        ui_linux_scrub(slot->buf, slot->buf_cap);
         free(slot->buf);
+        ui_linux_scrub(slot->pend, slot->pend_cap);
         free(slot->pend);
+        ui_linux_scrub(slot->read_buf, slot->read_cap);
         free(slot->read_buf);
         memset(slot, 0, sizeof(*slot));
         slot->owner = s;
@@ -224,8 +229,11 @@ static void x11_clip_release(const LinuxShell *s) {
     pthread_mutex_lock(&g_x11_clip_mu);
     for (uint32_t i = 0u; i < UI_MAX_WINDOWS; i++) {
         if (g_x11_clip[i].owner == s) {
+            ui_linux_scrub(g_x11_clip[i].buf, g_x11_clip[i].buf_cap);
             free(g_x11_clip[i].buf);
+            ui_linux_scrub(g_x11_clip[i].pend, g_x11_clip[i].pend_cap);
             free(g_x11_clip[i].pend);
+            ui_linux_scrub(g_x11_clip[i].read_buf, g_x11_clip[i].read_cap);
             free(g_x11_clip[i].read_buf);
             memset(&g_x11_clip[i], 0, sizeof(g_x11_clip[i]));
             break;
@@ -235,9 +243,11 @@ static void x11_clip_release(const LinuxShell *s) {
 }
 
 static void x11_clip_clear_pend(X11ClipState *cs) {
+    ui_linux_scrub(cs->pend, cs->pend_cap);
     free(cs->pend);
     cs->pend = NULL;
     cs->pend_len = 0u;
+    cs->pend_cap = 0u;
     cs->pend_ns = 0uLL;
 }
 
@@ -1591,9 +1601,11 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                 pthread_mutex_lock(&g_x11_clip_mu);
                 cs->owns_sel = false;
                 cs->has_local = false;
+                ui_linux_scrub(cs->buf, cs->buf_cap);
                 free(cs->buf);
                 cs->buf = NULL;
                 cs->len = 0u;
+                cs->buf_cap = 0u;
                 pthread_mutex_unlock(&g_x11_clip_mu);
                 x11_clip_clear_pend(cs);
             }
@@ -1719,10 +1731,11 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *tex
     if (!cs) return 0uLL;
     if (len == 0u) {
         pthread_mutex_lock(&g_x11_clip_mu);
-        ui_linux_scrub(cs->buf, cs->len);
+        ui_linux_scrub(cs->buf, cs->buf_cap);
         free(cs->buf);
         cs->buf = NULL;
         cs->len = 0u;
+        cs->buf_cap = 0u;
         cs->has_local = false;
         cs->owns_sel = false;
         pthread_mutex_unlock(&g_x11_clip_mu);
@@ -1748,9 +1761,11 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *tex
     if (!dup) return 0uLL;
     memcpy(dup, text, len);
     pthread_mutex_lock(&g_x11_clip_mu);
+    ui_linux_scrub(cs->buf, cs->buf_cap);
     free(cs->buf);
     cs->buf = dup;
     cs->len = len;
+    cs->buf_cap = len;
     cs->has_local = true;
     cs->owns_sel = false;
     pthread_mutex_unlock(&g_x11_clip_mu);
@@ -1768,6 +1783,34 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *tex
         pthread_mutex_unlock(&g_x11_clip_mu);
     }
     return 1uLL;
+}
+
+static uint8_t *x11_latin1_to_utf8(const uint8_t *src, size_t len, size_t *out_len, size_t *out_cap) {
+    if (out_len) *out_len = 0u;
+    if (out_cap) *out_cap = 0u;
+    if (!src || len == 0u || !out_len || !out_cap) return NULL;
+    size_t need = 0u;
+    for (size_t i = 0u; i < len; i++) {
+        size_t add = src[i] < 0x80u ? 1u : 2u;
+        if (add > X11_CLIP_MAX - need) return NULL;
+        need += add;
+    }
+    if (need == 0u) return NULL;
+    uint8_t *dst = malloc(need);
+    if (!dst) return NULL;
+    size_t j = 0u;
+    for (size_t i = 0u; i < len; i++) {
+        uint8_t b = src[i];
+        if (b < 0x80u) {
+            dst[j++] = b;
+        } else {
+            dst[j++] = (uint8_t)(0xC0u | (b >> 6));
+            dst[j++] = (uint8_t)(0x80u | (b & 0x3Fu));
+        }
+    }
+    *out_len = j;
+    *out_cap = need;
+    return dst;
 }
 
 UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint64_t cap) {
@@ -1798,9 +1841,11 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint6
         pthread_mutex_lock(&g_x11_clip_mu);
         cs->owns_sel = false;
         cs->has_local = false;
+        ui_linux_scrub(cs->buf, cs->buf_cap);
         free(cs->buf);
         cs->buf = NULL;
         cs->len = 0u;
+        cs->buf_cap = 0u;
         pthread_mutex_unlock(&g_x11_clip_mu);
     }
     if (owner_win == s->xwin) return x11_clip_copy_out(cs->buf, cs->len, out, cap);
@@ -1811,9 +1856,11 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint6
     if (cs->has_local || cs->buf) {
         pthread_mutex_lock(&g_x11_clip_mu);
         cs->has_local = false;
+        ui_linux_scrub(cs->buf, cs->buf_cap);
         free(cs->buf);
         cs->buf = NULL;
         cs->len = 0u;
+        cs->buf_cap = 0u;
         pthread_mutex_unlock(&g_x11_clip_mu);
     }
     uint64_t peer_copied = 0uLL;
@@ -1823,10 +1870,12 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint6
     if (cs->atom_prop == XCB_ATOM_NONE) return 0uLL;
     xcb_atom_t targets[3] = { cs->atom_utf8, cs->atom_text_plain_utf8, XCB_ATOM_STRING };
     int xfd = xcb_get_file_descriptor(s->xcb);
+    xcb_atom_t got_target = XCB_ATOM_NONE;
     for (uint32_t ti = 0u; ti < 3u; ti++) {
         xcb_atom_t tgt = targets[ti];
         if (tgt == XCB_ATOM_NONE) continue;
         xcb_delete_property(s->xcb, s->xwin, cs->atom_prop);
+        ui_linux_scrub(cs->read_buf, cs->read_cap);
         free(cs->read_buf);
         cs->read_buf = NULL;
         cs->read_len = 0u;
@@ -1866,25 +1915,45 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint6
             }
         }
         cs->reading = false;
-        if (cs->read_ok) break;
+        if (cs->read_ok) { got_target = tgt; break; }
         if (!cs->read_done) break; // Timed out; avoid compounding waits across targets.
     }
     uint8_t *got = cs->read_buf;
     size_t got_len = cs->read_ok ? cs->read_len : 0u;
+    size_t got_cap = cs->read_cap;
     cs->read_buf = NULL;
     cs->read_len = 0u;
     cs->read_cap = 0u;
     if (!got || got_len == 0u) {
+        ui_linux_scrub(got, got_cap);
+        free(got);
+        return 0uLL;
+    }
+    if (got_target == XCB_ATOM_STRING) {
+        size_t ulen = 0u, ucap = 0u;
+        uint8_t *ubuf = x11_latin1_to_utf8(got, got_len, &ulen, &ucap);
+        ui_linux_scrub(got, got_cap);
+        free(got);
+        got = ubuf;
+        got_len = ulen;
+        got_cap = ucap;
+        if (!got || got_len == 0u) return 0uLL;
+    }
+    if (ui_utf8_clamp(got, got_len, got_len) != got_len) {
+        ui_linux_scrub(got, got_cap);
         free(got);
         return 0uLL;
     }
     if (!out || cap == 0uLL) {
+        x11_clip_clear_pend(cs);
         cs->pend = got;
         cs->pend_len = got_len;
+        cs->pend_cap = got_cap;
         cs->pend_ns = mono_ns();
         return (uint64_t)got_len;
     }
     uint64_t ret = x11_clip_copy_out(got, got_len, out, cap);
+    ui_linux_scrub(got, got_cap);
     free(got);
     return ret;
 }

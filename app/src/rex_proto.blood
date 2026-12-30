@@ -1341,8 +1341,24 @@ pub fn build_client_keymap_register_payload() -> str {
     "{\"actions\":[{\"name\":\"client.url.open\",\"kind\":\"client\",\"title\":\"Open URL or File\"},{\"name\":\"client.palette.toggle\",\"kind\":\"client\",\"title\":\"Toggle Command Palette\"},{\"name\":\"client.config.reload\",\"kind\":\"client\",\"title\":\"Reload Config\"},{\"name\":\"client.sidebar.toggle\",\"kind\":\"client\",\"title\":\"Toggle Sidebar\"},{\"name\":\"client.sidebar.activity.toggle\",\"kind\":\"client\",\"title\":\"Toggle Activity View\"},{\"name\":\"client.tab_style.toggle\",\"kind\":\"client\",\"title\":\"Toggle Tab Style\"},{\"name\":\"client.font.increase\",\"kind\":\"client\",\"title\":\"Increase Font Size\"},{\"name\":\"client.font.decrease\",\"kind\":\"client\",\"title\":\"Decrease Font Size\"},{\"name\":\"client.font.reset\",\"kind\":\"client\",\"title\":\"Reset Font Size\"},{\"name\":\"session.new\",\"kind\":\"client\",\"title\":\"New Session\"},{\"name\":\"session.switch\",\"kind\":\"client\",\"title\":\"Switch Session\"},{\"name\":\"session.select\",\"kind\":\"client\",\"title\":\"Select Session\"},{\"name\":\"session.rename\",\"kind\":\"client\",\"title\":\"Rename Session\"},{\"name\":\"session.close\",\"kind\":\"client\",\"title\":\"Close Session\"},{\"name\":\"session.undo_close\",\"kind\":\"client\",\"title\":\"Undo Close\"},{\"name\":\"client.tab.new\",\"kind\":\"client\",\"title\":\"New Tab\"},{\"name\":\"client.tab.close\",\"kind\":\"client\",\"title\":\"Close Tab\"},{\"name\":\"client.tab.next\",\"kind\":\"client\",\"title\":\"Next Tab\"},{\"name\":\"client.tab.previous\",\"kind\":\"client\",\"title\":\"Previous Tab\"},{\"name\":\"client.tab.goto\",\"kind\":\"client\",\"title\":\"Go to Tab\"},{\"name\":\"pane.split\",\"kind\":\"client\",\"title\":\"Split Pane\"},{\"name\":\"pane.close\",\"kind\":\"client\",\"title\":\"Close Pane\"},{\"name\":\"pane.zoom\",\"kind\":\"client\",\"title\":\"Zoom Pane\"},{\"name\":\"pane.focus\",\"kind\":\"client\",\"title\":\"Focus Pane\"}]}"
 }
 
+priv const REX_MAX_LAYOUT_NODES: u64 = 256u64
+priv const REX_MAX_PROMPT_ITEMS: u64 = 256u64
+
+priv fn is_valid_json_value(raw: str) -> bool {
+    if raw.is_empty() {
+        return false
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(raw)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let res: Result<bool, std.json.Bad> = try {
+        let _ = cur.raw()?
+        true
+    }
+    res is .Ok(true)
+}
+
 /// Builds a `client.reply` payload answering a `client_perform_requested` event.
-/// When `ok == true`, `result_or_err` may be empty (sends `null`) or raw JSON.
+/// When `ok == true`, `result_or_err` may be empty (sends `null`) or valid JSON (invalid raw strings are safely escaped).
 pub fn build_client_reply_payload(call_id: str, ok: bool, result_or_err: str) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(140u64 + result_or_err.len())
     b.push_str("{\"call_id\":")
@@ -1351,8 +1367,10 @@ pub fn build_client_reply_payload(call_id: str, ok: bool, result_or_err: str) ->
         b.push_str(",\"result\":")
         if result_or_err.is_empty() {
             b.push_str("null")
-        } else {
+        } else if is_valid_json_value(result_or_err) {
             b.push_str(result_or_err)
+        } else {
+            push_json_str(mut b, result_or_err)
         }
     } else {
         b.push_str(",\"error\":{\"code\":\"refused\",\"message\":")
@@ -1382,7 +1400,7 @@ pub fn build_client_action_payload(
             push_json_str(mut b, bid)
         }
     }
-    if !args_json.is_empty() && args_json != "{}" {
+    if !args_json.is_empty() && args_json != "{}" && is_valid_json_value(args_json) {
         b.push_str(",\"args\":")
         b.push_str(args_json)
     }
@@ -1445,6 +1463,21 @@ pub fn extract_spark_step(prev_spark: [u32], delta_bytes: u64) -> Vec<u32> {
     }
     out.push(sample)
     out
+}
+
+/// Zero-allocation in-place shift for a 24-bucket throughput sparkline ring.
+pub fn extract_spark_step_inplace(mut spark: Vec<u32>, delta_bytes: u64) {
+    let cap: u64 = 24u64
+    let sample: u32 = if delta_bytes > 4_000_000_000u64 { 4_000_000_000u32 } else { delta_bytes.to_u32() }
+    if spark.len() != cap {
+        let next: Vec<u32> = extract_spark_step(spark.view_of(), delta_bytes)
+        spark = move next
+        return
+    }
+    for i in 0u64..(cap - 1u64) {
+        spark[i] = spark[i + 1u64]
+    }
+    spark[cap - 1u64] = sample
 }
 
 pub fn format_log_entry_json(e: RexLogEntry) -> str {
@@ -1510,19 +1543,24 @@ pub fn parse_coord_item_json(line: str) -> Option<RexCoordItem> {
     }
     let id: u64 = cur.u64_or("id", 0u64) catch { _ => 0u64 }
     let ts_secs: u64 = cur.u64_or("ts", 0u64) catch { _ => 0u64 }
-    let lane: str = cur.str_or("lane", "in_flight") catch { _ => "in_flight" }
-    let agent: str = cur.str_or("agent", "agent") catch { _ => "agent" }
-    let target: str = cur.str_or("target", "") catch { _ => "" }
-    let block_id: str = cur.str_or("block_id", "") catch { _ => "" }
+    let lane: str = sanitize_untrusted_meta_str(cur.str_or("lane", "in_flight") catch { _ => "in_flight" }, 32u64)
+    let agent: str = sanitize_untrusted_meta_str(cur.str_or("agent", "agent") catch { _ => "agent" }, 64u64)
+    let target: str = sanitize_untrusted_meta_str(cur.str_or("target", "") catch { _ => "" }, 128u64)
+    let block_id: str = sanitize_untrusted_meta_str(cur.str_or("block_id", "") catch { _ => "" }, 128u64)
+    let clean_kind: str = sanitize_untrusted_meta_str(kind, 32u64)
+    let clean_text: str = sanitize_untrusted_meta_str(text, 512u64)
+    if clean_text.is_empty() && clean_kind.is_empty() {
+        return .None
+    }
     .Some(RexCoordItem {
         id,
         ts_secs,
-        kind: if kind.is_empty() { "note" } else { kind },
-        lane,
-        agent,
+        kind: if clean_kind.is_empty() { "note" } else { clean_kind },
+        lane: if lane.is_empty() { "in_flight" } else { lane },
+        agent: if agent.is_empty() { "agent" } else { agent },
         target,
         block_id,
-        text,
+        text: clean_text,
     })
 }
 
@@ -1563,34 +1601,34 @@ pub fn parse_lua_actions_payload(payload_raw: str) -> Vec<RexLuaAction> {
 }
 
 priv fn parse_client_prompt_cursor(p: std.json.Cursor) -> Option<RexClientPrompt> {
-    let call_id: str = p.str_or("call_id", "") catch { _ => "" }
+    let call_id: str = sanitize_untrusted_meta_str(p.str_or("call_id", "") catch { _ => "" }, 128u64)
     if call_id.is_empty() {
         return .None
     }
-    let action: str = p.str_or("action", "") catch { _ => "" }
+    let action: str = sanitize_untrusted_meta_str(p.str_or("action", "") catch { _ => "" }, 128u64)
     let body: std.json.Cursor = match p.opt_field("prompt") catch { _ => .None } {
         .Some(pc) => pc,
         .None => p,
     }
-    let kind: str = body.str_or("kind", "") catch { _ => "" }
-    let title: str = body.str_or("title", "") catch { _ => "" }
-    let placeholder: str = body.str_or("placeholder", "") catch { _ => "" }
-    let initial: str = body.str_or("initial", "") catch { _ => "" }
+    let kind: str = sanitize_untrusted_meta_str(body.str_or("kind", "") catch { _ => "" }, 32u64)
+    let title: str = sanitize_untrusted_meta_str(body.str_or("title", "") catch { _ => "" }, 256u64)
+    let placeholder: str = sanitize_untrusted_meta_str(body.str_or("placeholder", "") catch { _ => "" }, 256u64)
+    let initial: str = sanitize_untrusted_meta_str(body.str_or("initial", "") catch { _ => "" }, 512u64)
     let multiple: bool = body.bool_or("multiple", false) catch { _ => false }
     let allow_other: bool = body.bool_or("allow_other", false) catch { _ => false }
     let items: Vec<RexClientPromptItem> = []
     if (body.opt_field("items") catch { _ => .None }) is .Some(iarr_c) {
         let iarr: std.json.Cursor = iarr_c
-        while true {
+        while items.len() < REX_MAX_PROMPT_ITEMS {
             let next: Option<std.json.Cursor> = iarr.next_elem() catch { _ => .None }
             let .Some(el) = next else { break }
-            let id: str = el.str_or("id", "") catch { _ => "" }
-            let ititle: str = el.str_or("title", "") catch { _ => "" }
+            let id: str = sanitize_untrusted_meta_str(el.str_or("id", "") catch { _ => "" }, 128u64)
+            let ititle: str = sanitize_untrusted_meta_str(el.str_or("title", "") catch { _ => "" }, 256u64)
             if id.is_empty() && ititle.is_empty() {
                 continue
             }
-            let subtitle: str = el.str_or("subtitle", "") catch { _ => "" }
-            let detail: str = el.str_or("detail", "") catch { _ => "" }
+            let subtitle: str = sanitize_untrusted_meta_str(el.str_or("subtitle", "") catch { _ => "" }, 256u64)
+            let detail: str = sanitize_untrusted_meta_str(el.str_or("detail", "") catch { _ => "" }, 256u64)
             let eff_id: str = if id.is_empty() { ititle.clone() } else { id.clone() }
             let eff_ititle: str = if ititle.is_empty() { id.clone() } else { ititle.clone() }
             items.push(RexClientPromptItem {
@@ -1999,8 +2037,54 @@ priv fn hex_nibble(c: u8) -> i32 {
     -1i32
 }
 
-/// Converts OSC 7 `file://host/path` URLs into clean filesystem paths, decoding `%XX` escapes.
-pub fn normalize_pwd(raw: str) -> str {
+priv fn rex_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn ascii_eq_ignore_case_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if rex_ascii_lower_byte(a[i]) != rex_ascii_lower_byte(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_allowed_pwd_host(host: [u8], local_host: str) -> bool {
+    if host.is_empty() {
+        return true
+    }
+    let lh_lit: Vec<u8> = std.bytes.of_str("localhost")
+    if ascii_eq_ignore_case_bytes(host, lh_lit.view_of()) {
+        return true
+    }
+    if !local_host.is_empty() {
+        let local_bytes: Vec<u8> = std.bytes.of_str(local_host)
+        if ascii_eq_ignore_case_bytes(host, local_bytes.view_of()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_ctrl_byte(bytes: [u8]) -> bool {
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        if b < 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Converts OSC 7 `file://host/path` URLs into clean absolute local filesystem paths:
+/// - Accepts empty host, `localhost`, or matching `local_host` (case-insensitive) only.
+/// - Decodes `%XX` escapes and rejects any decoded control byte (`< 0x20` or `0x7F`).
+/// - Requires the resulting path to be absolute (`/`).
+pub fn normalize_pwd_for_host(raw: str, local_host: str) -> str {
     if raw.is_empty() {
         return ""
     }
@@ -2014,6 +2098,9 @@ pub fn normalize_pwd(raw: str) -> str {
         || bytes[5u64] != '/'
         || bytes[6u64] != '/'
     {
+        if bytes[0u64] != '/' || has_ctrl_byte(bytes.view_of()) {
+            return ""
+        }
         return raw.clone()
     }
     let start: u64 = 7u64
@@ -2021,24 +2108,44 @@ pub fn normalize_pwd(raw: str) -> str {
         start += 1u64
     }
     if start >= bytes.len() {
-        return raw.clone()
+        return ""
+    }
+    if !is_allowed_pwd_host(bytes.view_of()[7u64..start], local_host) {
+        return ""
     }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len() - start)
     let i: u64 = start
     while i < bytes.len() {
-        if bytes[i] == '%' && i + 2u64 < bytes.len() {
+        let ch: u8 = bytes[i]
+        if ch == '%' && i + 2u64 < bytes.len() {
             let hi: i32 = hex_nibble(bytes[i + 1u64])
             let lo: i32 = hex_nibble(bytes[i + 2u64])
             if hi >= 0i32 && lo >= 0i32 {
-                out.push_byte(((hi << 4i32) | lo).to_u8())
+                let dec: u8 = ((hi << 4i32) | lo).to_u8()
+                if dec < 0x20u8 || dec == 0x7fu8 {
+                    return ""
+                }
+                out.push_byte(dec)
                 i += 3u64
                 continue
             }
         }
-        out.push_byte(bytes[i])
+        if ch < 0x20u8 || ch == 0x7fu8 {
+            return ""
+        }
+        out.push_byte(ch)
         i += 1u64
     }
-    out.to_str() catch { _ => raw.clone() }
+    let decoded: str = out.to_str() catch { _ => return "" }
+    if decoded.is_empty() || !std.text.starts_with(decoded, "/") {
+        return ""
+    }
+    decoded
+}
+
+/// Strict local-only OSC 7 normalizer (empty or `localhost` host, no control bytes, absolute `/` path).
+pub fn normalize_pwd(raw: str) -> str {
+    normalize_pwd_for_host(raw, "")
 }
 
 priv fn normalize_agent_state(s: str) -> str {
@@ -2107,8 +2214,27 @@ priv fn parse_opt_updated_at(cur: std.json.Cursor) -> Option<u64> {
     }
 }
 
-/// Strips C0/DEL control bytes (including ESC/BEL) and caps untrusted OSC 7501 / title strings
-/// cleanly on a UTF-8 character boundary.
+/// Returns true for Unicode bidi control / override / isolate or zero-width spoofing codepoints.
+priv fn is_spoof_3byte_utf8(b0: u8, b1: u8, b2: u8) -> bool {
+    if b0 == 0xe2u8 && b1 == 0x80u8 {
+        // Zero-width space/non-joiner/joiner/LRM/RLM: U+200B..U+200F
+        if b2 >= 0x8bu8 && b2 <= 0x8fu8 { return true }
+        // Bidi embedding/override/PDF: U+202A..U+202E
+        if b2 >= 0xaau8 && b2 <= 0xaeu8 { return true }
+    }
+    if b0 == 0xe2u8 && b1 == 0x81u8 {
+        // Word joiner / invisible math / bidi isolates: U+2060..U+2069
+        if b2 >= 0xa0u8 && b2 <= 0xa9u8 { return true }
+    }
+    // UTF-8 BOM / zero-width no-break space: U+FEFF (EF BB BF)
+    if b0 == 0xefu8 && b1 == 0xbbu8 && b2 == 0xbfu8 {
+        return true
+    }
+    false
+}
+
+/// Strips C0/C1/DEL control bytes (including ESC/BEL), Unicode bidi overrides/isolates,
+/// and zero-width spoofing characters, capping untrusted strings cleanly on a UTF-8 boundary.
 pub fn sanitize_untrusted_meta_str(s: str, max_bytes: u64) -> str {
     if s.is_empty() || max_bytes == 0u64 {
         return ""
@@ -2144,9 +2270,26 @@ pub fn sanitize_untrusted_meta_str(s: str, max_bytes: u64) -> str {
         if i + seq_len > raw.len() || out.len() + seq_len > max_bytes {
             break
         }
+        // Validate continuation bytes.
+        let valid: bool = true
+        for k in 1u64..seq_len {
+            if (raw[i + k] & 0xc0u8) != 0x80u8 {
+                valid = false
+                break
+            }
+        }
+        if !valid {
+            i += 1u64
+            continue
+        }
         // Skip C1 control characters (U+0080..U+009F = 0xC2 0x80..0x9F).
         if seq_len == 2u64 && b == 0xc2u8 && raw[i + 1u64] >= 0x80u8 && raw[i + 1u64] <= 0x9fu8 {
             i += 2u64
+            continue
+        }
+        // Skip Unicode bidi overrides/isolates and zero-width spoofing characters.
+        if seq_len == 3u64 && is_spoof_3byte_utf8(b, raw[i + 1u64], raw[i + 2u64]) {
+            i += 3u64
             continue
         }
         for k in 0u64..seq_len {
@@ -2269,10 +2412,10 @@ pub fn parse_terminal_title_payload(payload_raw: str) -> RexTerminalTitle {
 pub fn parse_terminal_pwd_payload(payload_raw: str) -> RexTerminalPwd {
     let bytes: Vec<u8> = std.bytes.of_str(payload_raw)
     let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
-    let raw_pwd: str = cur.str_or("pwd", "") catch { _ => "" }
+    let raw_pwd: str = sanitize_untrusted_meta_str(cur.str_or("pwd", "") catch { _ => "" }, 1024u64)
     RexTerminalPwd {
-        pwd: normalize_pwd(raw_pwd),
-        owner_name: parse_owner_name(cur),
+        pwd: raw_pwd,
+        owner_name: sanitize_untrusted_meta_str(parse_owner_name(cur), 64u64),
     }
 }
 
@@ -2319,10 +2462,10 @@ pub fn parse_hosts_list_payload(payload_raw: str) -> Vec<RexHostEntry> {
     while true {
         let next: Option<std.json.Cursor> = arr.next_elem() catch { _ => .None }
         let .Some(el) = next else { break }
-        let id: str = el.str_or("id", "") catch { _ => "" }
-        let label: str = el.str_or("label", "") catch { _ => "" }
-        let icon: str = el.str_or("icon", "") catch { _ => "" }
-        let host_id: str = el.str_or("host_id", "") catch { _ => "" }
+        let id: str = sanitize_untrusted_meta_str(el.str_or("id", "") catch { _ => "" }, 128u64)
+        let label: str = sanitize_untrusted_meta_str(el.str_or("label", "") catch { _ => "" }, 128u64)
+        let icon: str = sanitize_untrusted_meta_str(el.str_or("icon", "") catch { _ => "" }, 64u64)
+        let host_id: str = sanitize_untrusted_meta_str(el.str_or("host_id", "") catch { _ => "" }, 128u64)
         let endpoints: Vec<str> = []
         if (el.opt_field("endpoints") catch { _ => .None }) is .Some(epc) {
             let ea: std.json.Cursor = epc
@@ -2493,7 +2636,7 @@ priv fn parse_event_msg(root: std.json.Cursor) -> RexControlMsg {
                 .None => p,
             }
             let sid: str = src.str_or("session_id", "") catch { _ => "" }
-            let lbl: str = src.str_or("label", "") catch { _ => "" }
+            let lbl: str = sanitize_untrusted_meta_str(src.str_or("label", "") catch { _ => "" }, 128u64)
             if !sid.is_empty() {
                 return .SessionCreated { session_id: sid, label: lbl }
             }
@@ -2522,7 +2665,7 @@ priv fn parse_event_msg(root: std.json.Cursor) -> RexControlMsg {
     if etype == "session_label_changed" {
         if epayload is .Some(p) {
             let sid: str = p.str_or("session_id", "") catch { _ => "" }
-            let lbl: str = p.str_or("label", "") catch { _ => "" }
+            let lbl: str = sanitize_untrusted_meta_str(p.str_or("label", "") catch { _ => "" }, 128u64)
             if !sid.is_empty() {
                 return .SessionLabelChanged { session_id: sid, label: lbl }
             }
@@ -2625,9 +2768,17 @@ priv fn parse_event_msg(root: std.json.Cursor) -> RexControlMsg {
                 return .BlockTitleChanged { session_id: sid, block_id: bid, title, owner_name: owner }
             }
             if ev_name == "pwd_changed" {
-                let raw_pwd: str = if bp is .Some(c) { c.str_or("pwd", "") catch { _ => "" } } else { "" }
-                let owner: str = if bp is .Some(c) { parse_owner_name(c) } else { "" }
-                return .BlockPwdChanged { session_id: sid, block_id: bid, pwd: normalize_pwd(raw_pwd), owner_name: owner }
+                let raw_pwd: str = if bp is .Some(c) {
+                    sanitize_untrusted_meta_str(c.str_or("pwd", "") catch { _ => "" }, 1024u64)
+                } else {
+                    ""
+                }
+                let owner: str = if bp is .Some(c) {
+                    sanitize_untrusted_meta_str(parse_owner_name(c), 64u64)
+                } else {
+                    ""
+                }
+                return .BlockPwdChanged { session_id: sid, block_id: bid, pwd: raw_pwd, owner_name: owner }
             }
             if ev_name == "program_status_changed" {
                 let status: RexProgramStatus = if bp is .Some(c) {
@@ -2690,7 +2841,7 @@ pub fn parse_sessions_array(cur: std.json.Cursor) -> Vec<RexSessionSummary> {
         let next: Option<std.json.Cursor> = arr.next_elem() catch { _ => .None }
         let .Some(el) = next else { break }
         let sid: str = el.str_or("session_id", "") catch { _ => "" }
-        let lbl: str = el.str_or("label", "") catch { _ => "" }
+        let lbl: str = sanitize_untrusted_meta_str(el.str_or("label", "") catch { _ => "" }, 128u64)
         if !sid.is_empty() {
             out.push(RexSessionSummary { session_id: sid, label: lbl })
         }
@@ -2727,13 +2878,15 @@ priv fn parse_rect(cur: std.json.Cursor) -> RexRect {
 priv fn parse_layout_tree(
     node: std.json.Cursor,
     depth: u64,
+    mut node_budget: u64,
     mut slots: Vec<RexPaneSlot>,
     mut dividers: Vec<RexDivider>,
     mut nodes: Vec<RexLayoutNode>,
 ) -> Option<u64> {
-    if depth > 32u64 {
+    if depth > 32u64 || node_budget == 0u64 {
         return .None
     }
+    node_budget -= 1u64
     let rect: RexRect = match node.opt_field("rect") catch { _ => .None } {
         .Some(rc) => parse_rect(rc),
         .None => RexRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 },
@@ -2767,12 +2920,12 @@ priv fn parse_layout_tree(
             })
         }
         let b_idx: Option<u64> = if (sp.opt_field("before") catch { _ => .None }) is .Some(bf) {
-            parse_layout_tree(bf, depth + 1u64, mut slots, mut dividers, mut nodes)
+            parse_layout_tree(bf, depth + 1u64, mut node_budget, mut slots, mut dividers, mut nodes)
         } else {
             .None
         }
         let a_idx: Option<u64> = if (sp.opt_field("after") catch { _ => .None }) is .Some(af) {
-            parse_layout_tree(af, depth + 1u64, mut slots, mut dividers, mut nodes)
+            parse_layout_tree(af, depth + 1u64, mut node_budget, mut slots, mut dividers, mut nodes)
         } else {
             .None
         }
@@ -2984,7 +3137,7 @@ pub fn parse_session_view_cursor(vc: std.json.Cursor) -> Option<RexSessionView> 
     if sid.is_empty() {
         return .None
     }
-    let label: str = vc.str_or("label", "") catch { _ => "" }
+    let label: str = sanitize_untrusted_meta_str(vc.str_or("label", "") catch { _ => "" }, 128u64)
     let rev: u64 = vc.u64_or("revision", 0u64) catch { _ => 0u64 }
     let active_wid: Option<str> = opt_nonempty_str(vc, "active_window_id")
     let windows: Vec<RexWindowView> = []
@@ -2994,7 +3147,7 @@ pub fn parse_session_view_cursor(vc: std.json.Cursor) -> Option<RexSessionView> 
             let next_w: Option<std.json.Cursor> = wi.next_elem() catch { _ => .None }
             let .Some(wc) = next_w else { break }
             let wid: str = wc.str_or("window_id", "") catch { _ => "" }
-            let wlabel: str = wc.str_or("label", "Window") catch { _ => "Window" }
+            let wlabel: str = sanitize_untrusted_meta_str(wc.str_or("label", "Window") catch { _ => "Window" }, 128u64)
             let fbid: Option<str> = opt_nonempty_str(wc, "focused_block_id")
             let zbid: Option<str> = opt_nonempty_str(wc, "zoomed_block_id")
             let tzbid: Option<str> = opt_nonempty_str(wc, "tiled_zoomed_block_id")
@@ -3016,7 +3169,8 @@ pub fn parse_session_view_cursor(vc: std.json.Cursor) -> Option<RexSessionView> 
                     }
                     if slots.is_empty() {
                         if (lc.opt_field("layout") catch { _ => .None }) is .Some(lay) {
-                            root_node = parse_layout_tree(lay, 0u64, mut slots, mut dividers, mut nodes)
+                            let node_budget: u64 = REX_MAX_LAYOUT_NODES
+                            root_node = parse_layout_tree(lay, 0u64, mut node_budget, mut slots, mut dividers, mut nodes)
                         }
                     }
                     if (lc.opt_field("blocks") catch { _ => .None }) is .Some(barr) {
@@ -3028,7 +3182,7 @@ pub fn parse_session_view_cursor(vc: std.json.Cursor) -> Option<RexSessionView> 
                             if !bid.is_empty() {
                                 blocks.push(RexBlockInfo {
                                     block_id: bid,
-                                    label: bc.str_or("label", "shell") catch { _ => "shell" },
+                                    label: sanitize_untrusted_meta_str(bc.str_or("label", "shell") catch { _ => "shell" }, 128u64),
                                     creator_name: bc.str_or("creator_name", "") catch { _ => "" },
                                     flavor: bc.str_or("flavor", "") catch { _ => "" },
                                 })

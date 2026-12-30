@@ -15,6 +15,9 @@ pub const VEIN_RESTART_EXIT_CODE: u8 = 42u8
 /// Maximum retained entries in `EventTraceRing`.
 pub const CTRL_TRACE_CAP: u64 = 64u64
 
+/// Maximum UTF-8 byte length accepted per `inject text <utf8>` command.
+pub const CTRL_MAX_INJECT_TEXT_BYTES: u64 = 1_024u64
+
 priv const CTRL_MAX_CONNS: u64 = 16u64
 priv const CTRL_MAX_LINE_BYTES: u64 = 16_384u64
 priv const CTRL_READ_CHUNK: u64 = 1_024u64
@@ -104,6 +107,7 @@ pub struct EventTraceEntry {
 pub struct EventTraceRing {
     pub enabled: bool,
     pub next_seq: u64,
+    pub head: u64,
     pub entries: Vec<EventTraceEntry>,
 }
 
@@ -134,6 +138,7 @@ pub fn EventTraceRing.new() -> EventTraceRing {
     EventTraceRing {
         enabled: false,
         next_seq: 1u64,
+        head: 0u64,
         entries: Vec.with_capacity<EventTraceEntry>(CTRL_TRACE_CAP),
     }
 }
@@ -142,8 +147,23 @@ pub fn EventTraceRing.set_enabled(mut ring: EventTraceRing, on: bool) {
     ring.enabled = on
 }
 
+pub fn EventTraceRing.len(ring: EventTraceRing) -> u64 {
+    ring.entries.len()
+}
+
+/// Maps a chronological logical index `0..ring.len()` (oldest to newest) to its physical
+/// slot in `ring.entries`.
+pub fn EventTraceRing.slot_at(ring: EventTraceRing, logical_idx: u64) -> u64 {
+    let n: u64 = ring.entries.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    (ring.head + logical_idx) % n
+}
+
 pub fn EventTraceRing.clear(mut ring: EventTraceRing) {
     ring.entries = Vec.with_capacity<EventTraceEntry>(CTRL_TRACE_CAP)
+    ring.head = 0u64
     ring.next_seq = 1u64
 }
 
@@ -161,21 +181,7 @@ pub fn EventTraceRing.record_raw(
     }
     let seq: u64 = ring.next_seq
     ring.next_seq += 1u64
-    if ring.entries.len() >= CTRL_TRACE_CAP {
-        let prev: Vec<EventTraceEntry> = std.mem.replace(mut ring.entries, Vec.with_capacity<EventTraceEntry>(CTRL_TRACE_CAP))
-        for i in 1u64..prev.len() {
-            ring.entries.push(EventTraceEntry {
-                seq: prev[i].seq,
-                kind: prev[i].kind,
-                mods: prev[i].mods,
-                a: prev[i].a,
-                b: prev[i].b,
-                route: prev[i].route.clone(),
-                detail: prev[i].detail.clone(),
-            })
-        }
-    }
-    ring.entries.push(EventTraceEntry {
+    let entry: EventTraceEntry = EventTraceEntry {
         seq,
         kind,
         mods,
@@ -183,7 +189,14 @@ pub fn EventTraceRing.record_raw(
         b,
         route: route.clone(),
         detail: detail.clone(),
-    })
+    }
+    if ring.entries.len() < CTRL_TRACE_CAP {
+        ring.entries.push(move entry)
+    } else {
+        let slot: u64 = ring.head % CTRL_TRACE_CAP
+        ring.entries[slot] = move entry
+        ring.head = (slot + 1u64) % CTRL_TRACE_CAP
+    }
 }
 
 pub fn EventTraceRing.record(mut ring: EventTraceRing, ev: ui.engine.HostEvent, route: str, detail: str) {
@@ -217,19 +230,21 @@ priv fn ctrl_push_rect(mut out: std.bytes.Bytes, r: RexRect) {
     out.push_str("}")
 }
 
-/// Serializes the trace ring to a single-line JSON object.
+/// Serializes the trace ring to a single-line JSON object in chronological (oldest-to-newest) order.
 pub fn EventTraceRing.to_json(ring: EventTraceRing) -> str {
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + ring.entries.len() * 96u64)
+    let n: u64 = ring.entries.len()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + n * 96u64)
     b.push_str("{\"enabled\":")
     b.push_str(if ring.enabled { "true" } else { "false" })
     b.push_str(",\"count\":")
-    b.push_u64(ring.entries.len())
+    b.push_u64(n)
     b.push_str(",\"cap\":")
     b.push_u64(CTRL_TRACE_CAP)
     b.push_str(",\"entries\":[")
-    for i in 0u64..ring.entries.len() {
+    for i in 0u64..n {
         if i > 0u64 { b.push_str(",") }
-        let e = ring.entries[i]
+        let slot: u64 = (ring.head + i) % n
+        let e = ring.entries[slot]
         b.push_str("{\"seq\":")
         b.push_u64(e.seq)
         b.push_str(",\"kind\":")
@@ -575,6 +590,9 @@ pub fn parse_live_inject_line(spec: str) -> Result<LiveInjectAction, str> {
         if arg_raw.is_empty() {
             return .Err("usage: inject text <utf8>")
         }
+        if std.bytes.of_str(arg_raw).len() > CTRL_MAX_INJECT_TEXT_BYTES {
+            return .Err("text_too_long")
+        }
         return .Ok(.Text { text: arg_raw.clone() })
     }
 
@@ -795,28 +813,121 @@ pub fn LiveCtrl.disabled() -> LiveCtrl {
     ctrl_disabled_with_path("")
 }
 
-/// Opens the default control socket (`$VEIN_CONTROL_SOCK` or `$XDG_RUNTIME_DIR/vein/control.sock`).
-pub fn LiveCtrl.open() -> LiveCtrl needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
-    let path: str = default_vein_control_socket_path()
-    LiveCtrl.open_path(path)
+priv fn ctrl_is_shared_parent_dir(dir: str) -> bool {
+    dir == "/" || dir == "/tmp" || dir == "/var/tmp" || dir == "/run"
 }
 
-/// Opens a non-blocking, owner-only (`0700` dir / `0600` socket) Unix control socket at `path`.
+/// Verifies `dir` exists as a real non-symlink directory without modifying its mode bits.
+priv fn ctrl_verify_existing_dir(dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    if dir.is_empty() {
+        return .Err("empty directory path")
+    }
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(dir, .ReadNonBlockNoFollow)
+    let .Ok(dfd) = move fd_res else {
+        return .Err("control socket parent '${dir}' is missing or a symlink")
+    }
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(dfd)
+    let _ = try std.sys.Fs.close(move dfd)
+    match st_res {
+        .Ok(st) => if st.kind is .Dir { .Ok(()) } else { .Err("'${dir}' is not a directory") },
+        .Err(_) => .Err("failed to stat '${dir}'"),
+    }
+}
+
+/// Pins `path`'s parent directory via `O_NOFOLLOW`, confirms via `fstatat(..., AT_SYMLINK_NOFOLLOW)`
+/// that the leaf is a Unix domain socket (`S_ISSOCK`) owned by the current effective UID, and
+/// unlinks it via `unlinkat`. Refuses to unlink symlinks, regular files, or another user's socket.
+priv fn ctrl_unlink_owned_socket(path: str) -> bool needs { std.os.Libc } {
+    if path.is_empty() {
+        return false
+    }
+    let .Some(my_uid) = std.os.current_euid() else {
+        return false
+    }
+    let leaf_res: Result<str, std.NotFound> = try std.path.file_name(path)
+    let .Ok(leaf) = leaf_res else {
+        return false
+    }
+    if leaf.is_empty() || leaf == "." || leaf == ".." {
+        return false
+    }
+    let parent: str = match try std.path.parent(path) {
+        .Ok(p) => if p.is_empty() { "." } else { p },
+        .Err(_) => ".",
+    }
+    let dir_res: Result<std.os.DirFd, std.os.Errno> = try std.os.DirFd.open_dir_nofollow(parent)
+    let .Ok(dir) = move dir_res else {
+        return false
+    }
+    let st_res: Result<std.sys.CStat, std.os.Errno> = try dir.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)
+    let can_unlink: bool = match st_res {
+        .Ok(cst) => {
+            let mode: u16 = std.sys.stat_mode(cst)
+            let is_sock: bool = (mode & 0xF000u16) == 0xC000u16
+            let same_owner: bool = std.sys.stat_uid(cst) == my_uid
+            is_sock && same_owner
+        }
+        .Err(_) => false,
+    }
+    let removed: bool = if can_unlink {
+        let ul_res: Result<(), std.os.Errno> = try dir.unlink_at(leaf, 0i32)
+        ul_res is .Ok(_)
+    } else {
+        false
+    }
+    std.os.DirFd.close_quiet(move dir)
+    removed
+}
+
+/// Opens the default control socket (`$VEIN_CONTROL_SOCK` or `$XDG_RUNTIME_DIR/vein/control.sock`).
+/// Enforces `0700` on `vein_runtime_dir()`, but never `fchmod`s the parent directory of a
+/// custom `$VEIN_CONTROL_SOCK` located outside `vein_runtime_dir()`.
+pub fn LiveCtrl.open() -> LiveCtrl needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let path: str = default_vein_control_socket_path()
+    let runtime_dir: str = vein_runtime_dir()
+    let parent: str = match try std.path.parent(path) {
+        .Ok(p) => p,
+        .Err(_) => "",
+    }
+    let harden_parent: bool = !runtime_dir.is_empty() && parent == runtime_dir
+    ctrl_open_path_ex(path, harden_parent)
+}
+
+/// Opens a non-blocking, owner-only (`0600` socket) Unix control socket at `path`.
+/// Hardens `path`'s parent directory to `0700` unless it is a shared system directory
+/// (`/`, `/tmp`, `/var/tmp`, `/run`).
 /// On Windows, returns a disabled no-op `LiveCtrl` cleanly (zero `ENOSYS` error).
 /// Probes for a live listener first so a second Vein instance never unlinks a running
-/// instance's socket; unlinks stale sockets (`ECONNREFUSED`) automatically.
+/// instance's socket; unlinks stale sockets (`ECONNREFUSED`) only after pinning the parent
+/// dir and confirming the target is an owned `S_ISSOCK` (never a symlink or regular file).
 pub fn LiveCtrl.open_path(path: str) -> LiveCtrl needs { std.sys.Fs, std.os.Libc } {
+    let parent: str = match try std.path.parent(path) {
+        .Ok(p) => p,
+        .Err(_) => "",
+    }
+    let harden_parent: bool = !parent.is_empty() && !ctrl_is_shared_parent_dir(parent)
+    ctrl_open_path_ex(path, harden_parent)
+}
+
+priv fn ctrl_open_path_ex(path: str, harden_parent: bool) -> LiveCtrl needs { std.sys.Fs, std.os.Libc } {
     if std.os.target() is .Windows || path.is_empty() {
         return LiveCtrl.disabled()
     }
     let parent_res: Result<str, std.NotFound> = try std.path.parent(path)
     if parent_res is .Ok(parent) && !parent.is_empty() {
-        if ensure_private_dir(parent) is .Err(_) {
-            return ctrl_disabled_with_path(path)
+        if harden_parent {
+            if ensure_private_dir(parent) is .Err(_) {
+                return ctrl_disabled_with_path(path)
+            }
+        } else {
+            if ctrl_verify_existing_dir(parent) is .Err(_) {
+                return ctrl_disabled_with_path(path)
+            }
         }
     }
 
-    // Probe existing socket: only unlink if definitely stale (ECONNREFUSED).
+    // Probe existing socket: only unlink if definitely stale (ECONNREFUSED) AND verified
+    // via pinned dirfd + fstatat(AT_SYMLINK_NOFOLLOW) to be an owned Unix socket.
     let probe: Result<std.os.Fd, std.os.Errno> = try std.os.unix_connect_nonblocking(path)
     match move probe {
         .Ok(pfd) => {
@@ -825,7 +936,9 @@ pub fn LiveCtrl.open_path(path: str) -> LiveCtrl needs { std.sys.Fs, std.os.Libc
         }
         .Err(e) => {
             if e.code == std.os.ECONNREFUSED {
-                let _ = try std.os.Libc.unlink(path)
+                if !ctrl_unlink_owned_socket(path) {
+                    return ctrl_disabled_with_path(path)
+                }
             } else if e.code != std.os.ENOENT {
                 return ctrl_disabled_with_path(path)
             }
@@ -842,7 +955,7 @@ pub fn LiveCtrl.open_path(path: str) -> LiveCtrl needs { std.sys.Fs, std.os.Libc
     let nb_res: Result<(), std.os.Errno> = try std.os.set_nonblocking(fd)
     if nb_res is .Err(_) {
         std.os.close_quiet(move fd)
-        let _ = try std.os.Libc.unlink(path)
+        let _ = ctrl_unlink_owned_socket(path)
         return ctrl_disabled_with_path(path)
     }
 
@@ -930,6 +1043,15 @@ pub fn LiveCtrl.reply(mut ctrl: LiveCtrl, conn_fd: i32, response: str) needs { s
         ctrl_close_raw(conn_fd)
         return
     }
+    // Enforce CTRL_MAX_CONNS on queued outbound replies too (drain first to reclaim finished slots).
+    if ctrl.conns.len() >= CTRL_MAX_CONNS {
+        ctrl.flush_writes(ctrl.last_poll_ns)
+    }
+    if ctrl.conns.len() >= CTRL_MAX_CONNS {
+        let _ = try std.os.Libc.shutdown(conn_fd, std.os.SHUT_WR)
+        ctrl_close_raw(conn_fd)
+        return
+    }
     // Queue remainder for non-blocking drain in subsequent poll ticks.
     ctrl.conns.push(LiveCtrlConn {
         fd: conn_fd,
@@ -996,7 +1118,7 @@ pub fn LiveCtrl.close_listener(mut ctrl: LiveCtrl) needs { std.os.Libc } {
         ctrl.listen_fd = -1i32
     }
     if ctrl.owns_socket && !ctrl.path.is_empty() {
-        let _ = try std.os.Libc.unlink(ctrl.path)
+        let _ = ctrl_unlink_owned_socket(ctrl.path)
         ctrl.owns_socket = false
     }
 }
@@ -1487,7 +1609,8 @@ pub fn LiveCtrl.poll(mut ctrl: LiveCtrl, now_ns: u64) -> Vec<LiveCtrlCmd> needs 
         })
     }
 
-    // Preserve any newly queued outbound replies pushed by `ctrl.reply(...)` during dispatch.
+    // Preserve any newly queued outbound replies pushed by `ctrl.reply(...)` during dispatch,
+    // strictly enforcing `CTRL_MAX_CONNS` across combined inbound + outbound descriptors.
     for j in 0u64..ctrl.conns.len() {
         let qfd: i32 = ctrl.conns[j].fd
         let qop: u64 = ctrl.conns[j].opened_ns
@@ -1495,6 +1618,11 @@ pub fn LiveCtrl.poll(mut ctrl: LiveCtrl, now_ns: u64) -> Vec<LiveCtrlCmd> needs 
         let qrb: Vec<u8> = std.mem.replace(mut ctrl.conns[j].buf, [])
         let qob: Vec<u8> = std.mem.replace(mut ctrl.conns[j].out_buf, [])
         let qoo: u64 = ctrl.conns[j].out_off
+        if keep.len() >= CTRL_MAX_CONNS {
+            let _ = try std.os.Libc.shutdown(qfd, std.os.SHUT_WR)
+            ctrl_close_raw(qfd)
+            continue
+        }
         keep.push(LiveCtrlConn {
             fd: qfd,
             buf: move qrb,
@@ -1527,24 +1655,42 @@ test "EventTraceRing caps at 64 entries and serializes JSON cleanly" {
     let ring: EventTraceRing = EventTraceRing.new()
     assert !ring.enabled
     ring.record_raw(ui.engine.EV_SCROLL, 0u32, 0i32, 960i32, "pane", "ignored while off")
+    assert ring.len() == 0u64
     assert ring.entries.is_empty()
 
     ring.set_enabled(true)
     for i in 0u64..70u64 {
         ring.record_raw(ui.engine.EV_SCROLL, 0u32, 0i32, (i.to_i32()) * 16i32, "pane", "step ${i}")
     }
+    assert ring.len() == CTRL_TRACE_CAP
     assert ring.entries.len() == CTRL_TRACE_CAP
-    assert ring.entries[0u64].seq == 7u64
-    assert ring.entries[63u64].seq == 70u64
+    assert ring.head == 6u64
+    assert ring.entries[ring.slot_at(0u64)].seq == 7u64
+    assert ring.entries[ring.slot_at(63u64)].seq == 70u64
+    // Verify chronological order across the wrap boundary.
+    for k in 0u64..CTRL_TRACE_CAP {
+        assert ring.entries[ring.slot_at(k)].seq == 7u64 + k
+    }
 
     let json: str = ring.to_json()
     assert json.contains("\"enabled\":true")
     assert json.contains("\"count\":64")
     assert json.contains("\"kind_name\":\"EV_SCROLL\"")
     assert json.contains("\"route\":\"pane\"")
+    assert json.contains("\"entries\":[{\"seq\":7,")
     assert json.contains("\"detail\":\"step 69\"")
 
+    // Multi-lap wraparound preserves exact oldest-to-newest order.
+    for i in 70u64..200u64 {
+        ring.record_raw(ui.engine.EV_KEY, 0u32, i.to_i32(), 0i32, "pane", "lap ${i}")
+    }
+    assert ring.len() == CTRL_TRACE_CAP
+    assert ring.entries[ring.slot_at(0u64)].seq == 137u64
+    assert ring.entries[ring.slot_at(63u64)].seq == 200u64
+
     ring.clear()
+    assert ring.len() == 0u64
+    assert ring.head == 0u64
     assert ring.entries.is_empty()
     assert ring.next_seq == 1u64
 }
@@ -1819,5 +1965,82 @@ test "LiveCtrl.reply delivers large JSON non-blockingly and close_listener unlin
         }
         assert total == expected_len
         assert !ctrl.has_pending_writes()
+    }
+}
+
+test "parse_live_inject_line enforces 1024-byte text cap and returns text_too_long" {
+    let ok_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1_040u64)
+    ok_b.push_str("text ")
+    for _ in 0u64..1_024u64 {
+        ok_b.push_byte('x')
+    }
+    let ok_line: str = ok_b.to_str() catch { _ => "" }
+    let .Ok(act) = parse_live_inject_line(ok_line) else { assert false; return }
+    match act {
+        .Text { text } => assert std.bytes.of_str(text).len() == 1_024u64,
+        _ => { assert false }
+    }
+
+    let big_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1_050u64)
+    big_b.push_str("inject text ")
+    for _ in 0u64..1_025u64 {
+        big_b.push_byte('y')
+    }
+    let big_line: str = big_b.to_str() catch { _ => "" }
+    match parse_live_inject_line(big_line) {
+        .Err(msg) => assert msg == "text_too_long",
+        .Ok(_) => { assert false }
+    }
+}
+
+test "LiveCtrl stale-socket cleanup refuses to unlink symlinks or regular files and custom parent mode is preserved" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let dir: str = "/tmp/vein-ctrl-stale-test-${std.os.current_pid()}"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        defer {
+            let _ = try std.sys.Fs.remove_tree(dir)
+        }
+
+        // 1. Regular file at socket path must NOT be unlinked.
+        let reg_path: str = "${dir}/reg.sock"
+        let _ = try std.sys.Fs.write(reg_path, std.bytes.of_str("keep-me"))
+        assert !ctrl_unlink_owned_socket(reg_path)
+        let c1: LiveCtrl = ctrl_open_path_ex(reg_path, false)
+        assert !c1.is_active()
+        assert (std.sys.Fs.exists(reg_path) catch { _ => false })
+
+        // 2. Symlink pointing to a stale owned socket must NOT be unlinked.
+        let real_stale: str = "${dir}/real.sock"
+        let l_res: Result<std.os.Fd, std.os.Errno> = try std.os.unix_listen_with_mode(real_stale, 4i32, CTRL_SOCK_MODE_0600)
+        let .Ok(lfd) = move l_res else { assert false; return }
+        std.os.close_quiet(move lfd) // leaves stale socket on disk -> ECONNREFUSED on connect
+
+        let link_sock: str = "${dir}/link.sock"
+        let _ = try std.os.symlink(real_stale, link_sock)
+        assert !ctrl_unlink_owned_socket(link_sock)
+        let c2: LiveCtrl = ctrl_open_path_ex(link_sock, false)
+        assert !c2.is_active()
+        assert (std.sys.Fs.exists(link_sock) catch { _ => false })
+        assert (std.sys.Fs.exists(real_stale) catch { _ => false })
+
+        // 3. Real stale owned socket IS cleanly unlinked & rebound; with harden_parent=false,
+        //    custom parent directory mode (e.g. 0755) is NOT overwritten to 0700.
+        let custom_dir: str = "${dir}/custom-parent"
+        let _ = try std.sys.Fs.create_dir_mode(custom_dir, 493u32) // 0o755
+        let .Ok(pre_st) = (try std.sys.Fs.stat(custom_dir)) else { assert false; return }
+        let pre_mode: u16 = pre_st.mode & 0o777u16
+
+        let custom_sock: str = "${custom_dir}/vein.sock"
+        let l2_res: Result<std.os.Fd, std.os.Errno> = try std.os.unix_listen_with_mode(custom_sock, 4i32, CTRL_SOCK_MODE_0600)
+        let .Ok(lfd2) = move l2_res else { assert false; return }
+        std.os.close_quiet(move lfd2)
+
+        let c3: LiveCtrl = ctrl_open_path_ex(custom_sock, false)
+        assert c3.is_active()
+        let .Ok(post_st) = (try std.sys.Fs.stat(custom_dir)) else { assert false; return }
+        assert (post_st.mode & 0o777u16) == pre_mode
+        c3.close()
+        assert !(std.sys.Fs.exists(custom_sock) catch { _ => true })
     }
 }

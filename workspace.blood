@@ -21,7 +21,6 @@ Workspace {
         "pkg/ui/render_plan",
         "pkg/ui/terminal",
         "pkg/ui/tokens",
-        "pkg/verify",
         "pkg/vt",
     ]
 }

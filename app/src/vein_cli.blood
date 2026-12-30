@@ -286,16 +286,24 @@ pub fn send_vein_ctl(cmd_line: str) -> Result<str, str> needs { std.os.Libc, std
 // Declarative Layout JSON parser & exporter (`vein layout apply | export`)
 // ---------------------------------------------------------------------------
 
+priv const CLI_MAX_LAYOUT_NODES: u64 = 128u64
+priv const CLI_MAX_LAYOUT_FILE_BYTES: u64 = 1_048_576u64
+
 priv fn convert_layout_node_to_rex(
     node: std.json.Cursor,
     default_cwd: str,
     allow_shell: bool,
     depth: u64,
+    mut node_budget: u64,
     mut out: std.bytes.Bytes,
 ) -> Result<(), str> {
     if depth > 32u64 {
         return .Err("layout tree exceeds maximum depth 32")
     }
+    if node_budget == 0u64 {
+        return .Err("layout tree exceeds maximum node limit (${CLI_MAX_LAYOUT_NODES})")
+    }
+    node_budget -= 1u64
     let ntype: str = node.str_or("type", "") catch { _ => "" }
     if !ntype.is_empty() && ntype != "split" && ntype != "pane" {
         return .Err("invalid layout node type '${ntype}' (expected 'split' or 'pane')")
@@ -326,12 +334,12 @@ priv fn convert_layout_node_to_rex(
         if rv < 10u64 { out.push_byte('0') }
         out.push_u64(rv)
         out.push_str(",\"before\":")
-        match convert_layout_node_to_rex(bf, default_cwd, allow_shell, depth + 1u64, mut out) {
+        match convert_layout_node_to_rex(bf, default_cwd, allow_shell, depth + 1u64, mut node_budget, mut out) {
             .Ok(_) => {}
             .Err(e) => return .Err(e),
         }
         out.push_str(",\"after\":")
-        match convert_layout_node_to_rex(af, default_cwd, allow_shell, depth + 1u64, mut out) {
+        match convert_layout_node_to_rex(af, default_cwd, allow_shell, depth + 1u64, mut node_budget, mut out) {
             .Ok(_) => {}
             .Err(e) => return .Err(e),
         }
@@ -349,7 +357,7 @@ priv fn convert_layout_node_to_rex(
         if str_opt is .Some(cmd_s) {
             if !cmd_s.is_empty() {
                 if !allow_shell {
-                    return .Err("layout uses shell string command '${cmd_s}'; pass --allow-shell (or --yes) or use an argv array [\"prog\", \"arg\"]")
+                    return .Err("layout executes command '${cmd_s}'; pass --allow-shell (or --yes) to allow command execution")
                 }
                 argv.push("/bin/sh")
                 argv.push("-lc")
@@ -377,6 +385,10 @@ priv fn convert_layout_node_to_rex(
             }
             if !got_arr {
                 return .Err("layout 'command' array must not be empty")
+            }
+            // Any non-empty command (including argv arrays like ["sh", "-c", "..."]) requires explicit opt-in.
+            if !allow_shell {
+                return .Err("layout executes argv command '${argv[0u64]}'; pass --allow-shell (or --yes) to allow command execution")
             }
         }
     }
@@ -411,8 +423,8 @@ priv fn convert_layout_node_to_rex(
 }
 
 /// Parses a declarative Vein layout JSON spec into a ready-to-send Rex `session.create` payload JSON.
-/// When `allow_shell` is `false`, string `"command"` fields (which wrap `/bin/sh -lc`) are rejected
-/// while safer JSON argv array commands (`["prog", "arg"]`) are always allowed.
+/// When `allow_shell` is `false`, ANY non-empty `"command"` (string or argv array) is rejected so
+/// untrusted layout files cannot execute arbitrary commands without explicit `--allow-shell`/`--yes`.
 pub fn parse_layout_spec_to_rex_create_opts(spec_json: str, allow_shell: bool) -> Result<str, str> {
     let bytes: Vec<u8> = std.bytes.of_str(spec_json)
     let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
@@ -431,6 +443,7 @@ pub fn parse_layout_spec_to_rex_create_opts(spec_json: str, allow_shell: bool) -
     out.push_str("\"initial_windows\":[")
     let warr: std.json.Cursor = warr_c
     let wcount: u64 = 0u64
+    let node_budget: u64 = CLI_MAX_LAYOUT_NODES
     while true {
         let next_res: Result<Option<std.json.Cursor>, std.json.Bad> = try warr.next_elem()
         let next: Option<std.json.Cursor> = match next_res {
@@ -456,12 +469,16 @@ pub fn parse_layout_spec_to_rex_create_opts(spec_json: str, allow_shell: bool) -
                 if lraw.is_empty() || lraw[0u64] != '{' {
                     return .Err("window 'layout' must be a JSON object")
                 }
-                match convert_layout_node_to_rex(lcur, eff_cwd, allow_shell, 0u64, mut out) {
+                match convert_layout_node_to_rex(lcur, eff_cwd, allow_shell, 0u64, mut node_budget, mut out) {
                     .Ok(_) => {}
                     .Err(e) => return .Err(e),
                 }
             }
             .None => {
+                if node_budget == 0u64 {
+                    return .Err("layout tree exceeds maximum node limit (${CLI_MAX_LAYOUT_NODES})")
+                }
+                node_budget -= 1u64
                 // Default single pane if window omitted layout
                 out.push_str("{\"block\":{\"flavor\":")
                 cli_push_json_str(mut out, REX_TERMINAL_FLAVOR)
@@ -687,7 +704,63 @@ priv fn remove_file_if_present(path: str) -> Result<(), str> needs { std.sys.Fs 
     }
 }
 
-priv fn run_skill_cmd(args: [str]) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+priv fn cli_read_bounded_file(path: str, max_bytes: u64) -> Result<str, str>
+    needs { std.sys.Fs, std.os.Libc }
+{
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, .ReadNonBlockNoFollow)
+    let .Ok(fd) = move fd_res else {
+        return .Err("cannot open ${path} (missing or symlink)")
+    }
+    defer {
+        let _ = try std.sys.Fs.close(move fd)
+    }
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(fd)
+    let .Ok(st) = st_res else {
+        return .Err("cannot stat ${path}")
+    }
+    if !(st.kind is .File) {
+        return .Err("${path} is not a regular file")
+    }
+    if st.len > max_bytes {
+        return .Err("${path} exceeds max size (${max_bytes} bytes)")
+    }
+    let raw_fd: i32 = fd.borrow().raw_fd()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(st.len)
+    let buf: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
+    while true {
+        let n: i64 = try {
+            std.os.Libc.read(raw_fd, mut buf.items.slice_mut(0u64, 8192u64))?
+        } catch {
+            e => {
+                if e.code == std.os.EINTR { continue }
+                return .Err("read failed on ${path} (errno ${e.code})")
+            }
+        }
+        if n <= 0i64 { break }
+        let nu: u64 = n.to_u64()
+        if out.len() + nu > max_bytes {
+            return .Err("${path} exceeds max size (${max_bytes} bytes)")
+        }
+        out.push_bytes(buf.view_of()[0u64..nu])
+    }
+    match try out.to_str() {
+        .Ok(s) => .Ok(s),
+        .Err(_) => .Err("${path} contains invalid UTF-8"),
+    }
+}
+
+priv fn cli_write_file_nofollow(dir: str, path: str, text: str) -> Result<(), str>
+    needs { std.sys.Fs, std.os.Libc }
+{
+    // Refuse overwriting a symlink target.
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) && (st.kind is .Symlink) {
+        return .Err("refusing to write through symlink ${path}")
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    atomic_write_private_file(dir, path, bytes.view_of())
+}
+
+priv fn run_skill_cmd(args: [str]) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let sub: str = if args.len() >= 2u64 { args[1u64].clone() } else { "status" }
     let home: str = std.sys.Env.var("HOME") ?? ""
     if sub == "print" || sub == "show" {
@@ -717,12 +790,12 @@ priv fn run_skill_cmd(args: [str]) -> i32 needs { std.sys.Env, std.sys.Fs, std.s
     if sub == "setup" {
         let rex_ok: bool = run_external_rex_skill("setup")
         let md: str = vein_agent_skill_md()
-        let _ = try std.sys.Fs.make_dir_all(agents_dir)
-        let _ = try std.sys.Fs.make_dir_all(claude_dir)
-        let w1: Result<(), std.sys.IoError> = try std.sys.Fs.write(agents_path, std.bytes.of_str(md))
-        let w2: Result<(), std.sys.IoError> = try std.sys.Fs.write(claude_path, std.bytes.of_str(md))
-        if w1 is .Err(_) || w2 is .Err(_) {
-            cli_stderr("vein skill setup: failed to write SKILL.md\n")
+        if cli_write_file_nofollow(agents_dir, agents_path, md) is .Err(e1) {
+            cli_stderr("vein skill setup: ${e1}\n")
+            return 1i32
+        }
+        if cli_write_file_nofollow(claude_dir, claude_path, md) is .Err(e2) {
+            cli_stderr("vein skill setup: ${e2}\n")
             return 1i32
         }
         cli_stdout("Installed Vein companion skill:\n  ${agents_path}\n  ${claude_path}\n")
@@ -793,10 +866,12 @@ priv fn run_layout_cmd(args: [str]) -> i32
             cli_stderr("Usage: vein layout apply [--allow-shell|--yes] <file.json>\n")
             return 1i32
         }
-        let txt_opt: Option<str> = try std.sys.Fs.read_text(path)
-        let .Some(txt) = txt_opt else {
-            cli_stderr("vein layout apply: cannot read ${path}\n")
-            return 1i32
+        let txt: str = match cli_read_bounded_file(path, CLI_MAX_LAYOUT_FILE_BYTES) {
+            .Ok(s) => s,
+            .Err(e) => {
+                cli_stderr("vein layout apply: ${e}\n")
+                return 1i32
+            }
         }
         let create_payload: str = match parse_layout_spec_to_rex_create_opts(txt, allow_shell) {
             .Ok(p) => p,
@@ -927,7 +1002,10 @@ priv fn append_offline_coord(kind: str, lane: str, agent: str, text: str) -> Res
         .Err(e) => return .Err(e),
     }
     let path: str = "${dir}/coord.jsonl"
-    let existing: str = std.sys.Fs.read_text(path) catch { _ => "" }
+    let existing: str = match cli_read_bounded_file(path, 524_288u64) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
     let items: Vec<RexCoordItem> = parse_coord_jsonl_items(existing)
     let next_id: u64 = 1u64
     for i in 0u64..items.len() {
@@ -969,7 +1047,14 @@ priv fn run_coord_cmd(args: [str]) -> i32
         }
         // Fallback: read offline coord.jsonl (including trailing line without final '\n').
         let path: str = default_vein_coord_path()
-        let txt: str = if path.is_empty() { "" } else { std.sys.Fs.read_text(path) catch { _ => "" } }
+        let txt: str = if path.is_empty() {
+            ""
+        } else {
+            match cli_read_bounded_file(path, 524_288u64) {
+                .Ok(s) => s,
+                .Err(_) => "",
+            }
+        }
         let items: Vec<RexCoordItem> = parse_coord_jsonl_items(txt)
         let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64 + items.len() * 140u64)
         b.push_str("{\"count\":")

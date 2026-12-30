@@ -3,6 +3,9 @@
 // coalescing event inbox, wake pipe, shared XKB key decoding, scale snapping, headless runner,
 // and public blood_linux_* / blood_ui_* entry points; delegates protocol specifics to
 // wayland_linux.c (Wayland xdg-shell + text-input-v3) and x11_linux.c (XCB + RandR).
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #define _POSIX_C_SOURCE 200809L
 #include "ui_linux.h"
 #include "../ui_ime.h"
@@ -1019,14 +1022,7 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
     atomic_init(&s->dead, false);
     if (pthread_mutex_init(&s->mu, NULL) != 0) { free(s); return 0; }
     s->mu_init = true;
-    if (pipe(s->wake_fds) == 0) {
-        for (int i = 0; i < 2; i++) {
-            int fl = fcntl(s->wake_fds[i], F_GETFL, 0);
-            if (fl >= 0) (void)fcntl(s->wake_fds[i], F_SETFL, fl | O_NONBLOCK);
-            int fdfl = fcntl(s->wake_fds[i], F_GETFD, 0);
-            if (fdfl >= 0) (void)fcntl(s->wake_fds[i], F_SETFD, fdfl | FD_CLOEXEC);
-        }
-    }
+    (void)pipe2(s->wake_fds, O_CLOEXEC | O_NONBLOCK);
     s->w_pt = w == 0uLL ? 800u : (w > 16384uLL ? 16384u : (uint32_t)w);
     s->h_pt = h == 0uLL ? 600u : (h > 16384uLL ? 16384u : (uint32_t)h);
     s->ui_scale = 1.0f;
