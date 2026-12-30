@@ -1840,16 +1840,24 @@ priv fn rn_emit_row<Msg>(
             }
 
             // 9. IME preedit overlay at cursor column using Unicode display width and a caret bar.
-            //    Suppressed whenever password-input mode is active.
+            //    Suppressed whenever password-input mode is active. Clamp `cx` inside `[0, row_w - pre_w]`
+            //    so preedit text and caret never clip invisible off the right margin.
             if !state.is_password_input() && (state.ime is ImeState.Preedit { text, cursor }) {
                 if state.snap.cursor is vt.CursorSnapshot.Visible { row: cr, col: cc, .. } && cr == row_idx {
-                    let cx: f32 = rn_vis_col(bidi, cc).to_f32() * step_cw
+                    let raw_cx: f32 = rn_vis_col(bidi, cc).to_f32() * step_cw
                     let disp_cols: u64 = ui.tokens.str_width_with(text, method)
                     let pre_cols: u64 = if disp_cols == 0u64 { 1u64 } else { disp_cols }
                     let pre_w: f32 = pre_cols.to_f32() * step_cw
+                    let cx: f32 = if raw_cx + pre_w > row_w {
+                        if row_w > pre_w { row_w - pre_w } else { 0.0 }
+                    } else {
+                        raw_cx
+                    }
                     let clamped_cur: u64 = if cursor > text.len() { text.len() } else { cursor }
                     let caret_cols: u64 = ui.tokens.str_width_range_with(text, 0u64, clamped_cur, method, 0u64)
-                    let caret_x: f32 = cx + caret_cols.to_f32() * step_cw
+                    let raw_caret_x: f32 = cx + caret_cols.to_f32() * step_cw
+                    let caret_max_x: f32 = if row_w > rn_BAR_WIDTH { row_w - rn_BAR_WIDTH } else { 0.0 }
+                    let caret_x: f32 = if raw_caret_x > caret_max_x { caret_max_x } else { raw_caret_x }
                     let ime_box_st: ui.StyleId = v.style(ui.Style {
                         pad: ui.Insets { left: cx, top: 0.0, right: 0.0, bottom: 0.0 },
                     })

@@ -355,22 +355,49 @@ pub fn is_safe_uri_scheme(uri: str) -> bool {
         || std.text.eq_ignore_ascii_case(scheme, "mailto")
 }
 
-/// Convert an OSC 7 cwd or file URI into a plain path: file://hostname/home/alice/proj becomes
-/// /home/alice/proj, decoding all valid `%XX` UTF-8 escapes and returning `""` if the decoded bytes
-/// contain NUL, ASCII control characters, or invalid UTF-8. Plain paths pass through unchanged
-/// (returning `""` if they contain ASCII control characters).
-pub fn strip_file_uri_cwd(cwd: str) -> str {
+priv fn lt_strip_dot_local(h: view str) -> view str {
+    let n: u64 = h.len()
+    if n > 6u64 && std.text.eq_ignore_ascii_case(h[(n - 6u64)..n], ".local") {
+        h[0u64..(n - 6u64)]
+    } else {
+        h
+    }
+}
+
+priv fn lt_file_uri_host_is_local(host: view str, local_host: str) -> bool {
+    if host.len() == 0u64
+        || std.text.eq_ignore_ascii_case(host, "localhost")
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host == "[::1]"
+    {
+        return true
+    }
+    if local_host.len() == 0u64 {
+        return false
+    }
+    if std.text.eq_ignore_ascii_case(host, local_host) {
+        return true
+    }
+    std.text.eq_ignore_ascii_case(lt_strip_dot_local(host), lt_strip_dot_local(local_host))
+}
+
+/// Convert an OSC 7 cwd or `file://` URI into a local filesystem path when the authority is empty,
+/// `localhost`/loopback, or matches `local_host` (case-insensitively, ignoring optional `.local`).
+/// Returns `.None` for remote SSH hosts, ASCII control characters, or invalid `%XX` UTF-8 escapes.
+/// Plain paths pass through unchanged (returning `.None` if they contain ASCII control characters).
+pub fn strip_file_uri_cwd_for_host(cwd: str, local_host: str) -> Option<str> {
     let n: u64 = cwd.len()
     if !lt_matches_at_ci(cwd, 0u64, "file://") {
         let k: u64 = 0u64
         while k < n {
             let b: u8 = cwd.byte(k)
             if b < 32u8 || b == 127u8 {
-                return ""
+                return .None
             }
             k += 1u64
         }
-        return cwd.clone()
+        return .Some(cwd.clone())
     }
     let rest: u64 = 7u64
     let slash: u64 = n
@@ -382,8 +409,12 @@ pub fn strip_file_uri_cwd(cwd: str) -> str {
         }
         i = i + 1u64
     }
+    let host: view str = cwd[rest..slash]
+    if !lt_file_uri_host_is_local(host, local_host) {
+        return .None
+    }
     if slash >= n {
-        return "/"
+        return .Some("/")
     }
     let rn: u64 = n - slash
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rn)
@@ -391,14 +422,14 @@ pub fn strip_file_uri_cwd(cwd: str) -> str {
     while j < n {
         let b: u8 = cwd.byte(j)
         if b < 32u8 || b == 127u8 {
-            return ""
+            return .None
         }
         if b == 37u8 && j + 2u64 < n {
             if std.enc.hex_nibble(cwd.byte(j + 1u64)) is .Some(hi) {
                 if std.enc.hex_nibble(cwd.byte(j + 2u64)) is .Some(lo) {
                     let decoded: u8 = (hi << 4u8) | lo
                     if decoded < 32u8 || decoded == 127u8 {
-                        return ""
+                        return .None
                     }
                     buf.push_byte(decoded)
                     j = j + 3u64
@@ -409,7 +440,16 @@ pub fn strip_file_uri_cwd(cwd: str) -> str {
         buf.push_byte(b)
         j = j + 1u64
     }
-    buf.to_str() ?? ""
+    let decoded_str: str = buf.to_str() catch { _ => return .None }
+    .Some(decoded_str)
+}
+
+/// Convert an OSC 7 cwd or local `file://` URI into a plain path: `file:///home/alice/proj` and
+/// `file://localhost/home/alice/proj` become `/home/alice/proj`, decoding all valid `%XX` UTF-8
+/// escapes. Non-empty non-`localhost` remote SSH hosts, NUL/control bytes, and invalid UTF-8
+/// return `""` (use `strip_file_uri_cwd_for_host` when validating against a known local hostname).
+pub fn strip_file_uri_cwd(cwd: str) -> str {
+    strip_file_uri_cwd_for_host(cwd, "") ?? ""
 }
 
 priv fn lt_next_link(
@@ -702,6 +742,24 @@ priv fn lt_url_start_ok(line: str, at: u64) -> bool {
     !(std.text.is_ascii_alnum(p) || p == 95u8 || p == 43u8)
 }
 
+priv fn lt_is_url_cjk_stop(line: str, i: u64, n: u64) -> bool {
+    if i + 2u64 >= n {
+        return false
+    }
+    let b0: u8 = line.byte(i)
+    let b1: u8 = line.byte(i + 1u64)
+    let b2: u8 = line.byte(i + 2u64)
+    if b0 == 0xE3u8 && b1 == 0x80u8 {
+        // 、(0x81) 。(0x82) 》(0x8B) 」(0x8D) 』(0x8F) 】(0x91)
+        return b2 == 0x81u8 || b2 == 0x82u8 || b2 == 0x8Bu8 || b2 == 0x8Du8 || b2 == 0x8Fu8 || b2 == 0x91u8
+    }
+    if b0 == 0xEFu8 && b1 == 0xBCu8 {
+        // ！(0x81) ）(0x89) ，(0x8C) ：(0x9A) ；(0x9B) ？(0x9F)
+        return b2 == 0x81u8 || b2 == 0x89u8 || b2 == 0x8Cu8 || b2 == 0x9Au8 || b2 == 0x9Bu8 || b2 == 0x9Fu8
+    }
+    false
+}
+
 priv fn lt_scan_url(line: str, start: u64, prefix_len: u64) -> u64 {
     let n: u64 = line.len()
     let scan_start: u64 = start + prefix_len
@@ -714,7 +772,11 @@ priv fn lt_scan_url(line: str, start: u64, prefix_len: u64) -> u64 {
     let i: u64 = scan_start
     while i < n {
         let b: u8 = line.byte(i)
-        if b <= 32u8 || b == 127u8 || b == 34u8 || b == 39u8 || b == 60u8 || b == 62u8 || b == 96u8 || b == 124u8 {
+        if b <= 32u8 || b == 127u8 || b == 34u8 || b == 39u8 || b == 60u8 || b == 62u8 || b == 96u8 || b == 124u8 || b == 125u8 {
+            end = i
+            break
+        }
+        if b >= 0xE3u8 && lt_is_url_cjk_stop(line, i, n) {
             end = i
             break
         }
@@ -1025,25 +1087,18 @@ priv fn lt_parse_colon_suffix(line: str, start: u64, j: u64, raw: str, raw_cwd: 
     let end: u64 = k1
     let col: Option<u64> = .None
     if end < n && line.byte(end) == 58u8 {
-        match lt_read_number(line, end + 1u64) {
-            .Some((col_no, k2)) => {
+        // Parse optional `:col` (e.g. `rg -n --column` `src/foo.rs:42:5:let x`), while allowing
+        // printable text right after `path:line:` (e.g. `grep -n` `src/foo.rs:42:fn main()`).
+        if lt_read_number(line, end + 1u64) is .Some((col_no, k2)) {
+            if k2 >= n || !lt_ascii_path_char(line.byte(k2)) {
                 col = .Some(col_no)
                 end = k2
-            }
-            .None => {
-                // Allow a trailing diagnostic colon like `src/a.c:12: error` or end-of-line `src/a.c:12:`.
-                if end + 1u64 < n && line.byte(end + 1u64) > 32u8 {
-                    return .None
-                }
             }
         }
     }
     if end < n {
         let b = line.byte(end)
         if lt_ascii_path_char(b) {
-            return .None
-        }
-        if b == 58u8 && end + 1u64 < n && line.byte(end + 1u64) > 32u8 {
             return .None
         }
     }

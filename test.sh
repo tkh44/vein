@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Verification suite for Vein:
-#   1. Incremental dev build check (`./build.sh dev`, preserving any existing release binary)
-#   2. CLI smoke checks (`--version`, `--help`)
-#   3. Blood unit & live RexClient tests (`blood test app/src/`)
-#   4. Live Rex Unix socket reachability check (skipped if Rex is not running)
+#   1. Isolated dev build check (never clobbers ./vein or ~/.local/bin/vein)
+#   2. CLI smoke checks (--version, --help)
+#   3. Blood unit & live RexClient tests (blood test app/src/)
+#   4. Vendored terminal widget tests (blood test pkg/ui/terminal/)
+#   5. Read-only live Rex Unix socket reachability check (skipped if Rex is not running)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -19,30 +20,27 @@ skip() { echo "[SKIP] $*"; SKIP=$((SKIP + 1)); }
 fail() { echo "[FAIL] $*" >&2; FAIL=$((FAIL + 1)); }
 
 TMPDIR_TEST="$(mktemp -d)"
-HAD_PREEXISTING_BIN=0
-if [ -x "$ROOT/vein" ]; then
-    cp -p "$ROOT/vein" "$TMPDIR_TEST/vein.orig"
-    HAD_PREEXISTING_BIN=1
-fi
-
 cleanup() {
-    if [ "$HAD_PREEXISTING_BIN" -eq 1 ] && [ -f "$TMPDIR_TEST/vein.orig" ]; then
-        mv -f "$TMPDIR_TEST/vein.orig" "$ROOT/vein"
-    fi
     rm -rf "$TMPDIR_TEST"
 }
 trap cleanup EXIT
 
-echo "=== 1. Dev build check (./build.sh dev) ==="
-if ./build.sh dev; then
-    pass "./build.sh dev succeeded"
+DEV_BIN="$TMPDIR_TEST/vein.dev"
+SLOT_ARGS=()
+if [ -n "${BLOOD_TEST_SLOT:-}" ]; then
+    SLOT_ARGS=(--slot "$BLOOD_TEST_SLOT")
+fi
+
+echo "=== 1. Isolated dev build check ==="
+if BLOOD_CC="$ROOT/wgpu-clang" blood build "${SLOT_ARGS[@]}" --dev vein.main -o "$DEV_BIN"; then
+    pass "isolated dev build succeeded ($DEV_BIN)"
 else
-    fail "./build.sh dev failed"
+    fail "isolated dev build failed"
     exit 1
 fi
 
 echo "=== 2. CLI smoke checks (--version, --help) ==="
-VER_OUT="$("$ROOT/vein" --version)"
+VER_OUT="$("$DEV_BIN" --version)"
 echo "  $VER_OUT"
 if printf '%s\n' "$VER_OUT" | grep -Eq '^vein [0-9]+\.[0-9]+\.[0-9]+'; then
     pass "vein --version ($VER_OUT)"
@@ -50,7 +48,7 @@ else
     fail "unexpected vein --version output: $VER_OUT"
 fi
 
-HELP_OUT="$("$ROOT/vein" --help)"
+HELP_OUT="$("$DEV_BIN" --help)"
 if printf '%s\n' "$HELP_OUT" | grep -q 'Usage: vein \[OPTIONS\]' \
     && printf '%s\n' "$HELP_OUT" | grep -q -- '--socket' \
     && printf '%s\n' "$HELP_OUT" | grep -q -- '--theme' \
@@ -61,7 +59,7 @@ else
 fi
 
 echo "=== 3. Blood unit & protocol tests (app/src/) ==="
-TEST_OUT="$(BLOOD_CC="$ROOT/wgpu-clang" blood test app/src/ 2>&1)"
+TEST_OUT="$(BLOOD_CC="$ROOT/wgpu-clang" blood test "${SLOT_ARGS[@]}" app/src/ 2>&1)"
 echo "$TEST_OUT"
 if printf '%s\n' "$TEST_OUT" | grep -qE 'ok .*failed=0 .*refused=0'; then
     pass "blood test app/src/ passed"
@@ -69,7 +67,16 @@ else
     fail "blood test app/src/ failed"
 fi
 
-echo "=== 4. Live Rex server socket check ==="
+echo "=== 4. Terminal package tests (pkg/ui/terminal/) ==="
+TERM_OUT="$(BLOOD_CC="$ROOT/wgpu-clang" blood test "${SLOT_ARGS[@]}" pkg/ui/terminal/ 2>&1)"
+echo "$TERM_OUT"
+if printf '%s\n' "$TERM_OUT" | grep -qE 'ok .*failed=0 .*refused=0'; then
+    pass "blood test pkg/ui/terminal/ passed"
+else
+    fail "blood test pkg/ui/terminal/ failed"
+fi
+
+echo "=== 5. Live Rex server socket check ==="
 REX_SOCK="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/rex/server.sock"
 if [ -S "$REX_SOCK" ]; then
     if command -v python3 >/dev/null 2>&1; then

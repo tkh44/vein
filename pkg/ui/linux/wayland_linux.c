@@ -41,6 +41,19 @@ typedef struct {
     bool remapping;
     uint64_t remap_retry_ns;
     char app_id[256]; // from the opening title: later titles do not rename the app
+#if UI_LINUX_HAS_TEXT_INPUT
+    UiImeCursor ti_cursor;
+    bool ti_has_cursor;
+#endif
+    bool axis_has_x;
+    bool axis_has_y;
+    bool axis_has_disc_x;
+    bool axis_has_disc_y;
+    bool axis_stopped;
+    double axis_x;
+    double axis_y;
+    int32_t axis_disc_x;
+    int32_t axis_disc_y;
 } WaylandRegistry;
 
 #define WL_LAYER_REMAP_BACKOFF_NS 1000000000uLL
@@ -61,8 +74,8 @@ uint64_t blood_linux_layer_active(uint64_t handle) {
 #define WL_CLIP_MAX                   (4u * 1024u * 1024u)
 #define WL_CLIP_TIMEOUT_NS            300000000uLL
 #define WL_CLIP_HARD_TIMEOUT_NS       500000000uLL
-#define WL_CLIP_WRITE_TIMEOUT_NS      500000000uLL
-#define WL_CLIP_WRITE_HARD_TIMEOUT_NS 2000000000uLL
+#define WL_CLIP_WRITE_TIMEOUT_NS      200000000uLL
+#define WL_CLIP_WRITE_HARD_TIMEOUT_NS 350000000uLL
 #define WL_CLIP_POLL_SLICE_MS         50uLL
 #define WL_CLIP_PEND_TTL_NS           1000000000uLL
 #define WL_CLIP_MIME_CAP         128u
@@ -772,6 +785,33 @@ static void kbd_leave(void *d, struct wl_keyboard *k, uint32_t ser, struct wl_su
     reset_keyboard_state(s);
     set_focus(s, false);
 }
+static void wayland_key_up(LinuxShell *s, uint32_t kc) {
+    if (!s || !s->xkb_st) return;
+    xkb_keysym_t sym = xkb_state_key_get_one_sym(s->xkb_st, kc);
+#ifdef UI_LINUX_SHELL_UNITY
+    sym = linux_chord_sym(s->xkb_st, kc, sym);
+    int32_t a = named_key_code(sym);
+#else
+    int32_t a = 0;
+#endif
+    if (a == 0) {
+        uint32_t ch = xkb_keysym_to_utf32(sym);
+        if (ch >= 'A' && ch <= 'Z') ch += 32u;
+        if (ch >= 32u && ch != 127u && (ch < 0xD800u || ch > 0xDFFFu)
+            && (ch < 0xF700u || ch > 0xF8FFu) && ch <= 0x10FFFFu) {
+            a = (int32_t)ch;
+        }
+    }
+    if (a != 0) {
+        ui_linux_push(s, (HostEvent){
+            .kind = UI_EV_KEY_UP,
+            .mods = xkb_mods(s->xkb_st),
+            .a = a,
+            .b = (int32_t)kc,
+            .t_ns = mono_ns(),
+        });
+    }
+}
 static void kbd_key(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t t, uint32_t key, uint32_t state) {
     (void)k; (void)t;
     LinuxShell *s = d;
@@ -785,8 +825,9 @@ static void kbd_key(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t t, ui
             s->rep_key = kc;
             s->rep_next_ns = mono_ns() + (uint64_t)s->rep_delay_ms * 1000000uLL;
         }
-    } else if (s->rep_active && s->rep_key == kc) {
-        s->rep_active = false;
+    } else if (state == WL_KEYBOARD_KEY_STATE_RELEASED) {
+        if (s->rep_active && s->rep_key == kc) s->rep_active = false;
+        wayland_key_up(s, kc);
     }
 }
 static void kbd_mods(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t grp) {
@@ -895,21 +936,105 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, 
         push_point(s, pressed ? EV_DOWN : EV_UP, xkb_mods(s->xkb_st) | (btn << UI_BUTTON_SHIFT), s->ptr_x, s->ptr_y);
     }
 }
-// Wayland scrolls down by positive points; the Mac's deltas run the other way, a wheel notch at 24.
+static void ptr_reset_axis_frame(LinuxShell *s, WaylandRegistry *reg) {
+    if (s) s->axis_fine = false;
+    if (!reg) return;
+    reg->axis_has_x = false;
+    reg->axis_has_y = false;
+    reg->axis_has_disc_x = false;
+    reg->axis_has_disc_y = false;
+    reg->axis_stopped = false;
+    reg->axis_x = 0.0;
+    reg->axis_y = 0.0;
+    reg->axis_disc_x = 0;
+    reg->axis_disc_y = 0;
+}
+// Wayland scrolls down/right by positive points; HostEvent deltas run the other way (+a content
+// right, +b content down). Discrete wheel notches emit 40 pt (exact 3 lines in ui.terminal).
 static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
     (void)p; (void)t;
     LinuxShell *s = d;
-    if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
-    double dy = -wl_fixed_to_double(v) * (s->axis_fine ? 1.0 : 2.4);
-    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = xkb_mods(s->xkb_st), .b = clamp_fp16(dy), .t_ns = mono_ns() });
+    if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL && axis != WL_POINTER_AXIS_HORIZONTAL_SCROLL) return;
+    WaylandRegistry *reg = wayland_registry(s);
+    if (s->wl_seat_ver >= 5u && reg) {
+        double val = wl_fixed_to_double(v);
+        if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
+            reg->axis_y += val;
+            reg->axis_has_y = true;
+        } else {
+            reg->axis_x += val;
+            reg->axis_has_x = true;
+        }
+        return;
+    }
+    uint32_t mods = xkb_mods(s->xkb_st) | (s->axis_fine ? UI_WHEEL_PRECISE : 0u);
+    double delta = -wl_fixed_to_double(v) * (s->axis_fine ? 1.0 : (40.0 / 15.0));
+    HostEvent ev = { .kind = EV_SCROLL, .mods = mods, .t_ns = mono_ns() };
+    if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) ev.b = clamp_fp16(delta);
+    else ev.a = clamp_fp16(delta);
+    ui_linux_push(s, ev);
 }
-static void ptr_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
+static void ptr_frame(void *d, struct wl_pointer *p) {
+    (void)p;
+    LinuxShell *s = d;
+    WaylandRegistry *reg = wayland_registry(s);
+    if (reg) {
+        bool has_scroll = reg->axis_has_x || reg->axis_has_y || reg->axis_has_disc_x || reg->axis_has_disc_y;
+        if (has_scroll) {
+            uint32_t mods = xkb_mods(s->xkb_st);
+            double dx = 0.0, dy = 0.0;
+            if (s->axis_fine) {
+                mods |= UI_WHEEL_PRECISE;
+                if (reg->axis_has_x) dx = -reg->axis_x;
+                if (reg->axis_has_y) dy = -reg->axis_y;
+                if (reg->axis_stopped) mods |= (UI_WHEEL_PHASE_ENDED << UI_WHEEL_PHASE_SHIFT);
+            } else {
+                if (reg->axis_has_disc_x) dx = -(double)reg->axis_disc_x * 40.0;
+                else if (reg->axis_has_x) dx = -reg->axis_x * (40.0 / 15.0);
+                if (reg->axis_has_disc_y) dy = -(double)reg->axis_disc_y * 40.0;
+                else if (reg->axis_has_y) dy = -reg->axis_y * (40.0 / 15.0);
+            }
+            ui_linux_push(s, (HostEvent){
+                .kind = EV_SCROLL,
+                .mods = mods,
+                .a = clamp_fp16(dx),
+                .b = clamp_fp16(dy),
+                .t_ns = mono_ns(),
+            });
+        } else if (reg->axis_stopped && s->axis_fine) {
+            ui_linux_push(s, (HostEvent){
+                .kind = EV_SCROLL,
+                .mods = xkb_mods(s->xkb_st) | UI_WHEEL_PRECISE | (UI_WHEEL_PHASE_ENDED << UI_WHEEL_PHASE_SHIFT),
+                .t_ns = mono_ns(),
+            });
+        }
+    }
+    ptr_reset_axis_frame(s, reg);
+}
 static void ptr_source(void *d, struct wl_pointer *p, uint32_t source) {
     (void)p;
     ((LinuxShell *)d)->axis_fine = source == WL_POINTER_AXIS_SOURCE_FINGER || source == WL_POINTER_AXIS_SOURCE_CONTINUOUS;
 }
-static void ptr_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis) { (void)d; (void)p; (void)t; (void)axis; }
-static void ptr_discrete(void *d, struct wl_pointer *p, uint32_t axis, int32_t v) { (void)d; (void)p; (void)axis; (void)v; }
+static void ptr_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis) {
+    (void)p; (void)t;
+    LinuxShell *s = d;
+    if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL && axis != WL_POINTER_AXIS_HORIZONTAL_SCROLL) return;
+    WaylandRegistry *reg = wayland_registry(s);
+    if (reg) reg->axis_stopped = true;
+}
+static void ptr_discrete(void *d, struct wl_pointer *p, uint32_t axis, int32_t v) {
+    (void)p;
+    LinuxShell *s = d;
+    WaylandRegistry *reg = wayland_registry(s);
+    if (!reg) return;
+    if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
+        reg->axis_disc_y += v;
+        reg->axis_has_disc_y = true;
+    } else if (axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) {
+        reg->axis_disc_x += v;
+        reg->axis_has_disc_x = true;
+    }
+}
 static const struct wl_pointer_listener ptr_l = {
     .enter = ptr_enter, .leave = ptr_leave, .motion = ptr_motion, .button = ptr_button, .axis = ptr_axis,
     .frame = ptr_frame, .axis_source = ptr_source, .axis_stop = ptr_stop, .axis_discrete = ptr_discrete,
@@ -924,7 +1049,20 @@ static void release_wl_keyboard(LinuxShell *s) {
 }
 
 static void release_wl_pointer(LinuxShell *s) {
-    // An unplugged mouse sends no leave.
+    // An unplugged mouse sends no button releases or leave.
+    if (s->ptr_buttons != 0u) {
+        uint8_t held = s->ptr_buttons;
+        uint32_t mods = xkb_mods(s->xkb_st);
+        for (uint32_t btn = 0u; btn <= UI_BUTTON_MIDDLE; btn++) {
+            uint8_t bit = (uint8_t)(1u << btn);
+            if ((held & bit) != 0u) {
+                s->ptr_buttons &= (uint8_t)~bit;
+                push_point(s, EV_UP, mods | (btn << UI_BUTTON_SHIFT), s->ptr_x, s->ptr_y);
+            }
+        }
+        s->ptr_buttons = 0u;
+    }
+    ptr_reset_axis_frame(s, wayland_registry(s));
     if (s->ptr_inside) pointer_left(s);
     if (s->cur_dev) { wp_cursor_shape_device_v1_destroy(s->cur_dev); s->cur_dev = NULL; }
     if (!s->wl_ptr) return;
@@ -1078,7 +1216,12 @@ static bool ti_copy_str(UiImeBuf *dst, const char *src) {
 }
 
 static void ti_enter(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *surf) {
-    (void)d; (void)ti; (void)surf;
+    LinuxShell *s = d;
+    if (!s || !ti || (surf && s->wl_surf && surf != s->wl_surf)) return;
+    WaylandRegistry *reg = wayland_registry(s);
+    if (reg && reg->ti_has_cursor && reg->ti_cursor.active != 0u) {
+        (void)wayland_sync_ime_cursor(s, reg->ti_cursor);
+    }
 }
 static void ti_leave(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *surf) {
     (void)ti; (void)surf;
@@ -1485,7 +1628,14 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
     if (!s->wl_comp || (!reg->manager && !s->xdg_base)) goto fail;
     int32_t sc = 1;
     if (s->wl_comp_ver >= 3u) {
-        for (uint32_t i = 0; i < s->out_n; i++) if (s->out_scale[i] > sc) sc = s->out_scale[i];
+        uint32_t pref = (s->has_active_out && s->active_out < s->out_n) ? s->active_out : 0u;
+        if (pref < s->out_n && s->out_scale[pref] > 0) {
+            sc = s->out_scale[pref];
+        } else {
+            for (uint32_t i = 0; i < s->out_n; i++) {
+                if (s->out_scale[i] > 0) { sc = s->out_scale[i]; break; }
+            }
+        }
         if (sc > 4) sc = 4;
     }
     s->scale = (float)sc;
@@ -1764,9 +1914,10 @@ UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMe
         w_px = h_px;
         h_px = tmp;
     }
-    float sc = s->out_scale[idx] > 0 ? (float)s->out_scale[idx] : 1.0f;
-    float w_pt = (float)w_px / sc;
-    float h_pt = (float)h_px / sc;
+    float out_sc = s->out_scale[idx] > 0 ? (float)s->out_scale[idx] : 1.0f;
+    float w_pt = (float)w_px / out_sc;
+    float h_pt = (float)h_px / out_sc;
+    float sc = (s->scale > 0.0f) ? s->scale : out_sc;
     memset(out, 0, sizeof(*out));
     blood_f32x4 fr = { (float)s->out_x[idx], (float)s->out_y[idx], w_pt, h_pt };
     out->frame = fr;
@@ -1779,6 +1930,11 @@ UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMe
 
 #if UI_LINUX_HAS_TEXT_INPUT
 UI_LINUX_INTERNAL uint64_t wayland_sync_ime_cursor(LinuxShell *s, UiImeCursor next) {
+    WaylandRegistry *reg = wayland_registry(s);
+    if (reg) {
+        reg->ti_cursor = next;
+        reg->ti_has_cursor = true;
+    }
     if (!s->ti) return 0u;
     if (next.active != 0u) {
         float ui_sc = ui_scale_of(s);
@@ -1835,9 +1991,6 @@ UI_LINUX_INTERNAL uint64_t wayland_clipboard_write(LinuxShell *s, const uint8_t 
             shell_die(s);
             return 0uLL;
         }
-        pthread_mutex_lock(&g_wl_clip_mu);
-        cs->has_local = true;
-        pthread_mutex_unlock(&g_wl_clip_mu);
         return 1uLL;
     }
     struct wl_event_queue *src_q = NULL;
@@ -1907,7 +2060,10 @@ UI_LINUX_INTERNAL uint64_t wayland_clipboard_write(LinuxShell *s, const uint8_t 
     pthread_mutex_unlock(&g_wl_clip_mu);
     wl_data_device_set_selection(cs->dev, nsrc, cs->last_serial);
     if (old) wl_data_source_destroy(old);
-    if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) shell_die(s);
+    if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) {
+        shell_die(s);
+        return 0uLL;
+    }
     return 1uLL;
 }
 
@@ -1959,6 +2115,11 @@ UI_LINUX_INTERNAL uint64_t wayland_clipboard_read(LinuxShell *s, uint8_t *out, u
     uint8_t *tmp = wl_clip_read_fd(fds[0], &got_len);
     close(fds[0]);
     if (!tmp || got_len == 0u) {
+        free(tmp);
+        return 0uLL;
+    }
+    if (ui_utf8_clamp(tmp, got_len, got_len) != got_len) {
+        ui_linux_scrub(tmp, got_len);
         free(tmp);
         return 0uLL;
     }

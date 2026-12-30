@@ -2,7 +2,7 @@
 
 Native Linux Wayland + GPU desktop client and agent mission control for [Rex](https://www.superlogical.com/rex), written in [Blood](https://github.com/anomalyco/blood/tree/dev).
 
-![Vein demo tour](docs/demos/vein-demo.gif)
+![Vein launch tour](docs/demos/vein-demo.gif)
 
 ---
 
@@ -10,30 +10,35 @@ Native Linux Wayland + GPU desktop client and agent mission control for [Rex](ht
 
 Rex keeps your shells, PTYs, and split layouts alive in a local daemon. Vein connects straight to `$XDG_RUNTIME_DIR/rex/server.sock` and renders your workspaces natively on Linux with Wayland, Vulkan (`wgpu-native`), HarfBuzz, and FreeType — no Electron, no Chromium, and zero lost terminals when you restart or hot-swap the UI.
 
-- **~4.7 MB** native release binary, **0% idle CPU** on Wayland / Hyprland
-- **Per-workspace `Term | Mission | Logs`** built into the same window — switch from live terminals to agent topology, Kanban board, or structured event logs with `Alt+1` / `Alt+2` / `Alt+3`
+- **~4.9 MB** native release binary, **0.00% idle CPU** (event-driven `watch_fd` loop on Wayland / Hyprland)
+- **Liquid Activity Waveforms**: whisper-quiet 30fps single-color waveforms breathe behind active sidebar rows and Mission cards whenever panes are streaming output — dropping to zero wakeups when idle
+- **Per-workspace `Term | Mission | Logs`** directly beneath each workspace header (`Alt+1` / `Alt+2` / `Alt+3`)
 - **Native Rex compatibility**: hosts, projects, tabs, splits, zoom, undo close, `init.lua` commands & prompts, `rex do`, `BROWSER=rex-open`, and `OSC 7501` agent status tracking
 - **Live JSON config & `<2s` hot-swap**: edit `~/.config/vein/config.json` for instant theme/layout reloads, or run `./dev.sh` to rebuild and swap the UI in place without dropping a single terminal
 
 ---
 
-## Workspaces & Dual Chrome
+## Workspaces, Liquid Waveforms & Dual Chrome
 
-Group sessions under your host (`Host → Project → Tab → Pane`) with collapsible projects, live working directories, listening port pills, OSC 7501 status indicators, and one-click rename (`Ctrl+Shift+R`). Toggle between the vertical sidebar and a compact horizontal top tab bar with `Ctrl+Shift+S`, or jump anywhere with the floating **Session Switcher** (`Ctrl+Shift+K`).
+Group sessions under your host (`Host → Project → Tab → Pane`) with collapsible projects, live working directories, listening port pills, OSC 7501 approval alerts, and one-click rename (`Ctrl+Shift+R`). Toggle between the vertical sidebar and a compact horizontal top tab bar with `Ctrl+Shift+S`, or jump anywhere with the floating **Session Switcher** (`Ctrl+Shift+K`).
 
-| Workspace & Split Panes | Session Switcher (`Ctrl+Shift+K`) |
+| Workspace & Split Panes | Liquid Activity Waveforms |
 |---|---|
-| ![Vein workspace with sidebar tree and split panes](docs/screenshots/workspace.png) | ![Floating session switcher over collapsed horizontal tab bar](docs/screenshots/switcher.png) |
+| ![Vein workspace with sidebar tree, Liquid Waveforms, and split panes](docs/screenshots/workspace.png) | ![Animated macro view of single-color 30fps Liquid Activity Waveforms](docs/demos/ghost-waveform.gif) |
+
+| Floating Session Switcher (`Ctrl+Shift+K`) |
+|---|
+| ![Floating session switcher over collapsed horizontal tab bar](docs/screenshots/switcher.png) |
 
 ---
 
 ## Mission Control & Live Logs
 
-Each workspace includes its own **`Mission`** and **`Logs`** views right beneath its sidebar header:
+Each workspace owns its own **`Mission`** and **`Logs`** views right beneath its sidebar header:
 
-- **Topology (`Alt+2`)**: Left coordinator hub connected to worker panes with live PTY throughput sparklines, status pills (`Blocked`, `Working`, `Done`, `Idle`), and a slide-out inspector showing live terminal output tail and quick pane actions.
+- **Topology (`Alt+2`)**: Primary coordinator hub connected to worker panes with smooth Bezier curves, live Liquid Activity sparklines, status pills (`Blocked`, `Working`, `Done`, `Idle`), and a slide-out inspector showing live terminal output tail, `Copy Tail`, and quick pane controls.
 - **Board**: 4-lane Kanban (`Needs Attention`, `In Flight`, `Done`, `Idle`) combining live panes with `vein coord` tasks, plus built-in 38/62 coordinator split and rebalance actions.
-- **Logs (`Alt+3`)**: Live monochrome stream of workspace status transitions, exits, ports, coordination notes, and PTY activity with filtering and click-to-focus.
+- **Logs (`Alt+3`)**: High-density monospace stream of workspace status transitions, exits, ports, coordination notes, and PTY output with live `/` search, `Follow` pause, scope toggle, and filtered copy.
 
 | Mission Topology | Mission Kanban Board |
 |---|---|
@@ -41,7 +46,7 @@ Each workspace includes its own **`Mission`** and **`Logs`** views right beneath
 
 | Structured Workspace Logs |
 |---|
-| ![Structured live logs scoped to the active workspace](docs/screenshots/logs.png) |
+| ![Structured live logs with search, Follow pause, and scope toggle](docs/screenshots/logs.png) |
 
 ---
 
@@ -103,8 +108,8 @@ Vein watches `~/.config/vein/config.json` and repaints immediately on save. Buil
 | `Alt+Arrow` / `Ctrl+1..9` / `Ctrl+Tab` | Focus pane / Jump to tab / Cycle tabs |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Font size up / down / reset |
 | `Shift+PgUp` / `Shift+PgDn` / `Shift+Home` / `Shift+End` | Scroll terminal scrollback |
-| `Ctrl+Click` | Open URL, OSC 8 link, or file path (works inside mouse-tracking TUIs) |
-| `Ctrl+Shift+C` / `Ctrl+Shift+V` / `Right-Click` | Copy / Paste / Pane context menu |
+| `Ctrl+Click` | Open URL, OSC 8 link, or `file:line:col` path (works inside TUIs) |
+| `Ctrl+Shift+C` / `Ctrl+Shift+V` / `Right-Click` | Copy / Paste / Pane context menu (`Ctrl+Shift+F` find) |
 
 ---
 
@@ -113,7 +118,7 @@ Vein watches `~/.config/vein/config.json` and repaints immediately on save. Buil
 ### Prerequisites
 
 - Linux with Wayland + Vulkan, [Rex](https://www.superlogical.com/rex), [Blood](https://github.com/anomalyco/blood/tree/dev), Clang 19+, and dev headers for Wayland, xkbcommon, HarfBuzz, FreeType, and Fontconfig (`wl-clipboard` recommended)
-- `wgpu-native` **v29.0.1.1** unpacked under `~/.local/wgpu-native`:
+- `wgpu-native` **v29.0.1.1** unpacked under `~/.local/wgpu-native` (override via `WGPU_PREFIX` or `WGPU_HOME`):
 
 ```sh
 mkdir -p ~/.local/wgpu-native
@@ -126,9 +131,9 @@ rm /tmp/wgpu-native.zip
 ### Install
 
 ```sh
-./install.sh     # builds ./vein, links ~/.local/bin/vein, installs vein.desktop
+./install.sh     # builds ./vein, installs ~/.local/bin/vein + vein.desktop
 ./dev.sh         # hot-reload dev loop (<2s code swap, zero lost terminals)
-./test.sh        # run build, CLI, and protocol checks
+./test.sh        # run isolated dev build, CLI, app, and terminal test suites
 ```
 
 ### Omarchy / Hyprland

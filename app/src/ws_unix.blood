@@ -4,6 +4,7 @@ namespace vein
 
 priv const WS_RX_BUF_CAP: u64 = 65_536u64
 priv const WS_MAX_READ_ITERS: u64 = 32u64
+priv const WS_MAX_TX_QUEUE_BYTES: u64 = 8_388_608u64
 
 /// Resolve the local Rex server socket path (`$XDG_RUNTIME_DIR/rex/server.sock`,
 /// falling back to `/run/user/<uid>/rex/server.sock`).
@@ -36,10 +37,11 @@ priv fn random_mask4() -> [u8; 4] needs { std.sys.Random } {
     [0x37u8, 0xfau8, 0x21u8, 0x3du8]
 }
 
-/// Non-blocking Unix socket paired with an `http.WsClient` state machine.
+/// Non-blocking Unix socket paired with an `http.WsClient` state machine and reusable 64 KiB read buffer.
 pub struct RexWs {
     pub raw_fd: i32,
     pub client: http.WsClient,
+    pub rx_buf: Vec<u8>,
     pub eof: bool,
     pub err: Option<str>,
 }
@@ -47,7 +49,7 @@ pub struct RexWs {
 pub fn RexWs.connect(socket_path: str, target: str, protocol: str) -> Result<RexWs, str>
     needs { std.os.Libc, std.sys.Random }
 {
-    let fd_res: Result<std.os.Fd, std.os.Errno> = try std.os.unix_connect(socket_path)
+    let fd_res: Result<std.os.Fd, std.os.Errno> = try std.os.unix_connect_nonblocking(socket_path)
     let fd: std.os.Fd = match move fd_res {
         .Ok(f) => move f,
         .Err(e) => return .Err("unix connect ${socket_path} failed (errno ${e.code})"),
@@ -77,6 +79,7 @@ pub fn RexWs.connect(socket_path: str, target: str, protocol: str) -> Result<Rex
     let ws: RexWs = RexWs {
         raw_fd,
         client: move client,
+        rx_buf: Vec.filled<u8>(WS_RX_BUF_CAP, 0u8),
         eof: false,
         err: .None,
     }
@@ -84,8 +87,13 @@ pub fn RexWs.connect(socket_path: str, target: str, protocol: str) -> Result<Rex
     .Ok(move ws)
 }
 
+/// Returns the underlying Unix socket file descriptor (or `-1` if closed) for `poll`/`watch_fd`.
+pub fn RexWs.fd(ws: RexWs) -> i32 {
+    ws.raw_fd
+}
+
 pub fn RexWs.is_alive(ws: RexWs) -> bool {
-    ws.raw_fd >= 0i32 && !ws.eof && (ws.err is .None)
+    ws.raw_fd >= 0i32 && !ws.eof && (ws.err is .None) && !(ws.client.phase() is http.WsPhase.Closed)
 }
 
 pub fn RexWs.is_open(ws: RexWs) -> bool {
@@ -108,7 +116,7 @@ pub fn RexWs.flush_tx(mut ws: RexWs) needs { std.os.Libc } {
                 if e.code == std.os.EINTR {
                     continue
                 }
-                if e.code == std.os.EAGAIN {
+                if e.code == std.os.EAGAIN || e.code == std.os.EINPROGRESS {
                     break
                 }
                 ws.err = .Some("write errno ${e.code}")
@@ -125,6 +133,12 @@ pub fn RexWs.flush_tx(mut ws: RexWs) needs { std.os.Libc } {
 pub fn RexWs.send_text(mut ws: RexWs, text: str) -> bool needs { std.os.Libc, std.sys.Random } {
     if !ws.is_open() {
         return false
+    }
+    if ws.client.tx_view().len() + text.len() > WS_MAX_TX_QUEUE_BYTES {
+        ws.flush_tx()
+        if ws.client.tx_view().len() + text.len() > WS_MAX_TX_QUEUE_BYTES {
+            return false
+        }
     }
     let mask: [u8; 4] = random_mask4()
     let ok: bool = try {
@@ -146,6 +160,12 @@ pub fn RexWs.send_binary(mut ws: RexWs, data: [u8]) -> bool needs { std.os.Libc,
     if !ws.is_open() {
         return false
     }
+    if ws.client.tx_view().len() + data.len() > WS_MAX_TX_QUEUE_BYTES {
+        ws.flush_tx()
+        if ws.client.tx_view().len() + data.len() > WS_MAX_TX_QUEUE_BYTES {
+            return false
+        }
+    }
     let mask: [u8; 4] = random_mask4()
     let ok: bool = try {
         ws.client.send_binary(data, mask)?
@@ -162,8 +182,8 @@ pub fn RexWs.send_binary(mut ws: RexWs, data: [u8]) -> bool needs { std.os.Libc,
     ok
 }
 
-/// Drains available socket reads and pushes decoded `http.WsEvent`s into `events`.
-/// Returns true if any bytes were read or state changed.
+/// Drains available socket reads until `EAGAIN` (capped at `WS_MAX_READ_ITERS`) using the
+/// persistent 64 KiB `rx_buf` (zero heap allocation per tick) and pushes decoded `http.WsEvent`s.
 pub fn RexWs.poll(mut ws: RexWs, mut events: Vec<http.WsEvent>) -> bool
     needs { std.os.Libc, std.sys.Random }
 {
@@ -171,19 +191,21 @@ pub fn RexWs.poll(mut ws: RexWs, mut events: Vec<http.WsEvent>) -> bool
         return false
     }
     ws.flush_tx()
-    let rx: Vec<u8> = Vec.filled<u8>(WS_RX_BUF_CAP, 0u8)
+    if ws.rx_buf.len() < WS_RX_BUF_CAP {
+        ws.rx_buf = Vec.filled<u8>(WS_RX_BUF_CAP, 0u8)
+    }
     let got_any: bool = false
     let iter: u64 = 0u64
     while iter < WS_MAX_READ_ITERS {
         iter += 1u64
         let n: i64 = try {
-            std.os.Libc.read(ws.raw_fd, mut rx.items.slice_mut(0u64, WS_RX_BUF_CAP))?
+            std.os.Libc.read(ws.raw_fd, mut ws.rx_buf.items.slice_mut(0u64, WS_RX_BUF_CAP))?
         } catch {
             e => {
                 if e.code == std.os.EINTR {
                     continue
                 }
-                if e.code == std.os.EAGAIN {
+                if e.code == std.os.EAGAIN || e.code == std.os.EINPROGRESS {
                     break
                 }
                 ws.err = .Some("read errno ${e.code}")
@@ -201,15 +223,14 @@ pub fn RexWs.poll(mut ws: RexWs, mut events: Vec<http.WsEvent>) -> bool
         }
         got_any = true
         let n_u64: u64 = n.to_u64()
-        let recv_ok: bool = try {
-            ws.client.receive(rx.view_of()[0u64..n_u64], mut events)?
-            true
+        let recv_err: Option<str> = try {
+            ws.client.receive(ws.rx_buf.view_of()[0u64..n_u64], mut events)?
+            .None
         } catch {
-            e => {
-                ws.err = .Some("ws receive: ${e}")
-                false
-            }
+            e => .Some("ws receive: ${e}")
         }
+        // Always encode & flush pending RFC 6455 Pong/Close replies BEFORE setting `ws.err`,
+        // so protocol-error Close frames are actually transmitted to the peer.
         while ws.client.has_pending_reply() {
             let mask: [u8; 4] = random_mask4()
             if !ws.client.encode_next_reply(mask) {
@@ -217,7 +238,11 @@ pub fn RexWs.poll(mut ws: RexWs, mut events: Vec<http.WsEvent>) -> bool
             }
         }
         ws.flush_tx()
-        if !recv_ok || n_u64 < WS_RX_BUF_CAP {
+        if recv_err is .Some(err_msg) {
+            ws.err = .Some(err_msg)
+            break
+        }
+        if ws.client.phase() is http.WsPhase.Closed {
             break
         }
     }

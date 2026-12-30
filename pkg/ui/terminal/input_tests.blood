@@ -488,3 +488,31 @@ test "translate_host_event and encode_key_into preserve legacy Ctrl+Shift+- and 
     assert encode_key_bytes(slash_sh, cfg) == "\x1f"
     assert encode_key_bytes(slash_tx, cfg) == "\x1f"
 }
+
+test "Linux shortcuts accept Ctrl+Shift+Super+V/C, EV_KEY_UP recycles active_keys, and CapsLock/NumLock decode" {
+    let m: CellMetrics = CellMetrics { cell_w: 10.0, cell_h: 20.0, ascent: 15.0, descent: 5.0, pad_x: 0.0, pad_y: 0.0 }
+    let size: vt.GridSize = vt.GridSize.new(24u64, 80u64)
+    let ctx: InputContext = InputContext { overlay_open: false, has_selection: false, platform: .Other }
+    let tracker: InputTracker = InputTracker.new()
+
+    // Ctrl+Shift+Super+V / C (Hyprland Super+V/C remap) trigger Paste / Copy cleanly.
+    let css: u32 = 1u32 | 2u32 | 8u32
+    let paste_ev = int_ev(ui.engine.EV_KEY, css, 118i32, 0i32, 10u64)
+    assert translate_host_event(paste_ev, m, size, 0.0, 0.0, ctx, "", mut tracker) == .Some(PaneInput.Paste(""))
+    let copy_ev = int_ev(ui.engine.EV_KEY, css, 99i32, 0i32, 11u64)
+    assert translate_host_event(copy_ev, m, size, 0.0, 0.0, ctx, "", mut tracker) == .Some(PaneInput.Copy)
+
+    // EV_KEY_UP pairs with EV_TEXT on Linux (unkeyed EV_TEXT followed by EV_KEY_UP with lowercased scalar).
+    let text_a = int_ev(ui.engine.EV_TEXT, 2u32, 0i32, 65i32, 20u64) // Shift+A -> 'A'
+    let .Some(PaneInput.Key(down_a)) = translate_host_event(text_a, m, size, 0.0, 0.0, ctx, "", mut tracker) else { assert false; return }
+    assert down_a.key == vt.Key.Char(65u32) && (down_a.action is vt.KeyAction.Press)
+    let up_a = int_ev(ui.engine.EV_KEY_UP, 0u32, 97i32, 38i32, 21u64) // 'a' key released after Shift released
+    let .Some(PaneInput.Key(rel_a)) = translate_host_event(up_a, m, size, 0.0, 0.0, ctx, "", mut tracker) else { assert false; return }
+    assert rel_a.key == vt.Key.Char(65u32) && (rel_a.action is vt.KeyAction.Release)
+
+    // CapsLock and NumLock bits decode without colliding with button or wheel bits.
+    let locks: vt.KeyMods = mods_from_host_for(HOST_MOD_CAPS_LOCK | HOST_MOD_NUM_LOCK | 1u32, .Other)
+    assert locks.ctrl && !locks.super_key && locks.caps_lock && locks.num_lock
+    assert translate_host_event(int_ev(ui.engine.EV_MODS, HOST_MOD_CAPS_LOCK | HOST_MOD_NUM_LOCK, 0i32, 0i32, 30u64), m, size, 0.0, 0.0, ctx, "", mut tracker) is .None
+    assert (tracker.tracked_mods & HOST_MOD_CAPS_LOCK) != 0u32 && (tracker.tracked_mods & HOST_MOD_NUM_LOCK) != 0u32
+}

@@ -315,6 +315,13 @@ pub enum RexControlMsg {
     Other,
 }
 
+/// Clipboard write emitted by a specific Rex terminal block (via OSC 52 or `clipboard_written`),
+/// carrying `block_id` so the UI runtime can enforce focused-pane-only clipboard policy.
+pub struct RexClipboardCopy {
+    pub block_id: str,
+    pub text: str,
+}
+
 @derive(Copy, Eq)
 pub enum RexDataFrameKind {
     Welcome,
@@ -456,7 +463,7 @@ pub fn classify_terminal_frame(seen_welcome: bool, payload: [u8]) -> RexDataFram
     .LiveVt
 }
 
-/// Parses the 64-bit little-endian `channel_nonce` from a 32-byte `/api/data` `WELCOME` frame (`0x81 ...`).
+/// Parses the non-zero 64-bit little-endian `channel_nonce` from a 32-byte `/api/data` `WELCOME` frame (`0x81 ...`).
 pub fn parse_data_welcome_nonce(payload: [u8]) -> Option<u64> {
     if payload.len() != 32u64 || payload[0u64] != 0x81u8 {
         return .None
@@ -464,6 +471,9 @@ pub fn parse_data_welcome_nonce(payload: [u8]) -> Option<u64> {
     let acc: u64 = 0u64
     for i in 0u64..8u64 {
         acc |= payload[24u64 + i].to_u64() << (i * 8u64)
+    }
+    if acc == 0u64 {
+        return .None
     }
     .Some(acc)
 }
@@ -1183,19 +1193,60 @@ pub fn build_terminal_ports_payload(session_id: str, block_id: str) -> str {
     build_terminal_empty_args_payload(session_id, block_id)
 }
 
-pub fn build_terminal_set_theme_payload(
+priv fn hex_nibble_val(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_i32() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_i32() + 10i32 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_i32() + 10i32 }
+    -1i32
+}
+
+/// Infers `"light"` or `"dark"` terminal color scheme polarity from a `#RRGGBB` / `RRGGBB` background color.
+pub fn infer_theme_scheme(bg_hex: str) -> str {
+    let raw: Vec<u8> = std.bytes.of_str(bg_hex)
+    let off: u64 = if !raw.is_empty() && raw[0u64] == '#' { 1u64 } else { 0u64 }
+    if raw.len() < off + 6u64 {
+        return "dark"
+    }
+    let r0: i32 = hex_nibble_val(raw[off])
+    let r1: i32 = hex_nibble_val(raw[off + 1u64])
+    let g0: i32 = hex_nibble_val(raw[off + 2u64])
+    let g1: i32 = hex_nibble_val(raw[off + 3u64])
+    let b0: i32 = hex_nibble_val(raw[off + 4u64])
+    let b1: i32 = hex_nibble_val(raw[off + 5u64])
+    if r0 < 0i32 || r1 < 0i32 || g0 < 0i32 || g1 < 0i32 || b0 < 0i32 || b1 < 0i32 {
+        return "dark"
+    }
+    let r: i32 = r0 * 16i32 + r1
+    let g: i32 = g0 * 16i32 + g1
+    let b: i32 = b0 * 16i32 + b1
+    // ITU-R BT.601 luma threshold (0..255000 >= 140000 => light)
+    if (r * 299i32 + g * 587i32 + b * 114i32) >= 140_000i32 {
+        "light"
+    } else {
+        "dark"
+    }
+}
+
+pub fn build_terminal_set_theme_payload_with_scheme(
     session_id: str,
     block_id: str,
     bg_hex: str,
     fg_hex: str,
     cursor_hex: str,
+    scheme: str,
 ) -> str {
+    let eff_scheme: str = if scheme == "light" || scheme == "dark" {
+        scheme.clone()
+    } else {
+        infer_theme_scheme(bg_hex)
+    }
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(280u64)
     b.push_str("{\"session_id\":")
     push_json_str(mut b, session_id)
     b.push_str(",\"block_id\":")
     push_json_str(mut b, block_id)
-    b.push_str(",\"args\":{\"scheme\":\"dark\"")
+    b.push_str(",\"args\":{\"scheme\":")
+    push_json_str(mut b, eff_scheme)
     if !bg_hex.is_empty() {
         b.push_str(",\"background\":")
         push_json_str(mut b, bg_hex)
@@ -1210,6 +1261,23 @@ pub fn build_terminal_set_theme_payload(
     }
     b.push_str("}}")
     b.to_str() catch { _ => "{}" }
+}
+
+pub fn build_terminal_set_theme_payload(
+    session_id: str,
+    block_id: str,
+    bg_hex: str,
+    fg_hex: str,
+    cursor_hex: str,
+) -> str {
+    build_terminal_set_theme_payload_with_scheme(
+        session_id,
+        block_id,
+        bg_hex,
+        fg_hex,
+        cursor_hex,
+        infer_theme_scheme(bg_hex),
+    )
 }
 
 pub fn build_hosts_put_payload(label: str, endpoint: str) -> str {
@@ -1592,9 +1660,17 @@ pub fn extract_leading_vt_setup_prefix(content: str) -> Vec<u8> {
             }
             if !found_end { break }
             i = j
-        } else if next == '(' || next == ')' || next == '*' || next == '+' || next == '#' {
-            if i + 2u64 >= n { break }
-            i += 3u64
+        } else if next >= 0x20u8 && next <= 0x2fu8 {
+            // ECMA-48 nF escape sequence: ESC <0x20..=0x2F>+ <0x30..=0x7E>
+            // Covers charset designations (ESC ( B), DOCS (ESC % G), ESC SP F, DECALN (ESC # 8), etc.
+            let j: u64 = i + 1u64
+            while j < n && raw[j] >= 0x20u8 && raw[j] <= 0x2fu8 {
+                j += 1u64
+            }
+            if j >= n || raw[j] < 0x30u8 || raw[j] > 0x7eu8 {
+                break
+            }
+            i = j + 1u64
         } else {
             i += 2u64
         }
@@ -1602,6 +1678,57 @@ pub fn extract_leading_vt_setup_prefix(content: str) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity<u8>(i)
     for k in 0u64..i {
         out.push(raw[k])
+    }
+    out
+}
+
+/// Aligns the first chunk fetched after a >2 MiB `blob_read` tail-jump onto a clean UTF-8 +
+/// line/escape boundary and prepends `\x1b[0m` so prior SGR attributes cannot bleed into the tail.
+pub fn sanitize_tail_jump_chunk(chunk_text: str) -> Vec<u8> {
+    let raw: Vec<u8> = std.bytes.of_str(chunk_text)
+    let n: u64 = raw.len()
+    let start: u64 = 0u64
+    // 1. Advance past any leading UTF-8 continuation bytes (0x80..=0xBF).
+    while start < n && (raw[start] & 0xc0u8) == 0x80u8 {
+        start += 1u64
+    }
+    // 2. Prefer skipping to the first newline anywhere in the chunk so partial lines & mid-CSI/OSC
+    //    fragments are discarded cleanly.
+    let found_nl: bool = false
+    let nl_pos: u64 = start
+    for i in start..n {
+        if raw[i] == '\n' {
+            nl_pos = i + 1u64
+            found_nl = true
+            break
+        }
+    }
+    if found_nl {
+        start = nl_pos
+    } else {
+        // Full-screen CSI stream without newlines: align onto the first clean ESC introducer.
+        for i in start..n {
+            if raw[i] == 0x1bu8 && i + 1u64 < n {
+                let nxt: u8 = raw[i + 1u64]
+                if nxt == '[' || nxt == ']' || (nxt >= 0x20u8 && nxt <= 0x2fu8) {
+                    start = i
+                    break
+                }
+            }
+        }
+    }
+    // Ensure we never start on a UTF-8 continuation byte.
+    while start < n && (raw[start] & 0xc0u8) == 0x80u8 {
+        start += 1u64
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>((n - start) + 4u64)
+    // Prepend SGR reset (`ESC [ 0 m`) so attributes active before the tail offset don't bleed.
+    out.push(0x1bu8)
+    out.push('[')
+    out.push('0')
+    out.push('m')
+    for i in start..n {
+        out.push(raw[i])
     }
     out
 }
@@ -1975,12 +2102,65 @@ priv fn parse_opt_updated_at(cur: std.json.Cursor) -> Option<u64> {
     }
 }
 
+/// Strips C0/DEL control bytes (including ESC/BEL) and caps untrusted OSC 7501 / title strings
+/// cleanly on a UTF-8 character boundary.
+pub fn sanitize_untrusted_meta_str(s: str, max_bytes: u64) -> str {
+    if s.is_empty() || max_bytes == 0u64 {
+        return ""
+    }
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity<u8>(if raw.len() < max_bytes { raw.len() } else { max_bytes })
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b < 0x20u8 || b == 0x7fu8 {
+            if (b == '\t' || b == '\n' || b == '\r') && !out.is_empty() && out[out.len() - 1u64] != ' ' {
+                if out.len() + 1u64 > max_bytes {
+                    break
+                }
+                out.push(' ')
+            }
+            i += 1u64
+            continue
+        }
+        // Determine UTF-8 sequence length so capping never slices mid-codepoint.
+        let seq_len: u64 = if b < 0x80u8 {
+            1u64
+        } else if (b & 0xe0u8) == 0xc0u8 {
+            2u64
+        } else if (b & 0xf0u8) == 0xe0u8 {
+            3u64
+        } else if (b & 0xf8u8) == 0xf0u8 {
+            4u64
+        } else {
+            i += 1u64
+            continue
+        }
+        if i + seq_len > raw.len() || out.len() + seq_len > max_bytes {
+            break
+        }
+        // Skip C1 control characters (U+0080..U+009F = 0xC2 0x80..0x9F).
+        if seq_len == 2u64 && b == 0xc2u8 && raw[i + 1u64] >= 0x80u8 && raw[i + 1u64] <= 0x9fu8 {
+            i += 2u64
+            continue
+        }
+        for k in 0u64..seq_len {
+            out.push(raw[i + k])
+        }
+        i += seq_len
+    }
+    while !out.is_empty() && out[out.len() - 1u64] == ' ' {
+        let _ = out.pop() catch { _ => break }
+    }
+    std.text.from_utf8_slice(out.view_of()) catch { _ => "" }
+}
+
 priv fn parse_program_status_record(cur: std.json.Cursor) -> RexProgramStatus {
     let raw_state: str = cur.str_or("state", "") catch { _ => "" }
     let state: str = normalize_agent_state(raw_state)
-    let eff_app: str = cur.str_or("effective_app", "") catch { _ => "" }
-    let raw_app: str = cur.str_or("app", "") catch { _ => "" }
-    let owner_name: str = parse_owner_name(cur)
+    let eff_app: str = sanitize_untrusted_meta_str(cur.str_or("effective_app", "") catch { _ => "" }, 64u64)
+    let raw_app: str = sanitize_untrusted_meta_str(cur.str_or("app", "") catch { _ => "" }, 64u64)
+    let owner_name: str = sanitize_untrusted_meta_str(parse_owner_name(cur), 64u64)
     let app: str = if !eff_app.is_empty() {
         eff_app
     } else if !raw_app.is_empty() {
@@ -1988,9 +2168,9 @@ priv fn parse_program_status_record(cur: std.json.Cursor) -> RexProgramStatus {
     } else {
         owner_name.clone()
     }
-    let title: str = cur.str_or("title", "") catch { _ => "" }
-    let msg: str = cur.str_or("msg", "") catch { _ => "" }
-    let kind: str = cur.str_or("kind", "") catch { _ => "" }
+    let title: str = sanitize_untrusted_meta_str(cur.str_or("title", "") catch { _ => "" }, 256u64)
+    let msg: str = sanitize_untrusted_meta_str(cur.str_or("msg", "") catch { _ => "" }, 512u64)
+    let kind: str = sanitize_untrusted_meta_str(cur.str_or("kind", "") catch { _ => "" }, 64u64)
     let progress: Option<u8> = parse_opt_progress(cur)
     let updated_at: Option<u64> = parse_opt_updated_at(cur)
     RexProgramStatus {
@@ -2076,8 +2256,8 @@ pub fn parse_terminal_title_payload(payload_raw: str) -> RexTerminalTitle {
     let bytes: Vec<u8> = std.bytes.of_str(payload_raw)
     let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
     RexTerminalTitle {
-        title: cur.str_or("title", "") catch { _ => "" },
-        owner_name: parse_owner_name(cur),
+        title: sanitize_untrusted_meta_str(cur.str_or("title", "") catch { _ => "" }, 256u64),
+        owner_name: sanitize_untrusted_meta_str(parse_owner_name(cur), 64u64),
     }
 }
 
@@ -2259,16 +2439,25 @@ pub fn parse_control_msg(text: str) -> RexControlMsg {
     }
     if kind == "response" {
         let id: str = cur.str_or("id", "") catch { _ => "" }
-        let err_msg: Option<str> = try {
-            match cur.opt_field("error")? {
-                .Some(ec) => {
-                    let msg: str = ec.str_or("message", "error")?
-                    let code: str = ec.str_or("code", "")?
-                    if code.is_empty() { .Some(msg) } else { .Some("${code}: ${msg}") }
+        let err_msg: Option<str> = match cur.opt_field("error") catch { _ => .None } {
+            .Some(ec) => {
+                let msg: str = ec.str_or("message", "error") catch { _ => "error" }
+                let code: str = match ec.opt_field("code") catch { _ => .None } {
+                    .Some(cc) => {
+                        let s_opt: Option<str> = try { .Some(cc.as_str()?) } catch { _ => .None }
+                        if s_opt is .Some(cs) {
+                            cs
+                        } else {
+                            let n_opt: Option<i64> = try { .Some(cc.as_i64()?) } catch { _ => .None }
+                            if n_opt is .Some(cn) { "${cn}" } else { "" }
+                        }
+                    }
+                    .None => "",
                 }
-                .None => .None,
+                if code.is_empty() { .Some(msg) } else { .Some("${code}: ${msg}") }
             }
-        } catch { _ => .None }
+            .None => .None,
+        }
         let payload_raw: str = try {
             match cur.opt_field("payload")? {
                 .Some(pc) => raw_slice_to_str(pc.raw()?),
@@ -2418,8 +2607,16 @@ priv fn parse_event_msg(root: std.json.Cursor) -> RexControlMsg {
             }
             let bp: Option<std.json.Cursor> = bep.opt_field("payload") catch { _ => .None }
             if ev_name == "title_changed" {
-                let title: str = if bp is .Some(c) { c.str_or("title", "") catch { _ => "" } } else { "" }
-                let owner: str = if bp is .Some(c) { parse_owner_name(c) } else { "" }
+                let title: str = if bp is .Some(c) {
+                    sanitize_untrusted_meta_str(c.str_or("title", "") catch { _ => "" }, 256u64)
+                } else {
+                    ""
+                }
+                let owner: str = if bp is .Some(c) {
+                    sanitize_untrusted_meta_str(parse_owner_name(c), 64u64)
+                } else {
+                    ""
+                }
                 return .BlockTitleChanged { session_id: sid, block_id: bid, title, owner_name: owner }
             }
             if ev_name == "pwd_changed" {
@@ -2807,7 +3004,12 @@ pub fn parse_session_view_cursor(vc: std.json.Cursor) -> Option<RexSessionView> 
                     let next_l: Option<std.json.Cursor> = li.next_elem() catch { _ => .None }
                     let .Some(lc) = next_l else { break }
                     let lkind: str = lc.str_or("kind", "tiled") catch { _ => "tiled" }
-                    if lkind == "tiled" && slots.is_empty() {
+                    // Skip non-"tiled" (floating) layers completely so invisible floating blocks
+                    // never open hidden `/api/data` streams or steal keyboard focus from tiled panes.
+                    if lkind != "tiled" {
+                        continue
+                    }
+                    if slots.is_empty() {
                         if (lc.opt_field("layout") catch { _ => .None }) is .Some(lay) {
                             root_node = parse_layout_tree(lay, 0u64, mut slots, mut dividers, mut nodes)
                         }
@@ -2828,6 +3030,48 @@ pub fn parse_session_view_cursor(vc: std.json.Cursor) -> Option<RexSessionView> 
                             }
                         }
                     }
+                }
+            }
+            // Ensure focused_block_id / zoomed_block_id refer to a visible tiled block (not a skipped floating block).
+            let has_tiled_block: bool = !blocks.is_empty()
+            if fbid is .Some(fb) && has_tiled_block {
+                let in_tiled: bool = false
+                for bi in 0u64..blocks.len() {
+                    if blocks[bi].block_id == fb {
+                        in_tiled = true
+                        break
+                    }
+                }
+                if !in_tiled {
+                    fbid = if !slots.is_empty() {
+                        .Some(slots[0u64].block_id.clone())
+                    } else {
+                        .Some(blocks[0u64].block_id.clone())
+                    }
+                }
+            }
+            if zbid is .Some(zb) && has_tiled_block {
+                let in_tiled: bool = false
+                for bi in 0u64..blocks.len() {
+                    if blocks[bi].block_id == zb {
+                        in_tiled = true
+                        break
+                    }
+                }
+                if !in_tiled {
+                    zbid = .None
+                }
+            }
+            if tzbid is .Some(tzb) && has_tiled_block {
+                let in_tiled: bool = false
+                for bi in 0u64..blocks.len() {
+                    if blocks[bi].block_id == tzb {
+                        in_tiled = true
+                        break
+                    }
+                }
+                if !in_tiled {
+                    tzbid = .None
                 }
             }
             if !wid.is_empty() {
@@ -2889,7 +3133,10 @@ pub fn parse_format_chunk(payload_raw: str) -> Option<RexFormatChunk> {
     }
     let default_eof: bool = blob_id is .None
     let eof: bool = cur.bool_or("eof", default_eof) catch { _ => default_eof }
-    let total: u64 = cur.u64_or("total", content.len()) catch { _ => content.len() }
+    // When eof == false and "total" is omitted, use 0 ("unknown total: stream until eof")
+    // rather than defaulting to chunk 0's length and prematurely terminating hydration.
+    let default_total: u64 = if eof { content.len() } else { 0u64 }
+    let total: u64 = cur.u64_or("total", default_total) catch { _ => default_total }
     .Some(RexFormatChunk {
         content,
         blob_id,
@@ -2906,7 +3153,8 @@ pub fn parse_blob_read_chunk(payload_raw: str) -> Option<RexBlobChunk> {
     }
     let blob_id: u64 = cur.u64_or("id", 0u64) catch { _ => 0u64 }
     let eof: bool = cur.bool_or("eof", true) catch { _ => true }
-    let total: u64 = cur.u64_or("total", data.len()) catch { _ => data.len() }
+    let default_total: u64 = if eof { data.len() } else { 0u64 }
+    let total: u64 = cur.u64_or("total", default_total) catch { _ => default_total }
     .Some(RexBlobChunk {
         blob_id,
         data,

@@ -4,14 +4,14 @@ namespace vein
 priv const VEIN_DEFAULT_W: f32 = 1320.0
 priv const VEIN_DEFAULT_H: f32 = 840.0
 priv const VEIN_DEFAULT_FONT_PT: f32 = 13.0
-priv const VEIN_MIN_FONT_PT: f32 = 8.0
-priv const VEIN_MAX_FONT_PT: f32 = 28.0
-priv const VEIN_POLL_WAIT_MS: u64 = 8u64
+priv const VEIN_MIN_FONT_PT: f32 = VEIN_FONT_MIN_PT
+priv const VEIN_MAX_FONT_PT: f32 = VEIN_FONT_MAX_PT
+priv const VEIN_POLL_IDLE_WAIT_MS: u64 = 250u64
 priv const VEIN_DIVIDER_HIT_MIN_PT: f32 = 10.0
 priv const VEIN_DIVIDER_DRAG_INTERVAL_NS: u64 = 16_000_000u64
 priv const VEIN_INITIAL_RESIZE_OFFSET_NS: u64 = 60_000_000u64
 priv const VEIN_CLOCK_TICK_NS: u64 = 1_000_000_000u64
-priv const VEIN_GHOST_TICK_NS: u64 = 160_000_000u64
+priv const VEIN_GHOST_TICK_NS: u64 = 33_000_000u64
 priv const VEIN_TOAST_DURATION_NS: u64 = 1_400_000_000u64
 
 priv struct CliArgs {
@@ -21,7 +21,9 @@ priv struct CliArgs {
     theme_preset: Option<str>,
     screenshot: Option<str>,
     workspace_mode: VeinWorkspaceMode,
+    workspace_mode_set: bool,
     mission_tab: VeinMissionTab,
+    mission_tab_set: bool,
     width: f32,
     height: f32,
     width_set: bool,
@@ -65,11 +67,17 @@ priv struct SessionModeEntry {
     mode: VeinWorkspaceMode,
 }
 
+priv struct WatchedFd {
+    fd: i32,
+    wake: ui.FdWake,
+}
+
 priv struct RuntimeState {
     font_pt: f32,
     style: TermFontStyle,
     is_headless: bool,
     platform: ui.terminal.HostPlatform,
+    local_hostname: str,
     tracked_mods: u32,
     ptr_x: f32,
     ptr_y: f32,
@@ -80,6 +88,7 @@ priv struct RuntimeState {
     scene_had_hover: bool,
     header_press_block: Option<str>,
     last_cursor: ui.PointerCursor,
+    last_ime_cursor: ui.ImeCursor,
     last_scale_factor: f32,
     prev_visible_blocks: Vec<str>,
     last_prompt_call_id: str,
@@ -92,9 +101,115 @@ priv struct RuntimeState {
     rex_theme_synced: bool,
     last_clock_update_ns: u64,
     last_ghost_tick_ns: u64,
+    watched_fds: Vec<WatchedFd>,
     trace: EventTraceRing,
     running: bool,
     exit_code: u8,
+}
+
+priv fn read_local_hostname_main() -> str needs { std.os.Libc } {
+    let fd: i32 = std.os.Libc.open("/proc/sys/kernel/hostname", 0i32, 0u32) catch {
+        _ => std.os.Libc.open("/etc/hostname", 0i32, 0u32) catch { _ => -1i32 },
+    }
+    if fd < 0i32 {
+        return ""
+    }
+    let buf: [u8; 256] = [0u8; 256]
+    let n: i64 = std.os.Libc.read(fd, mut buf) catch { _ => 0i64 }
+    std.os.close_quiet(std.os.from_raw(fd))
+    if n <= 0i64 {
+        return ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n.to_u64())
+    out.push_bytes(buf[0u64..n.to_u64()])
+    std.text.trim(out.to_str() catch { _ => "" })
+}
+
+priv fn ime_cursor_eq(a: ui.ImeCursor, b: ui.ImeCursor) -> bool {
+    a.active == b.active
+        && std.f32.abs(a.x - b.x) < 0.5
+        && std.f32.abs(a.y - b.y) < 0.5
+        && std.f32.abs(a.w - b.w) < 0.5
+        && std.f32.abs(a.h - b.h) < 0.5
+}
+
+priv fn sync_watched_fds(
+    mut rt: RuntimeState,
+    m: VeinModel,
+    ctrl: LiveCtrl,
+    sh: ui.Window,
+) needs { ui.WindowHost } {
+    let desired: Vec<i32> = collect_poll_fds(m.rex)
+    let lfd: i32 = ctrl.listen_fd()
+    if lfd >= 0i32 {
+        desired.push(lfd)
+    }
+    let cfds: Vec<i32> = ctrl.client_fds()
+    for i in 0u64..cfds.len() {
+        if cfds[i] >= 0i32 {
+            desired.push(cfds[i])
+        }
+    }
+
+    let kept: Vec<WatchedFd> = Vec.with_capacity<WatchedFd>(desired.len())
+    let old: Vec<WatchedFd> = move rt.watched_fds
+    rt.watched_fds = []
+    for entry in move old {
+        let still: bool = false
+        for di in 0u64..desired.len() {
+            if desired[di] == entry.fd {
+                still = true
+                break
+            }
+        }
+        if still {
+            let _ = entry.wake.rearm()
+            kept.push(move entry)
+        } else {
+            entry.wake.close()
+        }
+    }
+    for di in 0u64..desired.len() {
+        let fd: i32 = desired[di]
+        if fd < 0i32 {
+            continue
+        }
+        let exists: bool = false
+        for ki in 0u64..kept.len() {
+            if kept[ki].fd == fd {
+                exists = true
+                break
+            }
+        }
+        if !exists {
+            if sh.watch_fd(fd, 0u32) is .Some(w) {
+                kept.push(WatchedFd { fd, wake: move w })
+            }
+        }
+    }
+    rt.watched_fds = move kept
+}
+
+priv fn close_all_watched_fds(mut rt: RuntimeState) needs { ui.WindowHost } {
+    let old: Vec<WatchedFd> = move rt.watched_fds
+    rt.watched_fds = []
+    for w in move old {
+        w.wake.close()
+    }
+}
+
+priv fn set_active_workspace_mode(mut m: VeinModel, mut rt: RuntimeState, mode: VeinWorkspaceMode) {
+    m.workspace_mode = mode
+    if !(mode is .Logs) {
+        m.log_search_focused = false
+    }
+    if !(mode is .Mission) {
+        m.confirm_close_block = .None
+    }
+    if m.rex.active_session_id() is .Some(sid) {
+        save_session_workspace_mode(mut rt, sid, mode)
+    }
+    m.rex.view_dirty = true
 }
 
 priv fn save_session_workspace_mode(mut rt: RuntimeState, sid: str, mode: VeinWorkspaceMode) {
@@ -212,8 +327,27 @@ priv fn rex_has_nonzero_spark(rc: RexClient) -> bool {
     false
 }
 
+priv fn rex_any_blocked(rc: RexClient) -> bool {
+    for i in 0u64..rc.panes.len() {
+        if rc.panes[i].agent_state == "blocked" {
+            return true
+        }
+    }
+    for i in 0u64..rc.block_meta.len() {
+        if rc.block_meta[i].agent_state == "blocked" {
+            return true
+        }
+    }
+    false
+}
+
 priv fn rex_has_ghost_activity(rc: RexClient) -> bool {
-    rex_any_working(rc) || rex_has_nonzero_spark(rc)
+    rex_any_working(rc) || rex_any_blocked(rc) || rex_has_nonzero_spark(rc)
+}
+
+priv fn is_liquid_animating(m: VeinModel) -> bool {
+    let visible: bool = (m.show_sidebar && !m.watch_mode) || (m.workspace_mode is .Mission)
+    visible && rex_has_ghost_activity(m.rex)
 }
 
 priv fn parse_workspace_mode(raw: str) -> VeinWorkspaceMode {
@@ -244,7 +378,9 @@ priv fn parse_args(args: [str]) -> CliArgs {
         theme_preset: .None,
         screenshot: .None,
         workspace_mode: .Terminals,
+        workspace_mode_set: false,
         mission_tab: .Topology,
+        mission_tab_set: false,
         width: VEIN_DEFAULT_W,
         height: VEIN_DEFAULT_H,
         width_set: false,
@@ -279,12 +415,15 @@ priv fn parse_args(args: [str]) -> CliArgs {
             i += 1u64
             let raw_v: str = std.text.ascii_lower_str(args[i])
             out.workspace_mode = parse_workspace_mode(raw_v)
+            out.workspace_mode_set = true
             if raw_v == "board" {
                 out.mission_tab = .Board
+                out.mission_tab_set = true
             }
         } else if a == "--mission-tab" && i + 1u64 < args.len() {
             i += 1u64
             out.mission_tab = parse_mission_tab(args[i])
+            out.mission_tab_set = true
         } else if a == "--socket" && i + 1u64 < args.len() {
             i += 1u64
             out.socket_path = .Some(args[i].clone())
@@ -337,7 +476,7 @@ priv fn print_help() needs { std.sys.Stdio } {
     write_stdout("vein ${VEIN_VERSION} — Native Linux GPU client for the Rex multiplexer (built in Blood)\n\n")
     write_stdout("Usage: vein [OPTIONS] | vein <COMMAND> [ARGS]\n\n")
     write_stdout("Commands:\n  skill [status|setup|print|remove]  Install/manage Rex & Vein agent skills\n  ctl <cmd...>                       Send a live command to control.sock\n  layout apply <file.json>           Apply a declarative JSON Rex workspace layout\n  layout export [session]            Export a live Rex session to layout JSON\n  coord status|post|task ...         Read/post agent coordination notes & board tasks\n  log emit|tail ...                  Emit or tail structured Vein activity logs\n\n")
-    write_stdout("GUI Options:\n  --socket PATH              Rex server Unix socket (default: $$XDG_RUNTIME_DIR/rex/server.sock)\n  --session ID|LABEL         Attach to a specific Rex session on startup\n  --window ID|LABEL          Focus a specific Rex window on startup\n  --view terminals|mission|logs  Initial workspace mode (default: terminals)\n  --mission-tab topology|board   Initial Mission sub-tab (default: topology)\n  --theme PRESET             Built-in theme preset (vein-obsidian, rex-midnight, tokyo-night,\n                             catppuccin-mocha, gruvbox-dark, solarized-dark)\n  --width PX / --height PX   Initial window size in points (default: 1320x840)\n  --no-sidebar               Start with horizontal top tab bar (sidebar collapsed)\n  --watch                    Start in Watch / Activity sidebar mode\n  --palette / --switcher     Open Command Palette or Session Switcher on startup\n  --screenshot PATH          Render one headless 2x PNG and exit\n  -V, --version              Print version\n  -h, --help                 Print help\n\nShortcuts:\n  Alt+1 / 2 / 3        Switch workspace mode: Terminals / Mission / Logs\n  Ctrl+Shift+P         Command Palette (includes Rex init.lua actions)\n  Ctrl+Shift+K         Session / Project Switcher (Filter or create...)\n  Ctrl+Shift+S / B     Toggle Vertical Sidebar <-> Horizontal Top Tab Bar\n  Ctrl+Shift+A         Toggle Activity / Watch sidebar\n  Ctrl+Shift+T         New Rex window (tab)\n  Ctrl+Shift+D / E     Split right / Split down\n  Ctrl+Shift+Z         Toggle zoom on focused pane\n  Ctrl+Shift+W         Close focused pane\n  Ctrl+Shift+U         Undo close\n  Ctrl+Shift+N         New Rex session\n  Alt+Arrow            Focus pane in direction (multi-pane windows)\n  Ctrl+1..9            Switch to window tab 1..9\n  Ctrl+Tab             Next window tab (Ctrl+Shift+Tab previous)\n  Ctrl+= / - / 0       Increase / Decrease / Reset font size\n  Shift+PgUp/PgDn/Home/End  Scroll terminal scrollback\n  Ctrl+Click           Open URL or file path\n  Ctrl+Shift+C / V     Copy / Paste\n  Ctrl+Shift+F         Find in terminal\n")
+    write_stdout("GUI Options:\n  --socket PATH              Rex server Unix socket (default: $$XDG_RUNTIME_DIR/rex/server.sock)\n  --session ID|LABEL         Attach to a specific Rex session on startup\n  --window ID|LABEL          Focus a specific Rex window on startup\n  --view terminals|mission|logs  Initial workspace mode (default: terminals)\n  --mission-tab topology|board   Initial Mission sub-tab (default: topology)\n  --theme PRESET             Built-in theme preset (vein-obsidian, rex-midnight, tokyo-night,\n                             catppuccin-mocha, gruvbox-dark, solarized-dark)\n  --width PX / --height PX   Initial window size in points (default: 1320x840)\n  --no-sidebar               Start with horizontal top tab bar (sidebar collapsed)\n  --watch                    Start in Watch / Activity sidebar mode\n  --palette / --switcher     Open Command Palette or Session Switcher on startup\n  --screenshot PATH          Render one headless 2x PNG and exit\n  -V, --version              Print version\n  -h, --help                 Print help\n\nShortcuts:\n  Alt+1 / 2 / 3        Switch workspace mode: Terminals / Mission / Logs\n  Ctrl+Shift+P         Command Palette (includes Rex init.lua actions)\n  Ctrl+Shift+K         Session / Project Switcher (Filter or create...)\n  Ctrl+Shift+R         Rename Workspace / Session\n  Ctrl+Shift+S / B     Toggle Vertical Sidebar <-> Horizontal Top Tab Bar\n  Ctrl+Shift+A         Toggle Activity / Watch sidebar\n  Ctrl+Shift+T         New Rex window (tab)\n  Ctrl+Shift+D / E     Split right / Split down\n  Ctrl+Shift+Z         Toggle zoom on focused pane\n  Ctrl+Shift+W         Close focused pane\n  Ctrl+Shift+U         Undo close\n  Ctrl+Shift+N         New Rex session\n  Alt+Arrow            Focus pane in direction (multi-pane windows)\n  Ctrl+1..9            Switch to window tab 1..9\n  Ctrl+Tab             Next window tab (Ctrl+Shift+Tab previous)\n  Ctrl+= / - / 0       Increase / Decrease / Reset font size\n  Shift+PgUp/PgDn/Home/End  Scroll terminal scrollback\n  Ctrl+Click           Open URL or file path\n  Ctrl+Shift+C / V     Copy / Paste\n  Ctrl+Shift+F         Find in terminal\n")
 }
 
 priv fn clamp_font_pt(pt: f32) -> f32 {
@@ -612,7 +751,6 @@ priv fn is_allowed_open_url(u: str) -> bool {
     std.text.starts_with(low, "https://")
         || std.text.starts_with(low, "http://")
         || std.text.starts_with(low, "mailto:")
-        || std.text.starts_with(low, "file://")
 }
 
 priv fn resolve_file_target(raw_path: str, cwd: str, home_dir: str) -> str {
@@ -684,16 +822,16 @@ priv fn spawn_detached_prog(prog: str, args: [str], label: str, mut trace: Event
     }
 }
 
-priv fn spawn_xdg_open_detached(target: str, mut trace: EventTraceRing)
+priv fn spawn_xdg_open_detached(target: str, mut trace: EventTraceRing) -> bool
     needs { std.sys.Process, std.sys.Stdio }
 {
     if target.is_empty() || target.len() > 8192u64 || has_control_or_nul(target) {
         trace.record_raw(0u32, 0u32, 0i32, 0i32, "open_link", "err invalid target")
         write_stderr("vein: refused to open invalid target\n")
-        return
+        return false
     }
     let argv: Vec<str> = [target.clone()]
-    let _ = spawn_detached_prog("xdg-open", argv.view_of(), target, mut trace)
+    spawn_detached_prog("xdg-open", argv.view_of(), target, mut trace)
 }
 
 priv fn basename_of(path: str) -> str {
@@ -740,7 +878,7 @@ priv fn try_open_file_in_gui_editor(
         return spawn_detached_prog(first, argv.view_of(), loc, mut trace)
     }
     if base == "zed" || base == "zeditor" || base == "subl" {
-        let argv: Vec<str> = [loc.clone()]
+        let argv: Vec<str> = ["--", loc.clone()]
         return spawn_detached_prog(first, argv.view_of(), loc, mut trace)
     }
     false
@@ -750,25 +888,35 @@ priv fn open_link_target(
     target: ui.terminal.LinkTarget,
     cwd: str,
     home_dir: str,
+    local_hostname: str,
     mut trace: EventTraceRing,
-) needs { ui.desktop.Host, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+) -> bool needs { ui.desktop.Host, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     if std.os.target_os() == 1u8 {
         match target {
-            .Url(u) => { let _ = try ui.desktop.open_url(u) }
+            .Url(u) => { return (try ui.desktop.open_url(u)) is .Ok(_) }
             .File { path, .. } => {
                 let resolved: str = resolve_file_target(path, cwd, home_dir)
-                let _ = try ui.desktop.reveal_file(resolved)
+                return !resolved.is_empty() && ((try ui.desktop.reveal_file(resolved)) is .Ok(_))
             }
         }
-        return
     }
     match target {
         .Url(u) => {
             let trimmed: str = std.text.trim(u)
+            let low: str = std.text.ascii_lower_str(trimmed)
+            if std.text.starts_with(low, "file://") {
+                if ui.terminal.strip_file_uri_cwd_for_host(trimmed, local_hostname) is .Some(local_path) && !local_path.is_empty() {
+                    let safe_path: str = if std.text.starts_with(local_path, "-") { "./${local_path}" } else { local_path }
+                    return spawn_xdg_open_detached(safe_path, mut trace)
+                }
+                trace.record_raw(0u32, 0u32, 0i32, 0i32, "open_link", "err rejected file url")
+                write_stderr("vein: rejected non-local file:// URL\n")
+                return false
+            }
             if !is_allowed_open_url(trimmed) {
                 trace.record_raw(0u32, 0u32, 0i32, 0i32, "open_link", "err rejected url ${trimmed}")
                 write_stderr("vein: rejected URL '${trimmed}'\n")
-                return
+                return false
             }
             spawn_xdg_open_detached(trimmed, mut trace)
         }
@@ -776,11 +924,11 @@ priv fn open_link_target(
             let resolved: str = resolve_file_target(path, cwd, home_dir)
             if resolved.is_empty() {
                 trace.record_raw(0u32, 0u32, 0i32, 0i32, "open_link", "err empty path")
-                return
+                return false
             }
             if line is .Some(ln) {
                 if try_open_file_in_gui_editor(resolved, ln, col, mut trace) {
-                    return
+                    return true
                 }
             }
             spawn_xdg_open_detached(resolved, mut trace)
@@ -1079,11 +1227,12 @@ priv fn has_nul_byte(s: str) -> bool {
     false
 }
 
-/// Reliable Wayland clipboard writer: tries native `sh.clipboard_write` when focused,
-/// and falls back to detached `wl-copy` when unfocused or if Wayland lacked a valid serial
-/// (e.g. async OSC 52 / server clipboard events).
+/// Reliable Wayland clipboard writer: tries native `sh.clipboard_write` when focused (zero
+/// subprocess, zero `/proc/<pid>/cmdline` exposure), and falls back on unfocused Linux via an
+/// atomic `0600` private temp file piped into `wl-copy` with bounded timeout (never passing
+/// clipboard contents in command-line argv!).
 priv fn vein_clipboard_write(mut sh: ui.Window, is_focused: bool, text: str) -> bool
-    needs { ui.WindowHost, std.sys.Process }
+    needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process }
 {
     if text.is_empty() {
         return false
@@ -1094,15 +1243,35 @@ priv fn vein_clipboard_write(mut sh: ui.Window, is_focused: bool, text: str) -> 
     if std.os.target_os() == 1u8 {
         return sh.clipboard_write(text)
     }
-    // Linux Wayland fallback via wl-copy with closed stdio so run_status never blocks on daemon fork.
-    if text.len() <= 98_304u64 && !has_nul_byte(text) {
-        let cmd: std.sys.Command = std.sys.command("sh")
-        std.sys.arg(mut cmd, "-c")
-        std.sys.arg(mut cmd, "exec wl-copy -- \"$1\" </dev/null >/dev/null 2>&1")
-        std.sys.arg(mut cmd, "_")
-        std.sys.arg(mut cmd, text)
-        if (try std.sys.Process.run_status(cmd)) is .Ok(out) {
-            if out.status is std.sys.Exit.Code { code: 0 } {
+    let rdir: str = vein_runtime_dir()
+    if !rdir.is_empty() && (ensure_private_dir(rdir) is .Ok(_)) {
+        let tmp_path: str = "${rdir}/clip.${std.os.current_pid()}.${std.sync.next_unique_id()}.tmp"
+        let _ = try std.sys.Fs.remove(tmp_path)
+        let wrote_ok: bool = match try std.sys.Fs.open(tmp_path, .CreateNew) {
+            .Ok(fd) => {
+                let ch_ok: bool = (try std.os.fchmod(fd.borrow().raw_fd(), 384u32)) is .Ok(_)
+                let payload: Vec<u8> = std.bytes.of_str(text)
+                let wr_ok: bool = ch_ok && ((try std.sys.Fs.write_all(fd, payload.view_of())) is .Ok(_))
+                let _ = try std.sys.Fs.close(move fd)
+                if !wr_ok {
+                    let _ = try std.sys.Fs.remove(tmp_path)
+                }
+                wr_ok
+            }
+            .Err(_) => false,
+        }
+        if wrote_ok {
+            let cmd: std.sys.Command = std.sys.Command {
+                program: "sh",
+                args: ["-c", "wl-copy < \"$$1\" >/dev/null 2>&1; rc=$$?; rm -f -- \"$$1\"; exit $$rc", "_", tmp_path.clone()],
+                cwd: "",
+                stdout: .Capture,
+                stderr: .Capture,
+                timeout_ns: 400_000_000u64,
+            }
+            let res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+            let _ = try std.sys.Fs.remove(tmp_path)
+            if res is .Ok(out) && (out.status is std.sys.Exit.Code { code: 0 }) {
                 return true
             }
         }
@@ -1110,15 +1279,24 @@ priv fn vein_clipboard_write(mut sh: ui.Window, is_focused: bool, text: str) -> 
     sh.clipboard_write(text)
 }
 
-/// Reliable Wayland clipboard reader supporting both PRIMARY selection (middle-click paste)
-/// and regular CLIPBOARD (with `wl-paste` fallback if Wayland offer timed out or unfocused).
-priv fn vein_clipboard_read(sh: ui.Window, primary: bool) -> Option<str>
+/// Reliable Wayland clipboard reader eliminating self-paste deadlocks:
+/// - When `!primary`: reads native `sh.clipboard_read()`. While focused, NEVER calls synchronous
+///   `wl-paste` (which would deadlock if Vein owns the selection!). Only falls back to bounded
+///   `wl-paste --no-newline` (`250ms` timeout) when unfocused.
+/// - When `primary` (middle-click): reads `wl-paste --primary --no-newline` with a strict `200ms`
+///   timeout, falling back cleanly to native `sh.clipboard_read()`.
+priv fn vein_clipboard_read(sh: ui.Window, is_focused: bool, primary: bool) -> Option<str>
     needs { ui.WindowHost, std.sys.Process }
 {
     if primary && std.os.target_os() != 1u8 {
-        let pcmd: std.sys.Command = std.sys.command("wl-paste")
-        std.sys.arg(mut pcmd, "--primary")
-        std.sys.arg(mut pcmd, "--no-newline")
+        let pcmd: std.sys.Command = std.sys.Command {
+            program: "wl-paste",
+            args: ["--primary", "--no-newline"],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 200_000_000u64,
+        }
         if (try std.sys.Process.run_status(pcmd)) is .Ok(out) {
             if (out.status is std.sys.Exit.Code { code: 0 }) && !out.stdout.is_empty() {
                 return .Some(out.stdout)
@@ -1128,9 +1306,15 @@ priv fn vein_clipboard_read(sh: ui.Window, primary: bool) -> Option<str>
     if sh.clipboard_read() is .Some(clip) && !clip.is_empty() {
         return .Some(clip)
     }
-    if std.os.target_os() != 1u8 {
-        let ccmd: std.sys.Command = std.sys.command("wl-paste")
-        std.sys.arg(mut ccmd, "--no-newline")
+    if !is_focused && std.os.target_os() != 1u8 {
+        let ccmd: std.sys.Command = std.sys.Command {
+            program: "wl-paste",
+            args: ["--no-newline"],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 250_000_000u64,
+        }
         if (try std.sys.Process.run_status(ccmd)) is .Ok(out) {
             if (out.status is std.sys.Exit.Code { code: 0 }) && !out.stdout.is_empty() {
                 return .Some(out.stdout)
@@ -1140,10 +1324,15 @@ priv fn vein_clipboard_read(sh: ui.Window, primary: bool) -> Option<str>
     .None
 }
 
-priv fn show_toast(mut m: VeinModel, mut rt: RuntimeState, msg: str, now_ns: u64) {
+priv fn show_toast_level(mut m: VeinModel, mut rt: RuntimeState, msg: str, level: u8, now_ns: u64) {
     m.toast_text = msg.clone()
+    m.toast_level = level
     rt.toast_until_ns = now_ns + VEIN_TOAST_DURATION_NS
     m.rex.view_dirty = true
+}
+
+priv fn show_toast(mut m: VeinModel, mut rt: RuntimeState, msg: str, now_ns: u64) {
+    show_toast_level(mut m, mut rt, msg, 0u8, now_ns)
 }
 
 priv fn show_copy_toast(mut m: VeinModel, mut rt: RuntimeState, text: str, now_ns: u64) {
@@ -1291,7 +1480,7 @@ priv fn paste_text_into_pane(
     mut rt: RuntimeState,
     mut sh: ui.Window,
     now_ns: u64,
-) needs { ui.WindowHost, ui.desktop.Host, std.os.Libc, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+) needs { ui.WindowHost, ui.desktop.Host, std.os.Libc, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     if clip.is_empty() {
         return
     }
@@ -1309,7 +1498,7 @@ priv fn drain_pane_actions_ex(
     mut actions: Vec<ui.terminal.PaneAction>,
     allow_send_bytes: bool,
     now_ns: u64,
-) needs { ui.WindowHost, ui.desktop.Host, std.os.Libc, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+) needs { ui.WindowHost, ui.desktop.Host, std.os.Libc, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let (cw_px, ch_px) = cell_px_dims(rt.style)
     for i in 0u64..actions.len() {
         match actions[i] {
@@ -1327,7 +1516,7 @@ priv fn drain_pane_actions_ex(
                 }
             }
             .RequestPaste => {
-                if vein_clipboard_read(sh, false) is .Some(clip) && !clip.is_empty() {
+                if vein_clipboard_read(sh, m.is_focused, false) is .Some(clip) && !clip.is_empty() {
                     paste_text_into_pane(mut m, block_id, clip, mut rt, mut sh, now_ns)
                     m.rex.view_dirty = true
                 }
@@ -1340,7 +1529,9 @@ priv fn drain_pane_actions_ex(
                     }
                     .None => m.rex.block_pwd(block_id),
                 }
-                open_link_target(target, cwd, m.home_dir, mut rt.trace)
+                if !open_link_target(target, cwd, m.home_dir, rt.local_hostname, mut rt.trace) {
+                    show_toast_level(mut m, mut rt, "Failed to open link", 2u8, now_ns)
+                }
             }
             _ => {}
         }
@@ -1354,7 +1545,7 @@ priv fn drain_pane_actions(
     mut sh: ui.Window,
     mut actions: Vec<ui.terminal.PaneAction>,
     now_ns: u64,
-) needs { ui.WindowHost, ui.desktop.Host, std.os.Libc, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+) needs { ui.WindowHost, ui.desktop.Host, std.os.Libc, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     drain_pane_actions_ex(mut m, block_id, mut rt, mut sh, mut actions, true, now_ns)
 }
 
@@ -1363,12 +1554,15 @@ priv fn drain_rex_side_effects(
     mut rt: RuntimeState,
     mut sh: ui.Window,
     now_ns: u64,
-) needs { ui.WindowHost, std.sys.Process } {
-    let copies: Vec<str> = m.rex.take_clipboard_copies()
+) needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } {
+    // Focused-pane-only OSC 52 / clipboard_written policy so background panes cannot hijack clipboard.
+    let copies: Vec<RexClipboardCopy> = m.rex.take_clipboard_copies()
+    let focused_bid: str = m.rex.focused_block_id() ?? ""
     for i in 0u64..copies.len() {
-        if !copies[i].is_empty() {
-            if vein_clipboard_write(mut sh, m.is_focused, copies[i]) {
-                show_copy_toast(mut m, mut rt, copies[i], now_ns)
+        let c = copies[i]
+        if m.is_focused && !c.text.is_empty() && !focused_bid.is_empty() && c.block_id == focused_bid {
+            if vein_clipboard_write(mut sh, m.is_focused, c.text) {
+                show_copy_toast(mut m, mut rt, c.text, now_ns)
             }
         }
     }
@@ -1438,10 +1632,15 @@ priv fn drain_client_performs(
             match target_opt {
                 .Some(tgt) => {
                     let cwd: str = if !req.block_id.is_empty() { m.rex.block_pwd(req.block_id) } else { "" }
-                    if is_allowed_open_url(tgt) {
-                        open_link_target(.Url(tgt), cwd, m.home_dir, mut rt.trace)
+                    let ok_open: bool = if is_allowed_open_url(tgt) {
+                        open_link_target(.Url(tgt), cwd, m.home_dir, rt.local_hostname, mut rt.trace)
+                    } else if std.text.starts_with(std.text.ascii_lower_str(tgt), "file://") {
+                        open_link_target(.Url(tgt), cwd, m.home_dir, rt.local_hostname, mut rt.trace)
                     } else {
-                        open_link_target(.File { path: tgt, line: .None, col: .None }, cwd, m.home_dir, mut rt.trace)
+                        open_link_target(.File { path: tgt, line: .None, col: .None }, cwd, m.home_dir, rt.local_hostname, mut rt.trace)
+                    }
+                    if !ok_open {
+                        show_toast_level(mut m, mut rt, "Failed to open target", 2u8, now_ns)
                     }
                     m.rex.reply_client_perform(call_id, true, "{\"opened\":true}")
                 }
@@ -1680,10 +1879,15 @@ priv fn apply_live_config_to_model(
     let font_changed: bool = std.f32.abs(next_font - rt.font_pt) > 0.05
     m.theme = lc.theme
     m.theme_preset = lc.preset_name.clone()
+    m.config_error = match lc.last_error {
+        .Some(err) => err.clone(),
+        .None => "",
+    }
     rt.copy_on_select = lc.copy_on_select
     rt.smart_ctrl_c = lc.smart_ctrl_c
     for i in 0u64..m.rex.panes.len() {
         m.rex.panes[i].pane.copy_on_select = rt.copy_on_select
+        m.rex.panes[i].pane.safepaste_ignore_bracketed_newlines = true
     }
     invalidate_pane_themes(mut m)
     sync_rex_server_theme(mut m, mut rt)
@@ -1716,7 +1920,7 @@ priv fn apply_font_zoom(
     mut rt: RuntimeState,
     mut sh: ui.Window,
     now_ns: u64,
-) needs { ui.WindowHost, ui.desktop.Host, std.os.Libc, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+) needs { ui.WindowHost, ui.desktop.Host, std.os.Libc, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let clamped: f32 = clamp_font_pt(new_pt)
     if std.f32.abs(clamped - rt.font_pt) < 0.05 {
         return
@@ -1747,7 +1951,7 @@ priv fn sync_pane_sizes_and_themes(
     mut rt: RuntimeState,
     mut sh: ui.Window,
     now_ns: u64,
-) needs { ui.WindowHost, ui.desktop.Host, std.os.Libc, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+) needs { ui.WindowHost, ui.desktop.Host, std.os.Libc, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     sync_per_session_workspace_mode(mut m, mut rt)
     if m.rex.connected && !rt.rex_theme_synced && !m.rex.panes.is_empty() {
         sync_rex_server_theme(mut m, mut rt)
@@ -1766,8 +1970,12 @@ priv fn sync_pane_sizes_and_themes(
         let .Some(pi) = m.rex.find_pane_idx(card.block_id) else { continue }
         let term_rect: RexRect = vein_pane_term_rect(m, card)
 
-        // 1. Apply custom theme once per pane (or after live theme change) & sync copy_on_select.
+        // 1. Apply custom theme once per pane (or after live theme change) & sync pane flags.
         m.rex.panes[pi].pane.copy_on_select = rt.copy_on_select
+        m.rex.panes[pi].pane.safepaste_ignore_bracketed_newlines = true
+        if m.rex.panes[pi].pane.local_hostname.is_empty() && !rt.local_hostname.is_empty() {
+            m.rex.panes[pi].pane.local_hostname = rt.local_hostname.clone()
+        }
         if !m.rex.panes[pi].theme_applied {
             m.rex.panes[pi].pane.set_custom_theme(theme.clone(), .Dark)
             m.rex.panes[pi].theme_applied = true
@@ -1846,6 +2054,101 @@ priv fn sync_pane_sizes_and_themes(
     rt.prev_visible_blocks = move next_visible
 }
 
+priv fn cancel_active_pointer_drags(mut m: VeinModel, mut rt: RuntimeState) {
+    if rt.split_drag.active {
+        rt.split_drag.active = false
+        m.rex.freeze_active_view = false
+        m.rex.sync_active_view_from_cache()
+    }
+    if rt.term_drag_block is .Some(drag_bid) {
+        let bid: str = drag_bid.clone()
+        rt.term_drag_block = .None
+        rt.term_drag_button = .Left
+        if m.rex.find_pane_idx(bid) is .Some(pi) {
+            m.rex.panes[pi].pane.cancel_pointer()
+        }
+    }
+    rt.header_press_block = .None
+}
+
+priv fn focused_pane_has_overlay(m: VeinModel) -> bool {
+    if !(m.workspace_mode is .Terminals) {
+        return false
+    }
+    let .Some(fbid) = m.rex.focused_block_id() else { return false }
+    let .Some(pi) = m.rex.find_pane_idx(fbid) else { return false }
+    !(m.rex.panes[pi].pane.overlay is .None)
+}
+
+/// Keeps Wayland `zwp_text_input_v3` IME activated and positioned at the live terminal/modal cursor.
+priv fn sync_ime_cursor(m: VeinModel, mut rt: RuntimeState, mut sh: ui.Window)
+    needs { ui.WindowHost }
+{
+    if !sh.has_cap(ui.CAP_IME) {
+        return
+    }
+    let want: ui.ImeCursor = if !m.is_focused {
+        ui.ImeCursor.inactive()
+    } else if m.palette_open || m.switcher_open || !(m.prompt_kind is .None) || (m.rex.active_prompt is .Some(_)) {
+        ui.ImeCursor {
+            x: (m.win_w * 0.5) - 180.0,
+            y: 92.0,
+            w: 2.0,
+            h: 22.0,
+            sel_start: 0u32,
+            sel_end: 0u32,
+            active: 1u32,
+            pad: 0u32,
+        }
+    } else if (m.workspace_mode is .Logs) && m.log_search_focused {
+        let (ws_x, ws_y, _, _) = vein_workspace_origin(m)
+        ui.ImeCursor {
+            x: ws_x + 220.0,
+            y: ws_y + 16.0,
+            w: 2.0,
+            h: 20.0,
+            sel_start: 0u32,
+            sel_end: 0u32,
+            active: 1u32,
+            pad: 0u32,
+        }
+    } else if (m.workspace_mode is .Terminals) && !vein_has_overlay(m) {
+        let focused_bid: str = m.rex.focused_block_id() ?? ""
+        let cards: Vec<ComputedPaneRect> = vein_pane_card_rects(m)
+        let res: ui.ImeCursor = ui.ImeCursor.inactive()
+        for ci in 0u64..cards.len() {
+            if cards[ci].block_id == focused_bid {
+                if m.rex.find_pane_idx(focused_bid) is .Some(pi) {
+                    let trect: RexRect = vein_pane_term_rect(m, cards[ci])
+                    let cur: vt.Cursor = m.rex.panes[pi].pane.term.cursor()
+                    let cw: f32 = m.rex.panes[pi].pane.metrics.cell_w
+                    let ch: f32 = m.rex.panes[pi].pane.metrics.cell_h
+                    let cx: f32 = trect.x + cur.col.to_f32() * cw
+                    let cy: f32 = trect.y + cur.row.to_f32() * ch
+                    res = ui.ImeCursor {
+                        x: cx,
+                        y: cy,
+                        w: cw,
+                        h: ch,
+                        sel_start: 0u32,
+                        sel_end: 0u32,
+                        active: 1u32,
+                        pad: 0u32,
+                    }
+                }
+                break
+            }
+        }
+        res
+    } else {
+        ui.ImeCursor.inactive()
+    }
+    if !ime_cursor_eq(want, rt.last_ime_cursor) {
+        rt.last_ime_cursor = want
+        let _ = sh.set_ime_cursor(want)
+    }
+}
+
 priv fn close_overlays(mut m: VeinModel) {
     m.palette_open = false
     m.palette_query = ""
@@ -1858,6 +2161,9 @@ priv fn close_overlays(mut m: VeinModel) {
     m.prompt_target_session_id = .None
     m.ctx_menu_open = false
     m.ctx_menu_block_id = ""
+    m.ctx_menu_idx = 0u64
+    m.confirm_destroy_session = .None
+    m.confirm_close_block = .None
     m.rex.view_dirty = true
 }
 
@@ -1912,27 +2218,9 @@ priv fn open_add_remote_host_modal(mut m: VeinModel) {
     m.rex.view_dirty = true
 }
 
-priv fn scroll_pane_to_bottom(mut m: VeinModel, block_id: str, now_ns: u64) {
+priv fn scroll_pane_to_bottom(mut m: VeinModel, block_id: str, _now_ns: u64) {
     let .Some(pi) = m.rex.find_pane_idx(block_id) else { return }
-    let shift_mods: vt.KeyMods = vt.KeyMods {
-        shift: true,
-        alt: false,
-        ctrl: false,
-        super_key: false,
-        caps_lock: false,
-        num_lock: false,
-        alt_side: .Either,
-    }
-    let ignored: Vec<ui.terminal.PaneAction> = []
-    let steps: u64 = 0u64
-    while steps < 32u64 && m.rex.panes[pi].pane.term.viewport_offset() > 0u64 {
-        m.rex.panes[pi].pane.handle_input(
-            .Scroll { delta_lines: -1000i64, mods: shift_mods, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0 },
-            now_ns,
-            mut ignored,
-        )
-        steps += 1u64
-    }
+    m.rex.panes[pi].pane.term.scroll(.Bottom)
     m.rex.panes[pi].pane.flush_snapshot()
     m.rex.view_dirty = true
 }
@@ -2067,11 +2355,7 @@ priv fn drain_ui_msgs(
                 m.rex.view_dirty = true
             }
             .SetWorkspaceMode(mode) => {
-                m.workspace_mode = mode
-                if m.rex.active_session_id() is .Some(sid) {
-                    save_session_workspace_mode(mut rt, sid, mode)
-                }
-                m.rex.view_dirty = true
+                set_active_workspace_mode(mut m, mut rt, mode)
             }
             .SetSessionWorkspaceMode(si, mode) => {
                 if si < m.rex.sessions.len() {
@@ -2085,14 +2369,12 @@ priv fn drain_ui_msgs(
                 }
             }
             .SetMissionTab(tab) => {
-                m.workspace_mode = .Mission
                 m.mission_tab = tab
-                m.rex.view_dirty = true
+                set_active_workspace_mode(mut m, mut rt, .Mission)
             }
             .OpenMissionBoard => {
-                m.workspace_mode = .Mission
                 m.mission_tab = .Board
-                m.rex.view_dirty = true
+                set_active_workspace_mode(mut m, mut rt, .Mission)
             }
             .ToggleMissionScope => {
                 m.mission_all_sessions = !m.mission_all_sessions
@@ -2101,6 +2383,22 @@ priv fn drain_ui_msgs(
             .SetMissionFilter(flt) => {
                 m.mission_filter = flt
                 m.rex.view_dirty = true
+            }
+            .PinMissionCoordinator(mi) => {
+                if vein_resolve_block_meta(m, mi) is .Some((_, _, bid)) {
+                    let already: bool = match m.mission_pinned_coord {
+                        .Some(cur) => cur == bid,
+                        .None => false,
+                    }
+                    if already {
+                        m.mission_pinned_coord = .None
+                        show_toast(mut m, mut rt, "Unpinned coordinator", now_ns)
+                    } else {
+                        m.mission_pinned_coord = .Some(bid)
+                        show_toast(mut m, mut rt, "Pinned coordinator", now_ns)
+                    }
+                    m.rex.view_dirty = true
+                }
             }
             .SelectMissionMeta(mi) => {
                 if vein_resolve_block_meta(m, mi) is .Some((sid, wid, bid)) {
@@ -2115,12 +2413,14 @@ priv fn drain_ui_msgs(
                         m.rex.clear_block_bell(bid)
                     } else {
                         m.mission_selected_block = .Some(bid)
+                        m.confirm_close_block = .None
                     }
                     m.rex.view_dirty = true
                 }
             }
             .CloseMissionInspector => {
                 m.mission_selected_block = .None
+                m.confirm_close_block = .None
                 m.rex.view_dirty = true
             }
             .JumpToMetaTerminal(mi) => {
@@ -2143,7 +2443,7 @@ priv fn drain_ui_msgs(
             }
             .SplitMissionMeta(mi) => {
                 if vein_resolve_block_meta(m, mi) is .Some((sid, wid, bid)) {
-                    m.workspace_mode = .Terminals
+                    prepare_jump_to_session_terminals(mut m, mut rt, sid)
                     m.rex.select_session_window(sid, wid)
                     m.rex.split_block(bid, true)
                     m.rex.view_dirty = true
@@ -2151,12 +2451,25 @@ priv fn drain_ui_msgs(
             }
             .CloseMissionMeta(mi) => {
                 if vein_resolve_block_meta(m, mi) is .Some((_, _, bid)) {
-                    if m.mission_selected_block == .Some(bid.clone()) {
-                        m.mission_selected_block = .None
+                    let confirmed: bool = match m.confirm_close_block {
+                        .Some(cb) => cb == bid,
+                        .None => false,
                     }
-                    m.rex.close_block(bid)
+                    if confirmed {
+                        m.confirm_close_block = .None
+                        if m.mission_selected_block == .Some(bid.clone()) {
+                            m.mission_selected_block = .None
+                        }
+                        m.rex.close_block(bid)
+                    } else {
+                        m.confirm_close_block = .Some(bid)
+                    }
                     m.rex.view_dirty = true
                 }
+            }
+            .CancelCloseMissionBlock => {
+                m.confirm_close_block = .None
+                m.rex.view_dirty = true
             }
             .ToggleMissionCoordFeed => {
                 m.mission_coord_expanded = !m.mission_coord_expanded
@@ -2191,14 +2504,64 @@ priv fn drain_ui_msgs(
             }
             .SetLogFilter(flt) => {
                 m.log_filter = flt
+                m.logs_focus_idx = 0u64
                 m.rex.view_dirty = true
             }
             .ToggleLogsScope => {
                 m.logs_all_sessions = !m.logs_all_sessions
+                m.logs_focus_idx = 0u64
+                m.rex.view_dirty = true
+            }
+            .ToggleLogSearch => {
+                m.log_search_focused = !m.log_search_focused
                 m.rex.view_dirty = true
             }
             .ToggleLogFollow => {
                 m.log_follow = !m.log_follow
+                if m.log_follow {
+                    m.log_frozen_seq = 0u64
+                } else {
+                    let max_seq: u64 = 0u64
+                    for li in 0u64..m.rex.logs.len() {
+                        if m.rex.logs[li].seq > max_seq {
+                            max_seq = m.rex.logs[li].seq
+                        }
+                    }
+                    m.log_frozen_seq = if max_seq > 0u64 { max_seq } else { 1u64 }
+                }
+                m.rex.view_dirty = true
+            }
+            .DismissConfigError => {
+                m.config_error = ""
+                m.rex.view_dirty = true
+            }
+            .OpenFind => {
+                let bid: str = if !m.ctx_menu_block_id.is_empty() {
+                    m.ctx_menu_block_id.clone()
+                } else {
+                    m.rex.focused_block_id() ?? ""
+                }
+                m.ctx_menu_open = false
+                m.ctx_menu_block_id = ""
+                m.ctx_menu_idx = 0u64
+                if !(m.workspace_mode is .Terminals) {
+                    set_active_workspace_mode(mut m, mut rt, .Terminals)
+                }
+                if !bid.is_empty() {
+                    if m.rex.find_pane_idx(bid) is .Some(pi) {
+                        let actions: Vec<ui.terminal.PaneAction> = []
+                        m.rex.panes[pi].pane.handle_input(.OpenFind, now_ns, mut actions)
+                        drain_pane_actions(mut m, bid, mut rt, mut sh, mut actions, now_ns)
+                    }
+                }
+                m.rex.view_dirty = true
+            }
+            .RehydrateActiveWindow => {
+                m.ctx_menu_open = false
+                m.ctx_menu_block_id = ""
+                m.ctx_menu_idx = 0u64
+                m.rex.rehydrate_active_window()
+                show_toast(mut m, mut rt, "Re-hydrating panes...", now_ns)
                 m.rex.view_dirty = true
             }
             .ClearLogs => {
@@ -2320,13 +2683,18 @@ priv fn drain_ui_msgs(
             .SelectWindow(wi) => {
                 if m.rex.active_view is .Some(view) && wi < view.windows.len() {
                     let wid: str = view.windows[wi].window_id.clone()
-                    m.workspace_mode = .Terminals
+                    set_active_workspace_mode(mut m, mut rt, .Terminals)
                     m.rex.focus_window(wid)
                 }
             }
             .CloseWindow(wi) => {
                 if m.rex.active_view is .Some(view) && wi < view.windows.len() {
                     let wid: str = view.windows[wi].window_id.clone()
+                    m.rex.close_window(wid)
+                }
+            }
+            .CloseSessionWindow(si, wi) => {
+                if vein_resolve_session_window(m, si, wi) is .Some((_, wid)) {
                     m.rex.close_window(wid)
                 }
             }
@@ -2367,7 +2735,7 @@ priv fn drain_ui_msgs(
             }
             .FocusBlockMeta(mi) => {
                 if vein_resolve_block_meta(m, mi) is .Some((sid, wid, bid)) {
-                    m.workspace_mode = .Terminals
+                    prepare_jump_to_session_terminals(mut m, mut rt, sid)
                     m.rex.select_session_window(sid, wid)
                     m.rex.focus_block(bid)
                     m.rex.clear_block_bell(bid)
@@ -2511,12 +2879,14 @@ priv fn drain_ui_msgs(
             .CloseCtxMenu => {
                 m.ctx_menu_open = false
                 m.ctx_menu_block_id = ""
+                m.ctx_menu_idx = 0u64
                 m.rex.view_dirty = true
             }
             .CtxCopy => {
                 let bid: str = m.ctx_menu_block_id.clone()
                 m.ctx_menu_open = false
                 m.ctx_menu_block_id = ""
+                m.ctx_menu_idx = 0u64
                 if !bid.is_empty() {
                     if m.rex.find_pane_idx(bid) is .Some(pi) {
                         let actions: Vec<ui.terminal.PaneAction> = []
@@ -2530,8 +2900,9 @@ priv fn drain_ui_msgs(
                 let bid: str = m.ctx_menu_block_id.clone()
                 m.ctx_menu_open = false
                 m.ctx_menu_block_id = ""
+                m.ctx_menu_idx = 0u64
                 if !bid.is_empty() {
-                    if vein_clipboard_read(sh, false) is .Some(clip) && !clip.is_empty() {
+                    if vein_clipboard_read(sh, m.is_focused, false) is .Some(clip) && !clip.is_empty() {
                         paste_text_into_pane(mut m, bid, clip, mut rt, mut sh, now_ns)
                     }
                 }
@@ -2633,7 +3004,7 @@ priv fn drain_ui_msgs(
             }
             .PalettePaste => {
                 if m.rex.focused_block_id() is .Some(fbid) {
-                    if vein_clipboard_read(sh, false) is .Some(clip) && !clip.is_empty() {
+                    if vein_clipboard_read(sh, m.is_focused, false) is .Some(clip) && !clip.is_empty() {
                         paste_text_into_pane(mut m, fbid, clip, mut rt, mut sh, now_ns)
                     }
                 }
@@ -2679,27 +3050,50 @@ priv fn drain_ui_msgs(
             }
             .CopyLogsVisible => {
                 let active_sid: str = m.rex.active_session_id() ?? ""
-                let matched_idx: Vec<u64> = []
-                for li in 0u64..m.rex.logs.len() {
-                    if vein_log_matches_scope(m.rex.logs[li], active_sid, m.logs_all_sessions) {
-                        matched_idx.push(li)
-                    }
-                }
-                let total: u64 = matched_idx.len()
-                let start: u64 = if total > 64u64 { total - 64u64 } else { 0u64 }
-                let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+                let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
                 let wrote: u64 = 0u64
-                for mi in start..total {
-                    let entry = m.rex.logs[matched_idx[mi]]
-                    if wrote > 0u64 { b.push_byte('\n') }
-                    wrote += 1u64
-                    b.push_str("[${entry.kind}] ")
-                    if !entry.app_name.is_empty() {
-                        b.push_str("${entry.app_name}: ")
+                if m.log_filter is .Pty {
+                    for pi in 0u64..m.rex.panes.len() {
+                        let p = m.rex.panes[pi]
+                        if !m.logs_all_sessions && !active_sid.is_empty() && p.session_id != active_sid {
+                            continue
+                        }
+                        let tail: Vec<str> = m.rex.pane_tail_lines(p.block_id, 24u64)
+                        for ti in 0u64..tail.len() {
+                            if wrote > 0u64 { b.push_byte('\n') }
+                            wrote += 1u64
+                            b.push_str(tail[ti])
+                        }
                     }
-                    b.push_str(entry.summary)
-                    if !entry.detail.is_empty() {
-                        b.push_str(" — ${entry.detail}")
+                } else {
+                    let eff_frozen: u64 = if m.log_follow { 0u64 } else { m.log_frozen_seq }
+                    let matched_idx: Vec<u64> = []
+                    for li in 0u64..m.rex.logs.len() {
+                        if vein_log_matches_all(
+                            m.rex.logs[li],
+                            active_sid,
+                            m.logs_all_sessions,
+                            m.log_filter,
+                            m.log_query,
+                            eff_frozen,
+                        ) {
+                            matched_idx.push(li)
+                        }
+                    }
+                    let total: u64 = matched_idx.len()
+                    let start: u64 = if total > 256u64 { total - 256u64 } else { 0u64 }
+                    for mi in start..total {
+                        let entry = m.rex.logs[matched_idx[mi]]
+                        if wrote > 0u64 { b.push_byte('\n') }
+                        wrote += 1u64
+                        b.push_str("[${entry.kind}] ")
+                        if !entry.app_name.is_empty() {
+                            b.push_str("${entry.app_name}: ")
+                        }
+                        b.push_str(entry.summary)
+                        if !entry.detail.is_empty() {
+                            b.push_str(" — ${entry.detail}")
+                        }
                     }
                 }
                 let txt: str = b.to_str() catch { _ => "" }
@@ -2727,12 +3121,39 @@ priv fn handle_overlay_key_event(
     let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods | rt.tracked_mods, rt.platform)
     let is_repeat: bool = (ev.mods & ui.engine.MOD_REPEAT) != 0u32
 
-    // Context menu: Escape closes cleanly.
+    // Context menu: Up/Down/Home/End/Enter/Escape keyboard navigation.
     if m.ctx_menu_open {
-        if ev.kind == ui.engine.EV_KEY && ev.a == ui.engine.HOST_KEY_ESCAPE && !is_repeat {
-            m.ctx_menu_open = false
-            m.ctx_menu_block_id = ""
-            m.rex.view_dirty = true
+        if ev.kind == ui.engine.EV_KEY && !is_repeat {
+            let code: i32 = ev.a
+            if code == ui.engine.HOST_KEY_ESCAPE {
+                m.ctx_menu_open = false
+                m.ctx_menu_block_id = ""
+                m.ctx_menu_idx = 0u64
+                m.rex.view_dirty = true
+            } else if code == ui.engine.HOST_KEY_UP {
+                m.ctx_menu_idx = if m.ctx_menu_idx == 0u64 { VEIN_CTX_MENU_COUNT - 1u64 } else { m.ctx_menu_idx - 1u64 }
+                m.rex.view_dirty = true
+            } else if code == ui.engine.HOST_KEY_DOWN {
+                m.ctx_menu_idx = (m.ctx_menu_idx + 1u64) % VEIN_CTX_MENU_COUNT
+                m.rex.view_dirty = true
+            } else if code == ui.engine.HOST_KEY_HOME {
+                m.ctx_menu_idx = 0u64
+                m.rex.view_dirty = true
+            } else if code == ui.engine.HOST_KEY_END {
+                m.ctx_menu_idx = VEIN_CTX_MENU_COUNT - 1u64
+                m.rex.view_dirty = true
+            } else if code == ui.engine.HOST_KEY_ENTER || code == 10i32 {
+                if vein_ctx_menu_msg_at(m.ctx_menu_idx) is .Some(msg) {
+                    m.pending_msgs.push(msg)
+                    let _ = drain_ui_msgs(mut m, mut live_cfg, mut rt, mut sh, now_ns)
+                    sync_pane_sizes_and_themes(mut m, mut rt, mut sh, now_ns)
+                } else {
+                    m.ctx_menu_open = false
+                    m.ctx_menu_block_id = ""
+                    m.ctx_menu_idx = 0u64
+                    m.rex.view_dirty = true
+                }
+            }
         }
         return
     }
@@ -2765,7 +3186,7 @@ priv fn handle_overlay_key_event(
     // 0. Interactive Rex Lua Prompt (`rex.ui.input` / `rex.ui.pick`)
     if m.rex.active_prompt is .Some(_) {
         if is_paste_chord {
-            if vein_clipboard_read(sh, false) is .Some(clip) && !clip.is_empty() {
+            if vein_clipboard_read(sh, m.is_focused, false) is .Some(clip) && !clip.is_empty() {
                 m.client_prompt_query = append_single_line_text(m.client_prompt_query, clip, 256u64)
                 m.client_prompt_idx = 0u64
                 m.rex.view_dirty = true
@@ -2801,16 +3222,6 @@ priv fn handle_overlay_key_event(
                         m.client_prompt_query = pop_last_word(m.client_prompt_query)
                         m.client_prompt_idx = 0u64
                         m.rex.view_dirty = true
-                        return
-                    }
-                    if lc == 118u32 { // Ctrl+V / Ctrl+Shift+V paste
-                        if !is_repeat {
-                            if sh.clipboard_read() is .Some(clip) && !clip.is_empty() {
-                                m.client_prompt_query = append_single_line_text(m.client_prompt_query, clip, 256u64)
-                                m.client_prompt_idx = 0u64
-                                m.rex.view_dirty = true
-                            }
-                        }
                         return
                     }
                     if !mods.shift && (lc == 110u32 || lc == 106u32) { // Ctrl+N / Ctrl+J down
@@ -2860,7 +3271,7 @@ priv fn handle_overlay_key_event(
                 }
                 return
             }
-            if code == ui.engine.HOST_KEY_BACKSPACE || code == 8i32 || code == ui.engine.HOST_KEY_DELETE {
+            if code == ui.engine.HOST_KEY_BACKSPACE || code == 8i32 {
                 if mods.ctrl {
                     m.client_prompt_query = ""
                 } else {
@@ -2900,7 +3311,7 @@ priv fn handle_overlay_key_event(
     // 1. Floating Session / Project Switcher Popover
     if m.switcher_open {
         if is_paste_chord {
-            if vein_clipboard_read(sh, false) is .Some(clip) && !clip.is_empty() {
+            if vein_clipboard_read(sh, m.is_focused, false) is .Some(clip) && !clip.is_empty() {
                 m.switcher_query = append_single_line_text(m.switcher_query, clip, 96u64)
                 m.switcher_idx = 0u64
                 m.rex.view_dirty = true
@@ -2926,6 +3337,10 @@ priv fn handle_overlay_key_event(
                         if !is_repeat { close_overlays(mut m) }
                         return
                     }
+                    if mods.shift && lc == 110u32 { // Ctrl+Shift+N opens New Workspace modal
+                        if !is_repeat { open_new_named_session_modal(mut m) }
+                        return
+                    }
                     if !mods.shift && lc == 117u32 {
                         m.switcher_query = ""
                         m.switcher_idx = 0u64
@@ -2936,16 +3351,6 @@ priv fn handle_overlay_key_event(
                         m.switcher_query = pop_last_word(m.switcher_query)
                         m.switcher_idx = 0u64
                         m.rex.view_dirty = true
-                        return
-                    }
-                    if lc == 118u32 {
-                        if !is_repeat {
-                            if sh.clipboard_read() is .Some(clip) && !clip.is_empty() {
-                                m.switcher_query = append_single_line_text(m.switcher_query, clip, 96u64)
-                                m.switcher_idx = 0u64
-                                m.rex.view_dirty = true
-                            }
-                        }
                         return
                     }
                     if !mods.shift && (lc == 110u32 || lc == 106u32) {
@@ -3019,7 +3424,7 @@ priv fn handle_overlay_key_event(
                 }
                 return
             }
-            if code == ui.engine.HOST_KEY_BACKSPACE || code == 8i32 || code == ui.engine.HOST_KEY_DELETE {
+            if code == ui.engine.HOST_KEY_BACKSPACE || code == 8i32 {
                 if mods.ctrl {
                     m.switcher_query = ""
                 } else {
@@ -3059,7 +3464,7 @@ priv fn handle_overlay_key_event(
     // 2. Command Palette Overlay
     if m.palette_open {
         if is_paste_chord {
-            if vein_clipboard_read(sh, false) is .Some(clip) && !clip.is_empty() {
+            if vein_clipboard_read(sh, m.is_focused, false) is .Some(clip) && !clip.is_empty() {
                 m.palette_query = append_single_line_text(m.palette_query, clip, 96u64)
                 m.palette_idx = 0u64
                 m.rex.view_dirty = true
@@ -3099,16 +3504,6 @@ priv fn handle_overlay_key_event(
                         m.palette_query = pop_last_word(m.palette_query)
                         m.palette_idx = 0u64
                         m.rex.view_dirty = true
-                        return
-                    }
-                    if lc == 118u32 {
-                        if !is_repeat {
-                            if sh.clipboard_read() is .Some(clip) && !clip.is_empty() {
-                                m.palette_query = append_single_line_text(m.palette_query, clip, 96u64)
-                                m.palette_idx = 0u64
-                                m.rex.view_dirty = true
-                            }
-                        }
                         return
                     }
                     if !mods.shift && (lc == 110u32 || lc == 106u32) {
@@ -3173,7 +3568,7 @@ priv fn handle_overlay_key_event(
                 }
                 return
             }
-            if code == ui.engine.HOST_KEY_BACKSPACE || code == 8i32 || code == ui.engine.HOST_KEY_DELETE {
+            if code == ui.engine.HOST_KEY_BACKSPACE || code == 8i32 {
                 if mods.ctrl {
                     m.palette_query = ""
                 } else {
@@ -3213,7 +3608,7 @@ priv fn handle_overlay_key_event(
     // 3. Rename / New Named Session / Add Remote Host Modal.
     if !(m.prompt_kind is .None) {
         if is_paste_chord {
-            if vein_clipboard_read(sh, false) is .Some(clip) && !clip.is_empty() {
+            if vein_clipboard_read(sh, m.is_focused, false) is .Some(clip) && !clip.is_empty() {
                 m.prompt_text = append_single_line_text(m.prompt_text, clip, 128u64)
                 m.rex.view_dirty = true
             }
@@ -3241,7 +3636,7 @@ priv fn handle_overlay_key_event(
                 }
                 return
             }
-            if code == ui.engine.HOST_KEY_BACKSPACE || code == 8i32 || code == ui.engine.HOST_KEY_DELETE {
+            if code == ui.engine.HOST_KEY_BACKSPACE || code == 8i32 {
                 if mods.ctrl {
                     m.prompt_text = ""
                 } else {
@@ -3266,15 +3661,6 @@ priv fn handle_overlay_key_event(
                     if !mods.shift && lc == 119u32 {
                         m.prompt_text = pop_last_word(m.prompt_text)
                         m.rex.view_dirty = true
-                        return
-                    }
-                    if lc == 118u32 {
-                        if !is_repeat {
-                            if sh.clipboard_read() is .Some(clip) && !clip.is_empty() {
-                                m.prompt_text = append_single_line_text(m.prompt_text, clip, 128u64)
-                                m.rex.view_dirty = true
-                            }
-                        }
                         return
                     }
                 }
@@ -3304,37 +3690,25 @@ priv fn scroll_focused_primary(mut m: VeinModel, delta: i64, to_extreme: i32, no
     if !(m.rex.panes[pi].pane.overlay is .None) || m.rex.panes[pi].pane.term.is_alt_screen() {
         return false
     }
-    let shift_mods: vt.KeyMods = vt.KeyMods {
-        shift: true,
-        alt: false,
-        ctrl: false,
-        super_key: false,
-        caps_lock: false,
-        num_lock: false,
-        alt_side: .Either,
+    // Pass Shift+PgUp/PgDn/Home/End through to primary-screen TUIs when there is no scrollback (#42).
+    if m.rex.panes[pi].pane.term.scrollback_len() == 0u64 {
+        return false
     }
-    let ignored: Vec<ui.terminal.PaneAction> = []
     if to_extreme > 0i32 {
-        let steps: u64 = 0u64
-        while steps < 32u64 && m.rex.panes[pi].pane.term.viewport_offset() < m.rex.panes[pi].pane.term.scrollback_len() {
-            m.rex.panes[pi].pane.handle_input(
-                .Scroll { delta_lines: 1000i64, mods: shift_mods, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0 },
-                now_ns,
-                mut ignored,
-            )
-            steps += 1u64
-        }
+        m.rex.panes[pi].pane.term.scroll(.Top)
     } else if to_extreme < 0i32 {
-        let steps: u64 = 0u64
-        while steps < 32u64 && m.rex.panes[pi].pane.term.viewport_offset() > 0u64 {
-            m.rex.panes[pi].pane.handle_input(
-                .Scroll { delta_lines: -1000i64, mods: shift_mods, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0 },
-                now_ns,
-                mut ignored,
-            )
-            steps += 1u64
-        }
+        m.rex.panes[pi].pane.term.scroll(.Bottom)
     } else {
+        let shift_mods: vt.KeyMods = vt.KeyMods {
+            shift: true,
+            alt: false,
+            ctrl: false,
+            super_key: false,
+            caps_lock: false,
+            num_lock: false,
+            alt_side: .Either,
+        }
+        let ignored: Vec<ui.terminal.PaneAction> = []
         m.rex.panes[pi].pane.handle_input(
             .Scroll { delta_lines: delta, mods: shift_mods, col: 0u64, row: 0u64, x_pt: 0.0, y_pt: 0.0 },
             now_ns,
@@ -3354,8 +3728,92 @@ priv fn try_handle_shortcut(
     mut sh: ui.Window,
     now_ns: u64,
 ) -> bool needs { ui.WindowHost, ui.desktop.Host, std.os.Libc, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    // Guard (#22): while focused pane has an open SafePaste or Find overlay, let all keys
+    // route directly into the pane overlay instead of firing global Vein shortcuts.
+    if focused_pane_has_overlay(m) {
+        return false
+    }
+
     let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods | rt.tracked_mods, rt.platform)
     let is_repeat: bool = (ev.mods & ui.engine.MOD_REPEAT) != 0u32
+
+    // Logs inline search input captures typing while focused.
+    if (m.workspace_mode is .Logs) && m.log_search_focused {
+        if ev.kind == ui.engine.EV_KEY {
+            let code: i32 = ev.a
+            if code == ui.engine.HOST_KEY_ESCAPE && !is_repeat {
+                if !m.log_query.is_empty() {
+                    m.log_query = ""
+                } else {
+                    m.log_search_focused = false
+                }
+                m.logs_focus_idx = 0u64
+                m.rex.view_dirty = true
+                return true
+            }
+            if (code == ui.engine.HOST_KEY_ENTER || code == 10i32) && !is_repeat {
+                m.log_search_focused = false
+                m.rex.view_dirty = true
+                return true
+            }
+            if code == ui.engine.HOST_KEY_BACKSPACE || code == 8i32 {
+                if mods.ctrl {
+                    m.log_query = ""
+                } else {
+                    m.log_query = pop_last_utf8_char(m.log_query)
+                }
+                m.logs_focus_idx = 0u64
+                m.rex.view_dirty = true
+                return true
+            }
+            if code == ui.engine.HOST_KEY_SPACE && !mods.ctrl && !mods.alt && !mods.super_key {
+                m.log_query = append_single_line_text(m.log_query, " ", 96u64)
+                m.logs_focus_idx = 0u64
+                m.rex.view_dirty = true
+                return true
+            }
+            if mods.ctrl && !mods.alt && !mods.super_key {
+                if ui.terminal.key_from_host(code, mods) is .Some(.Char(cp)) {
+                    let lc: u32 = if cp >= 65u32 && cp <= 90u32 { cp + 32u32 } else { cp }
+                    if !mods.shift && lc == 117u32 {
+                        m.log_query = ""
+                        m.logs_focus_idx = 0u64
+                        m.rex.view_dirty = true
+                        return true
+                    }
+                    if !mods.shift && lc == 119u32 {
+                        m.log_query = pop_last_word(m.log_query)
+                        m.logs_focus_idx = 0u64
+                        m.rex.view_dirty = true
+                        return true
+                    }
+                }
+            }
+            return true
+        }
+        if ev.kind == ui.engine.EV_TEXT {
+            if ev.b >= 32i32 && ev.b != 127i32 && ev.b <= 0x10FFFFi32
+                && !(ev.b >= 0xD800i32 && ev.b <= 0xDFFFi32)
+                && !(ev.b >= 0xF700i32 && ev.b <= 0xF8FFi32)
+            {
+                let ch: str = std.text.from_scalar(ev.b.to_u32())
+                m.log_query = append_single_line_text(m.log_query, ch, 96u64)
+                m.logs_focus_idx = 0u64
+                m.rex.view_dirty = true
+            }
+            return true
+        }
+        if ev.kind == ui.engine.EV_COMMIT && sh.has_cap(ui.CAP_IME) {
+            let txt: str = ui.field_ime_text(sh.host_handle(), ev)
+            if !txt.is_empty() {
+                m.log_query = append_single_line_text(m.log_query, txt, 96u64)
+                m.logs_focus_idx = 0u64
+                m.rex.view_dirty = true
+            }
+            return true
+        }
+        return false
+    }
 
     // Wave 2: Alt+1 / Alt+2 / Alt+3 switch workspace mode (Terminals / Mission / Logs).
     // Note: on Linux Wayland, Alt+<digit> may arrive as EV_TEXT (ev.b) OR EV_KEY (ev.a)!
@@ -3368,18 +3826,15 @@ priv fn try_handle_shortcut(
             0i32
         }
         if digit_cp == 49i32 { // Alt+1 -> Terminals
-            m.workspace_mode = .Terminals
-            m.rex.view_dirty = true
+            set_active_workspace_mode(mut m, mut rt, .Terminals)
             return true
         }
         if digit_cp == 50i32 { // Alt+2 -> Mission
-            m.workspace_mode = .Mission
-            m.rex.view_dirty = true
+            set_active_workspace_mode(mut m, mut rt, .Mission)
             return true
         }
         if digit_cp == 51i32 { // Alt+3 -> Logs
-            m.workspace_mode = .Logs
-            m.rex.view_dirty = true
+            set_active_workspace_mode(mut m, mut rt, .Logs)
             return true
         }
     }
@@ -3389,16 +3844,127 @@ priv fn try_handle_shortcut(
     }
     let code: i32 = ev.a
 
+    // Escape cancels pending confirmations first (even in Terminals mode).
+    if code == ui.engine.HOST_KEY_ESCAPE && !mods.ctrl && !mods.alt && !mods.super_key && !is_repeat {
+        if !(m.confirm_destroy_session is .None) || !(m.confirm_close_block is .None) {
+            m.confirm_destroy_session = .None
+            m.confirm_close_block = .None
+            m.rex.view_dirty = true
+            return true
+        }
+    }
+
     // Escape in Mission/Logs closes Mission Inspector or returns to Terminals.
     if !(m.workspace_mode is .Terminals) && code == ui.engine.HOST_KEY_ESCAPE && !mods.ctrl && !mods.alt && !mods.super_key && !is_repeat {
         if (m.workspace_mode is .Mission) && (m.mission_selected_block is .Some(_)) {
             m.mission_selected_block = .None
+            m.confirm_close_block = .None
             m.rex.view_dirty = true
             return true
         }
-        m.workspace_mode = .Terminals
-        m.rex.view_dirty = true
+        set_active_workspace_mode(mut m, mut rt, .Terminals)
         return true
+    }
+
+    // Keyboard navigation in Logs & Mission views (#32).
+    if !(m.workspace_mode is .Terminals) && !mods.ctrl && !mods.alt && !mods.super_key && !is_repeat {
+        if m.workspace_mode is .Logs {
+            let active_sid: str = m.rex.active_session_id() ?? ""
+            let eff_frozen: u64 = if m.log_follow { 0u64 } else { m.log_frozen_seq }
+            let kopt: Option<vt.Key> = ui.terminal.key_from_host(code, mods)
+            if kopt is .Some(.Char(cp)) {
+                if cp == 47u32 { // '/' focuses inline log search
+                    m.log_search_focused = true
+                    m.rex.view_dirty = true
+                    return true
+                }
+                if cp == 102u32 || cp == 70u32 { // 'f' toggles Follow
+                    m.pending_msgs.push(.ToggleLogFollow)
+                    let _ = drain_ui_msgs(mut m, mut live_cfg, mut rt, mut sh, now_ns)
+                    return true
+                }
+            }
+            if code == ui.engine.HOST_KEY_UP || code == ui.engine.HOST_KEY_DOWN || code == ui.engine.HOST_KEY_ENTER || code == 10i32 {
+                // Collect matched indices in seq-descending order (matching UI).
+                let matched: Vec<u64> = []
+                let idx_desc: u64 = m.rex.logs.len()
+                while idx_desc > 0u64 {
+                    idx_desc -= 1u64
+                    if vein_log_matches_all(
+                        m.rex.logs[idx_desc],
+                        active_sid,
+                        m.logs_all_sessions,
+                        m.log_filter,
+                        m.log_query,
+                        eff_frozen,
+                    ) {
+                        matched.push(idx_desc)
+                        if matched.len() >= 256u64 {
+                            break
+                        }
+                    }
+                }
+                if !matched.is_empty() {
+                    if code == ui.engine.HOST_KEY_UP {
+                        m.logs_focus_idx = if m.logs_focus_idx == 0u64 { matched.len() - 1u64 } else { m.logs_focus_idx - 1u64 }
+                        m.rex.view_dirty = true
+                        return true
+                    }
+                    if code == ui.engine.HOST_KEY_DOWN {
+                        m.logs_focus_idx = (m.logs_focus_idx + 1u64) % matched.len()
+                        m.rex.view_dirty = true
+                        return true
+                    }
+                    if code == ui.engine.HOST_KEY_ENTER || code == 10i32 {
+                        let pick: u64 = if m.logs_focus_idx < matched.len() { m.logs_focus_idx } else { 0u64 }
+                        m.pending_msgs.push(.JumpToLogEntry(matched[pick]))
+                        let _ = drain_ui_msgs(mut m, mut live_cfg, mut rt, mut sh, now_ns)
+                        return true
+                    }
+                }
+            }
+        } else if m.workspace_mode is .Mission {
+            let kopt: Option<vt.Key> = ui.terminal.key_from_host(code, mods)
+            if kopt is .Some(.Char(cp)) {
+                if cp == 116u32 || cp == 84u32 { // 't' -> Topology
+                    m.mission_tab = .Topology
+                    m.rex.view_dirty = true
+                    return true
+                }
+                if cp == 98u32 || cp == 66u32 { // 'b' -> Board
+                    m.mission_tab = .Board
+                    m.rex.view_dirty = true
+                    return true
+                }
+            }
+            if code == ui.engine.HOST_KEY_UP || code == ui.engine.HOST_KEY_DOWN || code == ui.engine.HOST_KEY_ENTER || code == 10i32 {
+                let active_sid: str = m.rex.active_session_id() ?? ""
+                let visible_meta: Vec<u64> = []
+                for mi in 0u64..m.rex.block_meta.len() {
+                    if m.mission_all_sessions || active_sid.is_empty() || m.rex.block_meta[mi].session_id == active_sid {
+                        visible_meta.push(mi)
+                    }
+                }
+                if !visible_meta.is_empty() {
+                    if code == ui.engine.HOST_KEY_UP {
+                        m.mission_focus_idx = if m.mission_focus_idx == 0u64 { visible_meta.len() - 1u64 } else { m.mission_focus_idx - 1u64 }
+                        m.rex.view_dirty = true
+                        return true
+                    }
+                    if code == ui.engine.HOST_KEY_DOWN {
+                        m.mission_focus_idx = (m.mission_focus_idx + 1u64) % visible_meta.len()
+                        m.rex.view_dirty = true
+                        return true
+                    }
+                    if code == ui.engine.HOST_KEY_ENTER || code == 10i32 {
+                        let pick: u64 = if m.mission_focus_idx < visible_meta.len() { m.mission_focus_idx } else { 0u64 }
+                        m.pending_msgs.push(.SelectMissionMeta(visible_meta[pick]))
+                        let _ = drain_ui_msgs(mut m, mut live_cfg, mut rt, mut sh, now_ns)
+                        return true
+                    }
+                }
+            }
+        }
     }
 
     // P1-1: Shift+PageUp / Shift+PageDown / Shift+Home / Shift+End scrollback on primary screen.
@@ -3591,7 +4157,7 @@ priv fn try_handle_shortcut(
                 let wi: u64 = (lc - 49u32).to_u64()
                 if m.rex.active_view is .Some(view) && wi < view.windows.len() {
                     let wid: str = view.windows[wi].window_id.clone()
-                    m.workspace_mode = .Terminals
+                    set_active_workspace_mode(mut m, mut rt, .Terminals)
                     m.rex.focus_window(wid)
                     return true
                 }
@@ -3621,9 +4187,13 @@ priv fn clear_pane_dirty(mut m: VeinModel) {
 }
 
 priv fn sync_all_gpu_media(mut m: VeinModel, mut sh: ui.Window) needs { ui.WindowHost } {
-    for i in 0u64..m.rex.panes.len() {
-        if m.rex.panes[i].pane.has_pending_media_sync() {
-            m.rex.panes[i].pane.sync_gpu_media(mut sh)
+    // Only upload GPU media textures for currently visible panes (#42).
+    let cards: Vec<ComputedPaneRect> = vein_pane_card_rects(m)
+    for ci in 0u64..cards.len() {
+        if m.rex.find_pane_idx(cards[ci].block_id) is .Some(pi) {
+            if m.rex.panes[pi].pane.has_pending_media_sync() {
+                m.rex.panes[pi].pane.sync_gpu_media(mut sh)
+            }
         }
     }
 }
@@ -3774,13 +4344,7 @@ priv fn dispatch_host_event(
         rt.trace.record(ev, "window", "blur")
         model.is_focused = false
         rt.tracked_mods = 0u32
-        if rt.split_drag.active {
-            rt.split_drag.active = false
-            model.rex.freeze_active_view = false
-            model.rex.sync_active_view_from_cache()
-        }
-        rt.term_drag_block = .None
-        rt.header_press_block = .None
+        cancel_active_pointer_drags(mut model, mut rt)
         if rt.last_hover_block is .Some(prev_bid) {
             let pbid: str = prev_bid.clone()
             rt.last_hover_block = .None
@@ -3817,6 +4381,7 @@ priv fn dispatch_host_event(
 
     // Active Lua Prompt / Command Palette / Session Switcher / Modal captures all input.
     if vein_has_overlay(model) {
+        cancel_active_pointer_drags(mut model, mut rt)
         if rt.last_hover_block is .Some(prev_bid) {
             let pbid: str = prev_bid.clone()
             rt.last_hover_block = .None
@@ -4150,7 +4715,7 @@ priv fn dispatch_host_event(
                     }
                     // P1-1: Middle-click paste (PRIMARY selection with clipboard fallback).
                     if (btn is .Middle) && bypass_app_mouse {
-                        if vein_clipboard_read(sh, true) is .Some(clip) && !clip.is_empty() {
+                        if vein_clipboard_read(sh, model.is_focused, true) is .Some(clip) && !clip.is_empty() {
                             paste_text_into_pane(mut model, card.block_id, clip, mut rt, mut sh, ev_now)
                         }
                         return
@@ -4159,10 +4724,12 @@ priv fn dispatch_host_event(
                     // mouse-tracking TUIs like agy, codex, omp so Right-Click -> Copy/Paste always works!).
                     // Hold Shift+Right-Click to pass raw right-click through to a mouse-tracking app.
                     if (btn is .Right) && !ptr_mods.shift {
+                        cancel_active_pointer_drags(mut model, mut rt)
                         model.ctx_menu_open = true
                         model.ctx_menu_x = rt.ptr_x
                         model.ctx_menu_y = rt.ptr_y
                         model.ctx_menu_block_id = card.block_id.clone()
+                        model.ctx_menu_idx = 0u64
                         model.rex.view_dirty = true
                         update_pointer_cursor(model, mut rt, mut sh)
                         return
@@ -4280,6 +4847,111 @@ priv fn default_lane_for_coord_kind(kind: str) -> str {
     }
 }
 
+priv fn build_saved_state(m: VeinModel, rt: RuntimeState) -> VeinSavedState {
+    let active_wid: str = match m.rex.active_view {
+        .Some(v) => match v.active_window_id {
+            .Some(w) => w.clone(),
+            .None => "",
+        },
+        .None => "",
+    }
+    let collapsed_copy: Vec<str> = Vec.with_capacity<str>(m.collapsed_sessions.len())
+    for i in 0u64..m.collapsed_sessions.len() {
+        collapsed_copy.push(m.collapsed_sessions[i].clone())
+    }
+    let mode_strs: Vec<str> = Vec.with_capacity<str>(rt.session_workspace_modes.len())
+    for i in 0u64..rt.session_workspace_modes.len() {
+        let e = rt.session_workspace_modes[i]
+        if !e.session_id.is_empty() {
+            mode_strs.push("${e.session_id}=${vein_workspace_mode_str(e.mode)}")
+        }
+    }
+    VeinSavedState {
+        session_id: m.rex.active_session_id() ?? "",
+        window_id: active_wid,
+        show_sidebar: m.show_sidebar,
+        watch_mode: m.watch_mode,
+        win_w: m.win_w,
+        win_h: m.win_h,
+        font_pt: rt.font_pt,
+        theme_preset: m.theme_preset.clone(),
+        workspace_mode: vein_workspace_mode_str(m.workspace_mode),
+        mission_tab: vein_mission_tab_str(m.mission_tab),
+        watch_by_session: m.watch_by_session,
+        mission_all_sessions: m.mission_all_sessions,
+        logs_all_sessions: m.logs_all_sessions,
+        copy_on_select: rt.copy_on_select,
+        smart_ctrl_c: rt.smart_ctrl_c,
+        collapsed_sessions: move collapsed_copy,
+        session_modes: move mode_strs,
+    }
+}
+
+priv fn compute_poll_wait_ms(
+    m: VeinModel,
+    rt: RuntimeState,
+    ctrl: LiveCtrl,
+    scene_wants: bool,
+    pending_submit: bool,
+    now_ns: u64,
+) -> u64 {
+    if ctrl.has_pending_writes() {
+        return 4u64
+    }
+    if scene_wants || pending_submit {
+        return 8u64
+    }
+    let wait_ms: u64 = VEIN_POLL_IDLE_WAIT_MS
+    if is_liquid_animating(m) {
+        let next_ghost: u64 = rt.last_ghost_tick_ns + VEIN_GHOST_TICK_NS
+        let rem_ms: u64 = if next_ghost <= now_ns {
+            1u64
+        } else {
+            (next_ghost - now_ns + 999_999u64) / 1_000_000u64
+        }
+        if rem_ms < wait_ms {
+            wait_ms = rem_ms
+        }
+    }
+    if !m.toast_text.is_empty() && rt.toast_until_ns > 0u64 {
+        let rem_ms: u64 = if rt.toast_until_ns <= now_ns {
+            1u64
+        } else {
+            (rt.toast_until_ns - now_ns + 999_999u64) / 1_000_000u64
+        }
+        if rem_ms < wait_ms {
+            wait_ms = rem_ms
+        }
+    }
+    if (m.show_sidebar && m.watch_mode) || !(m.workspace_mode is .Terminals) || rex_has_nonzero_spark(m.rex) {
+        let next_clk: u64 = rt.last_clock_update_ns + VEIN_CLOCK_TICK_NS
+        let rem_ms: u64 = if next_clk <= now_ns {
+            1u64
+        } else {
+            (next_clk - now_ns + 999_999u64) / 1_000_000u64
+        }
+        if rem_ms < wait_ms {
+            wait_ms = rem_ms
+        }
+    }
+    let cards: Vec<ComputedPaneRect> = vein_terminal_pane_rects(m)
+    for ci in 0u64..cards.len() {
+        if m.rex.find_pane_idx(cards[ci].block_id) is .Some(pi) {
+            if m.rex.panes[pi].pane.next_tick_deadline_ns(now_ns) is .Some(dl) {
+                let rem_ms: u64 = if dl <= now_ns {
+                    1u64
+                } else {
+                    (dl - now_ns + 999_999u64) / 1_000_000u64
+                }
+                if rem_ms < wait_ms {
+                    wait_ms = rem_ms
+                }
+            }
+        }
+    }
+    if wait_ms == 0u64 { 1u64 } else { wait_ms }
+}
+
 priv fn run_app(args: CliArgs) -> u8
     needs { ui.WindowHost, ui.desktop.Host, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process }
 {
@@ -4291,7 +4963,8 @@ priv fn run_app(args: CliArgs) -> u8
     let init_ns: u64 = std.sys.Clock.now()
     let live_cfg: VeinLiveConfig = VeinLiveConfig.open(init_ns)
 
-    let saved_opt: Option<VeinSavedState> = if is_headless { .None } else { VeinSavedState.take() }
+    // Peek saved state without unlinking until Window.open() succeeds (#13).
+    let saved_opt: Option<VeinSavedState> = if is_headless { .None } else { VeinSavedState.load_peek() }
 
     let init_w: f32 = if args.width_set {
         args.width
@@ -4321,6 +4994,57 @@ priv fn run_app(args: CliArgs) -> u8
     } else {
         args.watch_mode
     }
+    let init_ws_mode: VeinWorkspaceMode = if args.workspace_mode_set {
+        args.workspace_mode
+    } else if saved_opt is .Some(st) && !st.workspace_mode.is_empty() {
+        parse_workspace_mode(st.workspace_mode)
+    } else {
+        args.workspace_mode
+    }
+    let init_mission_tab: VeinMissionTab = if args.mission_tab_set {
+        args.mission_tab
+    } else if saved_opt is .Some(st) && !st.mission_tab.is_empty() {
+        parse_mission_tab(st.mission_tab)
+    } else {
+        args.mission_tab
+    }
+    let init_watch_by_session: bool = match saved_opt {
+        .Some(st) => st.watch_by_session,
+        .None => false,
+    }
+    let init_mission_all: bool = match saved_opt {
+        .Some(st) => st.mission_all_sessions,
+        .None => false,
+    }
+    let init_logs_all: bool = match saved_opt {
+        .Some(st) => st.logs_all_sessions,
+        .None => false,
+    }
+    let init_copy_on_select: bool = match saved_opt {
+        .Some(st) => st.copy_on_select,
+        .None => live_cfg.copy_on_select,
+    }
+    let init_smart_ctrl_c: bool = match saved_opt {
+        .Some(st) => st.smart_ctrl_c,
+        .None => live_cfg.smart_ctrl_c,
+    }
+    let init_collapsed: Vec<str> = []
+    let init_session_modes: Vec<SessionModeEntry> = []
+    if saved_opt is .Some(st) {
+        for ci in 0u64..st.collapsed_sessions.len() {
+            init_collapsed.push(st.collapsed_sessions[ci].clone())
+        }
+        for mi in 0u64..st.session_modes.len() {
+            if (try std.text.split_once(st.session_modes[mi], "=")) is .Ok(p) {
+                if !p.before.is_empty() {
+                    init_session_modes.push(SessionModeEntry {
+                        session_id: p.before,
+                        mode: parse_workspace_mode(p.after),
+                    })
+                }
+            }
+        }
+    }
     let preferred_session: Option<str> = if args.preferred_session is .Some(ps) {
         .Some(ps.clone())
     } else if saved_opt is .Some(st) && !st.session_id.is_empty() {
@@ -4349,6 +5073,8 @@ priv fn run_app(args: CliArgs) -> u8
         clamp_font_pt(live_cfg.theme.font_pt)
     }
     live_cfg.theme.font_pt = font_pt
+    live_cfg.copy_on_select = init_copy_on_select
+    live_cfg.smart_ctrl_c = init_smart_ctrl_c
 
     let surface_mode: ui.SurfaceMode = if is_headless {
         ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x }
@@ -4362,6 +5088,9 @@ priv fn run_app(args: CliArgs) -> u8
         write_stdout("vein: failed to open Wayland/GPU window\n")
         return 1u8
     }
+    if !is_headless && (saved_opt is .Some(_)) {
+        VeinSavedState.remove()
+    }
     let _ = sh.set_title("Vein — Rex")
     let style: TermFontStyle = measure_font_style(mut sh, font_pt, is_headless)
     if !is_headless {
@@ -4369,6 +5098,7 @@ priv fn run_app(args: CliArgs) -> u8
     }
 
     let home_dir: str = std.sys.Env.var("HOME") ?? ""
+    let local_hostname: str = read_local_hostname_main()
     let rex: RexClient = RexClient.connect(socket_path, move preferred_session)
     let host_label_override: str = std.text.trim(std.sys.Env.var("VEIN_HOST_LABEL") ?? "")
     if !host_label_override.is_empty() {
@@ -4386,17 +5116,23 @@ priv fn run_app(args: CliArgs) -> u8
         win_h: init_h,
         show_sidebar: init_sidebar,
         watch_mode: init_watch,
-        watch_by_session: false,
-        workspace_mode: args.workspace_mode,
-        mission_tab: args.mission_tab,
-        mission_all_sessions: false,
+        watch_by_session: init_watch_by_session,
+        workspace_mode: init_ws_mode,
+        mission_tab: init_mission_tab,
+        mission_all_sessions: init_mission_all,
         mission_filter: .All,
         mission_selected_block: .None,
+        mission_pinned_coord: .None,
+        mission_focus_idx: 0u64,
+        confirm_close_block: .None,
         mission_coord_expanded: false,
         log_filter: .All,
-        logs_all_sessions: false,
+        logs_all_sessions: init_logs_all,
         log_follow: true,
+        log_frozen_seq: 0u64,
         log_query: "",
+        log_search_focused: false,
+        logs_focus_idx: 0u64,
         is_focused: true,
         palette_open: args.open_palette,
         palette_query: "",
@@ -4413,11 +5149,17 @@ priv fn run_app(args: CliArgs) -> u8
         ctx_menu_x: 0.0,
         ctx_menu_y: 0.0,
         ctx_menu_block_id: "",
+        ctx_menu_idx: 0u64,
         toast_text: "",
+        toast_level: 0u8,
+        config_error: match live_cfg.last_error {
+            .Some(err) => err.clone(),
+            .None => "",
+        },
         home_dir,
         now_epoch_secs: init_epoch,
         ghost_phase: 0u64,
-        collapsed_sessions: [],
+        collapsed_sessions: move init_collapsed,
         confirm_destroy_session: .None,
         pending_msgs: [],
     }
@@ -4427,6 +5169,7 @@ priv fn run_app(args: CliArgs) -> u8
         style,
         is_headless,
         platform: ui.terminal.HostPlatform.current(),
+        local_hostname,
         tracked_mods: 0u32,
         ptr_x: 0.0,
         ptr_y: 0.0,
@@ -4437,18 +5180,20 @@ priv fn run_app(args: CliArgs) -> u8
         scene_had_hover: false,
         header_press_block: .None,
         last_cursor: .Default,
+        last_ime_cursor: ui.ImeCursor.inactive(),
         last_scale_factor: init_scale,
         prev_visible_blocks: [],
         last_prompt_call_id: "",
-        session_workspace_modes: [],
+        session_workspace_modes: move init_session_modes,
         last_active_session_id: "",
         pending_switch_sid: "",
-        copy_on_select: live_cfg.copy_on_select,
-        smart_ctrl_c: live_cfg.smart_ctrl_c,
+        copy_on_select: init_copy_on_select,
+        smart_ctrl_c: init_smart_ctrl_c,
         toast_until_ns: 0u64,
         rex_theme_synced: false,
         last_clock_update_ns: init_ns,
         last_ghost_tick_ns: init_ns,
+        watched_fds: [],
         trace: EventTraceRing.new(),
         running: true,
         exit_code: 0u8,
@@ -4459,6 +5204,10 @@ priv fn run_app(args: CliArgs) -> u8
     let ctrl: LiveCtrl = if is_headless { LiveCtrl.disabled() } else { LiveCtrl.open() }
 
     defer {
+        if !is_headless && rt.exit_code == 0u8 {
+            let _ = build_saved_state(model, rt).save()
+        }
+        close_all_watched_fds(mut rt)
         ctrl.close()
         release_all_gpu_media(mut model, mut sh)
         model.rex.close_all()
@@ -4551,8 +5300,8 @@ priv fn run_app(args: CliArgs) -> u8
             model.rex.view_dirty = true
         }
 
-        // 0c. Ghost Activity Waveform gentle ~160ms (~6fps) breathing tick ONLY while any agent is working.
-        if model.show_sidebar && !model.watch_mode && rex_any_working(model.rex) {
+        // 0c. Liquid Activity Waveform silky ~33ms (~30fps) glide ONLY while active & visible (#186).
+        if is_liquid_animating(model) {
             if now_ns >= rt.last_ghost_tick_ns && (now_ns - rt.last_ghost_tick_ns) >= VEIN_GHOST_TICK_NS {
                 rt.last_ghost_tick_ns = now_ns
                 model.ghost_phase += 1u64
@@ -4564,6 +5313,15 @@ priv fn run_app(args: CliArgs) -> u8
         if live_cfg.poll(now_ns) {
             apply_live_config_to_model(mut model, live_cfg, mut rt, mut sh)
             sync_pane_sizes_and_themes(mut model, mut rt, mut sh, now_ns)
+        } else {
+            let cur_err: str = match live_cfg.last_error {
+                .Some(err) => err.clone(),
+                .None => "",
+            }
+            if cur_err != model.config_error && !cur_err.is_empty() {
+                model.config_error = cur_err
+                model.rex.view_dirty = true
+            }
         }
 
         // 2. Poll local Unix control socket ($XDG_RUNTIME_DIR/vein/control.sock).
@@ -4571,31 +5329,31 @@ priv fn run_app(args: CliArgs) -> u8
         for ci in 0u64..ctrl_cmds.len() {
             match ctrl_cmds[ci] {
                 .State { conn_fd } => {
-                    LiveCtrl.reply(conn_fd, build_live_state_json(model, rt.font_pt))
+                    ctrl.reply(conn_fd, build_live_state_json(model, rt.font_pt))
                 }
                 .Inspect { conn_fd } => {
                     for pi in 0u64..model.rex.panes.len() {
                         model.rex.panes[pi].pane.flush_snapshot()
                     }
                     let snap: LiveInspectSnapshot = build_live_inspect_snapshot(model, rt)
-                    LiveCtrl.reply(conn_fd, format_inspect_json(snap))
+                    ctrl.reply(conn_fd, format_inspect_json(snap))
                 }
                 .Trace { conn_fd, op } => {
                     match op {
                         .On => {
                             rt.trace.set_enabled(true)
-                            LiveCtrl.reply(conn_fd, "ok trace=on")
+                            ctrl.reply(conn_fd, "ok trace=on")
                         }
                         .Off => {
                             rt.trace.set_enabled(false)
-                            LiveCtrl.reply(conn_fd, "ok trace=off")
+                            ctrl.reply(conn_fd, "ok trace=off")
                         }
                         .Clear => {
                             rt.trace.clear()
-                            LiveCtrl.reply(conn_fd, "ok trace=cleared")
+                            ctrl.reply(conn_fd, "ok trace=cleared")
                         }
                         .Dump => {
-                            LiveCtrl.reply(conn_fd, rt.trace.to_json())
+                            ctrl.reply(conn_fd, rt.trace.to_json())
                         }
                     }
                 }
@@ -4617,67 +5375,66 @@ priv fn run_app(args: CliArgs) -> u8
                     let tick_now: u64 = std.sys.Clock.now()
                     for pi in 0u64..model.rex.panes.len() {
                         let p_actions: Vec<ui.terminal.PaneAction> = []
+                        let had_ov: bool = !(model.rex.panes[pi].pane.overlay is .None)
                         model.rex.panes[pi].pane.tick(tick_now, mut p_actions)
                         model.rex.panes[pi].pane.flush_snapshot()
                         if !p_actions.is_empty() {
                             let bid: str = model.rex.panes[pi].block_id.clone()
-                            drain_pane_actions_ex(mut model, bid, mut rt, mut sh, mut p_actions, false, tick_now)
+                            drain_pane_actions_ex(mut model, bid, mut rt, mut sh, mut p_actions, had_ov, tick_now)
                         }
                     }
-                    LiveCtrl.reply(conn_fd, "ok injected ${n}")
+                    ctrl.reply(conn_fd, "ok injected ${n}")
                 }
                 .View { conn_fd, mode } => {
-                    model.workspace_mode = parse_workspace_mode(mode)
-                    model.rex.view_dirty = true
+                    set_active_workspace_mode(mut model, mut rt, parse_workspace_mode(mode))
                     sync_pane_sizes_and_themes(mut model, mut rt, mut sh, now_ns)
-                    LiveCtrl.reply(conn_fd, "ok view=${vein_workspace_mode_str(model.workspace_mode)}")
+                    ctrl.reply(conn_fd, "ok view=${vein_workspace_mode_str(model.workspace_mode)}")
                 }
                 .MissionTab { conn_fd, tab } => {
-                    model.workspace_mode = .Mission
                     model.mission_tab = parse_mission_tab(tab)
-                    model.rex.view_dirty = true
+                    set_active_workspace_mode(mut model, mut rt, .Mission)
                     sync_pane_sizes_and_themes(mut model, mut rt, mut sh, now_ns)
-                    LiveCtrl.reply(conn_fd, "ok mission=${vein_mission_tab_str(model.mission_tab)}")
+                    ctrl.reply(conn_fd, "ok mission=${vein_mission_tab_str(model.mission_tab)}")
                 }
-                .CoordPost { conn_fd, kind, agent, text } => {
+                .CoordPost { conn_fd, kind, agent, text, block_id } => {
                     let lane: str = default_lane_for_coord_kind(kind)
-                    let fbid: str = model.rex.focused_block_id() ?? ""
-                    model.rex.push_coord_item(model.now_epoch_secs, kind, lane, agent, "", fbid, text)
-                    LiveCtrl.reply(conn_fd, "ok coord count=${model.rex.coord_items.len()}")
+                    let bid: str = if !block_id.is_empty() { block_id } else { model.rex.focused_block_id() ?? "" }
+                    model.rex.push_coord_item(model.now_epoch_secs, kind, lane, agent, "", bid, text)
+                    ctrl.reply(conn_fd, "ok coord count=${model.rex.coord_items.len()}")
                 }
-                .CoordTask { conn_fd, lane, agent, title } => {
-                    let fbid: str = model.rex.focused_block_id() ?? ""
-                    model.rex.push_coord_item(model.now_epoch_secs, "task", lane, agent, "", fbid, title)
-                    LiveCtrl.reply(conn_fd, "ok coord task count=${model.rex.coord_items.len()}")
+                .CoordTask { conn_fd, lane, agent, title, block_id } => {
+                    let bid: str = if !block_id.is_empty() { block_id } else { model.rex.focused_block_id() ?? "" }
+                    model.rex.push_coord_item(model.now_epoch_secs, "task", lane, agent, "", bid, title)
+                    ctrl.reply(conn_fd, "ok coord task count=${model.rex.coord_items.len()}")
                 }
                 .CoordStatus { conn_fd } => {
-                    LiveCtrl.reply(conn_fd, model.rex.coord_status_json())
+                    ctrl.reply(conn_fd, model.rex.coord_status_json())
                 }
                 .LogEmit { conn_fd, level, source, msg } => {
                     let lvl: u8 = parse_log_level_u8(level)
                     let sid: str = model.rex.active_session_id() ?? ""
                     let fbid: str = model.rex.focused_block_id() ?? ""
                     model.rex.push_log(model.now_epoch_secs, lvl, "client", sid, fbid, source, msg, "")
-                    LiveCtrl.reply(conn_fd, "ok log count=${model.rex.logs.len()}")
+                    ctrl.reply(conn_fd, "ok log count=${model.rex.logs.len()}")
                 }
                 .LogsTail { conn_fd, limit } => {
-                    LiveCtrl.reply(conn_fd, model.rex.logs_tail_json(limit))
+                    ctrl.reply(conn_fd, model.rex.logs_tail_json(limit))
                 }
                 .LayoutSmartSplit { conn_fd } => {
                     model.rex.smart_worker_split()
-                    LiveCtrl.reply(conn_fd, "ok smart-split")
+                    ctrl.reply(conn_fd, "ok smart-split")
                 }
                 .LayoutRebalance { conn_fd } => {
                     model.rex.rebalance_coordinator_grid()
-                    LiveCtrl.reply(conn_fd, "ok rebalance")
+                    ctrl.reply(conn_fd, "ok rebalance")
                 }
                 .Reload { conn_fd } => {
                     let _ = live_cfg.reload_now()
                     apply_live_config_to_model(mut model, live_cfg, mut rt, mut sh)
                     sync_pane_sizes_and_themes(mut model, mut rt, mut sh, now_ns)
                     match live_cfg.last_error {
-                        .Some(err) => LiveCtrl.reply(conn_fd, "err ${err}"),
-                        .None => LiveCtrl.reply(conn_fd, "ok reloaded"),
+                        .Some(err) => ctrl.reply(conn_fd, "err ${err}"),
+                        .None => ctrl.reply(conn_fd, "ok reloaded"),
                     }
                 }
                 .Set { conn_fd, json } => {
@@ -4685,9 +5442,9 @@ priv fn run_app(args: CliArgs) -> u8
                         .Ok(_) => {
                             apply_live_config_to_model(mut model, live_cfg, mut rt, mut sh)
                             sync_pane_sizes_and_themes(mut model, mut rt, mut sh, now_ns)
-                            LiveCtrl.reply(conn_fd, "ok")
+                            ctrl.reply(conn_fd, "ok")
                         }
-                        .Err(err) => LiveCtrl.reply(conn_fd, "err ${err}"),
+                        .Err(err) => ctrl.reply(conn_fd, "err ${err}"),
                     }
                 }
                 .Theme { conn_fd, name } => {
@@ -4695,9 +5452,9 @@ priv fn run_app(args: CliArgs) -> u8
                         .Ok(_) => {
                             apply_live_config_to_model(mut model, live_cfg, mut rt, mut sh)
                             sync_pane_sizes_and_themes(mut model, mut rt, mut sh, now_ns)
-                            LiveCtrl.reply(conn_fd, "ok theme=${live_cfg.preset_name}")
+                            ctrl.reply(conn_fd, "ok theme=${live_cfg.preset_name}")
                         }
-                        .Err(err) => LiveCtrl.reply(conn_fd, "err ${err}"),
+                        .Err(err) => ctrl.reply(conn_fd, "err ${err}"),
                     }
                 }
                 .Screenshot { conn_fd, path } => {
@@ -4705,40 +5462,31 @@ priv fn run_app(args: CliArgs) -> u8
                     clear_pane_dirty(mut model)
                     scene.invalidate()
                     let skind: ui.engine.FrameKind = scene.step_host_with(model, mut sh, vein_draw)
-                    let _ = sh.present(mut scene, skind, false)
-                    mark_all_panes_presented(mut model)
+                    if sh.present(mut scene, skind, false) != 0u64 {
+                        mark_all_panes_presented(mut model)
+                    }
                     let ok: bool = sh.screenshot(path)
                     if ok {
-                        LiveCtrl.reply(conn_fd, "ok ${path}")
+                        ctrl.reply(conn_fd, "ok ${path}")
                     } else {
-                        LiveCtrl.reply(conn_fd, "err live screenshot unsupported on Wayland surface; use vein --screenshot <path>")
+                        ctrl.reply(conn_fd, "err live screenshot unsupported on Wayland surface; use vein --screenshot <path>")
                     }
                 }
                 .Restart { conn_fd } => {
-                    let active_wid: str = match model.rex.active_view {
-                        .Some(v) => match v.active_window_id {
-                            .Some(w) => w.clone(),
-                            .None => "",
-                        },
-                        .None => "",
-                    }
-                    let st: VeinSavedState = VeinSavedState {
-                        session_id: model.rex.active_session_id() ?? "",
-                        window_id: active_wid,
-                        show_sidebar: model.show_sidebar,
-                        watch_mode: model.watch_mode,
-                        win_w: model.win_w,
-                        win_h: model.win_h,
-                        font_pt: rt.font_pt,
-                        theme_preset: model.theme_preset.clone(),
-                    }
+                    let st: VeinSavedState = build_saved_state(model, rt)
                     let _ = st.save()
-                    LiveCtrl.reply(conn_fd, "ok restarting")
+                    // Close & unlink control.sock BEFORE replying so relauncher never hits EADDRINUSE (#13/#15).
+                    ctrl.close_listener()
+                    ctrl.reply(conn_fd, "ok restarting")
+                    ctrl.flush_writes(now_ns)
                     rt.exit_code = VEIN_RESTART_EXIT_CODE
                     rt.running = false
                     break
                 }
             }
+        }
+        if ctrl.has_pending_writes() {
+            ctrl.flush_writes(now_ns)
         }
         if !rt.running {
             break
@@ -4757,14 +5505,16 @@ priv fn run_app(args: CliArgs) -> u8
         // 4. Tick panes (cursor blink, 50ms debounced resize -> ResizePty, scrollback compression).
         for pi in 0u64..model.rex.panes.len() {
             let p_actions: Vec<ui.terminal.PaneAction> = []
+            let had_ov: bool = !(model.rex.panes[pi].pane.overlay is .None)
             model.rex.panes[pi].pane.tick(now_ns, mut p_actions)
             if !p_actions.is_empty() {
                 let bid: str = model.rex.panes[pi].block_id.clone()
-                drain_pane_actions_ex(mut model, bid, mut rt, mut sh, mut p_actions, false, now_ns)
+                drain_pane_actions_ex(mut model, bid, mut rt, mut sh, mut p_actions, had_ov, now_ns)
             }
         }
 
-        // 5. Render if dirty, scene requests another animation frame, or GPU submit pending.
+        // 5. Sync Wayland IME cursor & render if dirty, animating, or GPU submit pending.
+        sync_ime_cursor(model, mut rt, mut sh)
         if first_frame || pane_needs_draw(model) || scene.wants_frame() || sh.has_pending_submit() {
             sync_all_gpu_media(mut model, mut sh)
             if first_frame || pane_needs_draw(model) || scene.wants_frame() {
@@ -4772,15 +5522,25 @@ priv fn run_app(args: CliArgs) -> u8
                 clear_pane_dirty(mut model)
                 scene.invalidate()
                 let kind: ui.engine.FrameKind = scene.step_host_with(model, mut sh, vein_draw)
-                let _ = sh.present(mut scene, kind, scene.wants_frame())
-                mark_all_panes_presented(mut model)
+                if sh.present(mut scene, kind, scene.wants_frame()) != 0u64 {
+                    mark_all_panes_presented(mut model)
+                }
             } else {
                 let _ = sh.present(mut scene, .Idle, false)
             }
         }
 
-        // 6. Poll Wayland window events (keep ev_buf pre-filled to 32 slots for <1% idle CPU).
-        let count: u64 = sh.poll(VEIN_POLL_WAIT_MS, mut ev_buf)
+        // 6. True event-driven poll: watch all Rex + control fds and sleep cleanly until next deadline.
+        sync_watched_fds(mut rt, model, ctrl, sh)
+        let poll_wait_ms: u64 = compute_poll_wait_ms(
+            model,
+            rt,
+            ctrl,
+            scene.wants_frame(),
+            sh.has_pending_submit(),
+            std.sys.Clock.now(),
+        )
+        let count: u64 = sh.poll(poll_wait_ms, mut ev_buf)
         let ev_now: u64 = std.sys.Clock.now()
         for ei in 0u64..count {
             dispatch_host_event(

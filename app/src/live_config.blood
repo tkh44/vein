@@ -1,8 +1,31 @@
 /// Live hot-reloading theme/layout configuration (`~/.config/vein/config.json`),
-/// 6 curated built-in theme presets, and hot-swap state persistence (`$XDG_RUNTIME_DIR/vein/state.json`).
+/// 6 curated built-in theme presets, and atomic private UI state persistence
+/// (`$XDG_RUNTIME_DIR/vein/state.json`).
 namespace vein
 
 pub const VEIN_CONFIG_POLL_INTERVAL_NS: u64 = 200_000_000u64
+
+/// Unified layout & font clamp constants shared across `live_config.blood`, `ui_view.blood`, and `main.blood`.
+pub const VEIN_SIDEBAR_MIN_W: f32 = 160.0
+pub const VEIN_SIDEBAR_MAX_W: f32 = 420.0
+pub const VEIN_SIDEBAR_DEFAULT_W: f32 = 236.0
+pub const VEIN_TABBAR_MIN_H: f32 = 30.0
+pub const VEIN_TABBAR_MAX_H: f32 = 56.0
+pub const VEIN_TABBAR_DEFAULT_H: f32 = 38.0
+pub const VEIN_PANE_GAP_MAX: f32 = 24.0
+pub const VEIN_PANE_GAP_DEFAULT: f32 = 8.0
+pub const VEIN_PANE_RADIUS_MAX: f32 = 24.0
+pub const VEIN_PANE_HEADER_MIN_H: f32 = 18.0
+pub const VEIN_PANE_HEADER_MAX_H: f32 = 48.0
+pub const VEIN_FONT_MIN_PT: f32 = 8.0
+pub const VEIN_FONT_MAX_PT: f32 = 28.0
+
+/// POSIX private permission modes (`0o700` for runtime dir, `0o600` for sockets/state).
+pub const VEIN_DIR_MODE_PRIVATE: u32 = 448u32
+pub const VEIN_FILE_MODE_PRIVATE: u32 = 384u32
+
+priv const LC_DIR_MODE_0700: u32 = VEIN_DIR_MODE_PRIVATE
+priv const LC_FILE_MODE_0600: u32 = VEIN_FILE_MODE_PRIVATE
 
 /// Copyable UI palette + layout configuration.
 /// Read directly by `ui_view.blood` and updated live from `~/.config/vein/config.json`
@@ -64,11 +87,11 @@ priv fn lc_base_geom(
         text_dim_rgb,
         text_muted_rgb,
         pane_radius: 10.0,
-        pane_gap: 8.0,
+        pane_gap: VEIN_PANE_GAP_DEFAULT,
         pane_header_h: 30.0,
-        sidebar_w: 236.0,
+        sidebar_w: VEIN_SIDEBAR_DEFAULT_W,
         font_pt: 13.0,
-        tabbar_h: 38.0,
+        tabbar_h: VEIN_TABBAR_DEFAULT_H,
     }
 }
 
@@ -310,6 +333,31 @@ priv fn lc_push_f32(mut out: std.bytes.Bytes, v: f32) {
     out.push_str(s)
 }
 
+priv fn lc_push_str_array(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_str("[")
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push_str(",") }
+        lc_push_json_str(mut out, items[i])
+    }
+    out.push_str("]")
+}
+
+priv fn lc_read_str_array(cur: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let arr_opt: Option<std.json.Cursor> = cur.opt_field(key) catch { _ => .None }
+    let .Some(arr_init) = arr_opt else { return out }
+    let arr: std.json.Cursor = arr_init
+    while out.len() < 256u64 {
+        let next: Option<std.json.Cursor> = arr.next_elem() catch { _ => .None }
+        let .Some(el) = next else { break }
+        let s_res: Result<str, std.json.Bad> = try el.as_str()
+        if s_res is .Ok(sv) && !sv.is_empty() {
+            out.push(sv)
+        }
+    }
+    out
+}
+
 priv fn lc_hex_digit(b: u8) -> i32 {
     if b >= '0' && b <= '9' { return (b - '0').to_i32() }
     if b >= 'a' && b <= 'f' { return (b - 'a').to_i32() + 10i32 }
@@ -352,36 +400,82 @@ pub fn parse_hex_rgb(raw: str) -> Option<u32> {
     .None
 }
 
-priv fn lc_read_rgb_cursor(cur: std.json.Cursor, key: str, alt_key: str, fallback: u32) -> u32 {
-    let field_opt: Option<std.json.Cursor> = match cur.opt_field(key) catch { _ => .None } {
-        .Some(c) => .Some(c),
-        .None => if !alt_key.is_empty() { cur.opt_field(alt_key) catch { _ => .None } } else { .None },
+priv fn lc_read_rgb_cursor(cur: std.json.Cursor, key: str, alt_key: str, fallback: u32, strict: bool) -> Result<u32, str> {
+    let found: Option<(str, std.json.Cursor)> = match cur.opt_field(key) catch { _ => .None } {
+        .Some(c) => .Some((key.clone(), c)),
+        .None => if !alt_key.is_empty() {
+            match cur.opt_field(alt_key) catch { _ => .None } {
+                .Some(c2) => .Some((alt_key.clone(), c2)),
+                .None => .None,
+            }
+        } else {
+            .None
+        },
     }
-    let .Some(fc) = field_opt else { return fallback }
+    let .Some((used_key, fc)) = found else { return .Ok(fallback) }
     let as_s: Result<str, std.json.Bad> = try fc.as_str()
     if as_s is .Ok(sv) {
         if parse_hex_rgb(sv) is .Some(rgb) {
-            return rgb
+            return .Ok(rgb)
         }
-        return fallback
+        if strict {
+            return .Err("invalid color for '${used_key}': '${sv}'")
+        }
+        return .Ok(fallback)
     }
     let as_u: Result<u64, std.json.Bad> = try fc.as_u64()
     if as_u is .Ok(uv) {
-        return (uv & 0xFFFFFFu64).to_u32()
+        if uv <= 0xFFFFFFu64 {
+            return .Ok(uv.to_u32())
+        }
+        if strict {
+            return .Err("invalid color for '${used_key}': out of 24-bit RGB range")
+        }
+        return .Ok((uv & 0xFFFFFFu64).to_u32())
     }
-    fallback
+    if strict {
+        return .Err("invalid color for '${used_key}'")
+    }
+    .Ok(fallback)
 }
 
-priv fn lc_read_f32_cursor(cur: std.json.Cursor, key: str, lo: f32, hi: f32, fallback: f32) -> f32 {
-    let v_opt: Option<f64> = cur.opt_f64(key) catch { _ => .None }
-    match v_opt {
-        .Some(v) => lc_clamp_f32(v.to_f32(), lo, hi, fallback),
-        .None => fallback,
+priv fn lc_read_f32_cursor(cur: std.json.Cursor, key: str, lo: f32, hi: f32, fallback: f32, strict: bool) -> Result<f32, str> {
+    let field_opt: Option<std.json.Cursor> = cur.opt_field(key) catch { _ => .None }
+    let .Some(fc) = field_opt else { return .Ok(fallback) }
+    let v_res: Result<f64, std.json.Bad> = try fc.as_f64()
+    match v_res {
+        .Ok(v) => {
+            let vf: f32 = v.to_f32()
+            if !std.f32.is_finite(vf) || vf < lo || vf > hi {
+                if strict {
+                    return .Err("invalid value for '${key}' (expected ${lo}..${hi})")
+                }
+                return .Ok(lc_clamp_f32(vf, lo, hi, fallback))
+            }
+            .Ok(vf)
+        }
+        .Err(_) => {
+            if strict {
+                return .Err("invalid number for '${key}'")
+            }
+            .Ok(fallback)
+        }
     }
 }
 
-priv fn lc_read_bool_cursor(cur: std.json.Cursor, key: str, fallback: bool) -> bool {
-    cur.bool_or(key, fallback) catch { _ => fallback }
+priv fn lc_read_bool_cursor(cur: std.json.Cursor, key: str, fallback: bool, strict: bool) -> Result<bool, str> {
+    let field_opt: Option<std.json.Cursor> = cur.opt_field(key) catch { _ => .None }
+    let .Some(fc) = field_opt else { return .Ok(fallback) }
+    let b_res: Result<bool, std.json.Bad> = try fc.as_bool()
+    match b_res {
+        .Ok(bv) => .Ok(bv),
+        .Err(_) => {
+            if strict {
+                return .Err("invalid boolean for '${key}'")
+            }
+            .Ok(fallback)
+        }
+    }
 }
 
 priv fn lc_apply_full_json(
@@ -390,6 +484,7 @@ priv fn lc_apply_full_json(
     base_copy_on_select: bool,
     base_smart_ctrl_c: bool,
     json_text: str,
+    strict: bool,
 ) -> Result<(VeinThemeConfig, str, bool, bool), str> {
     let bytes: Vec<u8> = std.bytes.of_str(json_text)
     let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
@@ -414,47 +509,59 @@ priv fn lc_apply_full_json(
     let out_preset: str = base_preset.clone()
 
     // Apply named preset first (if present), then apply explicit field overrides on top.
-    let preset_opt: Option<str> = cur.opt_str("preset") catch { _ => .None }
-    if preset_opt is .Some(pname) && !std.text.trim(pname).is_empty() {
-        let .Some(canon) = canonical_preset_name(pname) else {
-            return .Err("unknown preset '${pname}'")
-        }
-        if preset_by_name(canon) is .Some(pal) {
-            out = VeinThemeConfig.with_colors_from(out, pal)
-            out_preset = canon
+    let preset_field: Option<std.json.Cursor> = cur.opt_field("preset") catch { _ => .None }
+    if preset_field is .Some(pfc) {
+        let ps_res: Result<str, std.json.Bad> = try pfc.as_str()
+        match ps_res {
+            .Ok(pname) => {
+                if !std.text.trim(pname).is_empty() {
+                    let .Some(canon) = canonical_preset_name(pname) else {
+                        return .Err("unknown preset '${pname}'")
+                    }
+                    if preset_by_name(canon) is .Some(pal) {
+                        out = VeinThemeConfig.with_colors_from(out, pal)
+                        out_preset = canon
+                    }
+                }
+            }
+            .Err(_) => {
+                if strict {
+                    return .Err("invalid string for 'preset'")
+                }
+            }
         }
     }
 
-    out.bg_rgb = lc_read_rgb_cursor(cur, "bg_rgb", "bg", out.bg_rgb)
-    out.sidebar_rgb = lc_read_rgb_cursor(cur, "sidebar_rgb", "sidebar", out.sidebar_rgb)
-    out.card_rgb = lc_read_rgb_cursor(cur, "card_rgb", "card", out.card_rgb)
-    out.surface_rgb = lc_read_rgb_cursor(cur, "surface_rgb", "surface", out.surface_rgb)
-    out.surface_hover_rgb = lc_read_rgb_cursor(cur, "surface_hover_rgb", "surface_hover", out.surface_hover_rgb)
-    out.border_rgb = lc_read_rgb_cursor(cur, "border_rgb", "border", out.border_rgb)
-    out.focus_border_rgb = lc_read_rgb_cursor(cur, "focus_border_rgb", "focus_border", out.focus_border_rgb)
-    out.accent_rgb = lc_read_rgb_cursor(cur, "accent_rgb", "accent", out.accent_rgb)
-    out.accent_hover_rgb = lc_read_rgb_cursor(cur, "accent_hover_rgb", "accent_hover", out.accent_hover_rgb)
-    out.text_rgb = lc_read_rgb_cursor(cur, "text_rgb", "text", out.text_rgb)
-    out.text_dim_rgb = lc_read_rgb_cursor(cur, "text_dim_rgb", "text_dim", out.text_dim_rgb)
-    out.text_muted_rgb = lc_read_rgb_cursor(cur, "text_muted_rgb", "text_muted", out.text_muted_rgb)
+    out.bg_rgb = lc_read_rgb_cursor(cur, "bg_rgb", "bg", out.bg_rgb, strict)?
+    out.sidebar_rgb = lc_read_rgb_cursor(cur, "sidebar_rgb", "sidebar", out.sidebar_rgb, strict)?
+    out.card_rgb = lc_read_rgb_cursor(cur, "card_rgb", "card", out.card_rgb, strict)?
+    out.surface_rgb = lc_read_rgb_cursor(cur, "surface_rgb", "surface", out.surface_rgb, strict)?
+    out.surface_hover_rgb = lc_read_rgb_cursor(cur, "surface_hover_rgb", "surface_hover", out.surface_hover_rgb, strict)?
+    out.border_rgb = lc_read_rgb_cursor(cur, "border_rgb", "border", out.border_rgb, strict)?
+    out.focus_border_rgb = lc_read_rgb_cursor(cur, "focus_border_rgb", "focus_border", out.focus_border_rgb, strict)?
+    out.accent_rgb = lc_read_rgb_cursor(cur, "accent_rgb", "accent", out.accent_rgb, strict)?
+    out.accent_hover_rgb = lc_read_rgb_cursor(cur, "accent_hover_rgb", "accent_hover", out.accent_hover_rgb, strict)?
+    out.text_rgb = lc_read_rgb_cursor(cur, "text_rgb", "text", out.text_rgb, strict)?
+    out.text_dim_rgb = lc_read_rgb_cursor(cur, "text_dim_rgb", "text_dim", out.text_dim_rgb, strict)?
+    out.text_muted_rgb = lc_read_rgb_cursor(cur, "text_muted_rgb", "text_muted", out.text_muted_rgb, strict)?
 
-    out.pane_radius = lc_read_f32_cursor(cur, "pane_radius", 0.0, 32.0, out.pane_radius)
-    out.pane_gap = lc_read_f32_cursor(cur, "pane_gap", 0.0, 48.0, out.pane_gap)
-    out.pane_header_h = lc_read_f32_cursor(cur, "pane_header_h", 18.0, 64.0, out.pane_header_h)
-    out.sidebar_w = lc_read_f32_cursor(cur, "sidebar_w", 160.0, 480.0, out.sidebar_w)
-    out.font_pt = lc_read_f32_cursor(cur, "font_pt", 8.0, 36.0, out.font_pt)
-    out.tabbar_h = lc_read_f32_cursor(cur, "tabbar_h", 24.0, 64.0, out.tabbar_h)
+    out.pane_radius = lc_read_f32_cursor(cur, "pane_radius", 0.0, VEIN_PANE_RADIUS_MAX, out.pane_radius, strict)?
+    out.pane_gap = lc_read_f32_cursor(cur, "pane_gap", 0.0, VEIN_PANE_GAP_MAX, out.pane_gap, strict)?
+    out.pane_header_h = lc_read_f32_cursor(cur, "pane_header_h", VEIN_PANE_HEADER_MIN_H, VEIN_PANE_HEADER_MAX_H, out.pane_header_h, strict)?
+    out.sidebar_w = lc_read_f32_cursor(cur, "sidebar_w", VEIN_SIDEBAR_MIN_W, VEIN_SIDEBAR_MAX_W, out.sidebar_w, strict)?
+    out.font_pt = lc_read_f32_cursor(cur, "font_pt", VEIN_FONT_MIN_PT, VEIN_FONT_MAX_PT, out.font_pt, strict)?
+    out.tabbar_h = lc_read_f32_cursor(cur, "tabbar_h", VEIN_TABBAR_MIN_H, VEIN_TABBAR_MAX_H, out.tabbar_h, strict)?
 
-    let out_copy_on_select: bool = lc_read_bool_cursor(cur, "copy_on_select", base_copy_on_select)
-    let out_smart_ctrl_c: bool = lc_read_bool_cursor(cur, "smart_ctrl_c", base_smart_ctrl_c)
+    let out_copy_on_select: bool = lc_read_bool_cursor(cur, "copy_on_select", base_copy_on_select, strict)?
+    let out_smart_ctrl_c: bool = lc_read_bool_cursor(cur, "smart_ctrl_c", base_smart_ctrl_c, strict)?
 
     .Ok((out, out_preset, out_copy_on_select, out_smart_ctrl_c))
 }
 
-/// Applies a full or partial JSON config object onto `base`.
+/// Applies a full or partial JSON config object onto `base` (clamping out-of-range numbers).
 /// Supports `"preset"`, `"#RRGGBB"` hex strings or numeric values for `*_rgb`, and layout floats.
 pub fn VeinThemeConfig.apply_json(base: VeinThemeConfig, json_text: str) -> Result<VeinThemeConfig, str> {
-    match lc_apply_full_json(base, "vein-obsidian", true, true, json_text) {
+    match lc_apply_full_json(base, "vein-obsidian", true, true, json_text, false) {
         .Ok((cfg, _, _, _)) => .Ok(cfg),
         .Err(e) => .Err(e),
     }
@@ -503,35 +610,80 @@ pub fn VeinThemeConfig.to_json(cfg: VeinThemeConfig, preset_name: str) -> str {
 }
 
 // ---------------------------------------------------------------------------
-// Path resolution helpers
+// Private runtime/config path resolution & 0700/0600 directory/file helpers
 // ---------------------------------------------------------------------------
 
-/// Resolves Vein's runtime directory (`$XDG_RUNTIME_DIR/vein`, falling back to
-/// `/run/user/<uid>/vein` or `/tmp/vein`).
+/// Resolves Vein's private runtime directory (`$XDG_RUNTIME_DIR/vein`, falling back ONLY
+/// to `/run/user/<euid>/vein` — never world-writable `/tmp`). Returns `""` if unavailable.
 pub fn vein_runtime_dir() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(dir) && !dir.is_empty() {
-        return "${dir}/vein"
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(dir) {
+        let clean: str = std.text.trim(dir)
+        if !clean.is_empty() {
+            return "${clean}/vein"
+        }
     }
     match std.os.current_euid() {
         .Some(uid) => "/run/user/${uid}/vein",
-        .None => "/tmp/vein",
+        .None => "",
     }
 }
 
-/// Resolves `~/.config/vein/config.json` (honoring `$XDG_CONFIG_HOME`).
+/// Resolves `~/.config/vein/config.json` (honoring `$XDG_CONFIG_HOME` / `$HOME`).
+/// Never falls back to shared `/tmp`; returns `""` if neither env var is set.
 pub fn default_vein_config_path() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(cfg) && !cfg.is_empty() {
-        return "${cfg}/vein/config.json"
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(cfg) {
+        let clean: str = std.text.trim(cfg)
+        if !clean.is_empty() {
+            return "${clean}/vein/config.json"
+        }
     }
-    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
-        return "${home}/.config/vein/config.json"
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let clean: str = std.text.trim(home)
+        if !clean.is_empty() {
+            return "${clean}/.config/vein/config.json"
+        }
     }
-    "/tmp/vein-config.json"
+    ""
 }
 
-/// Resolves `$XDG_RUNTIME_DIR/vein/state.json`.
+/// Resolves `$XDG_RUNTIME_DIR/vein/state.json` (or `""` if no private runtime dir exists).
 pub fn default_vein_state_path() -> str needs { std.sys.Env } {
-    "${vein_runtime_dir()}/state.json"
+    let dir: str = vein_runtime_dir()
+    if dir.is_empty() { return "" }
+    "${dir}/state.json"
+}
+
+/// Ensures `dir` exists as a real non-symlink directory with exact `0700` permissions.
+pub fn ensure_private_dir(dir: str) -> Result<(), str> needs { std.sys.Fs, std.os.Libc } {
+    if dir.is_empty() {
+        return .Err("empty private directory path")
+    }
+    let mk_res: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(dir, LC_DIR_MODE_0700)
+    if mk_res is .Err(_) {
+        let all_res: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dir)
+        if all_res is .Err(_) {
+            // Directory may already exist; verification below will confirm.
+        }
+    }
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(dir, .ReadNonBlockNoFollow)
+    let .Ok(dfd) = move fd_res else {
+        return .Err("failed to open private dir '${dir}' (missing or symlink)")
+    }
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(dfd)
+    let is_dir: bool = match st_res {
+        .Ok(st) => st.kind is .Dir,
+        .Err(_) => false,
+    }
+    if !is_dir {
+        let _ = try std.sys.Fs.close(move dfd)
+        return .Err("'${dir}' is not a directory")
+    }
+    let ch_res: Result<(), std.os.Errno> = try std.os.fchmod(dfd.borrow().raw_fd(), LC_DIR_MODE_0700)
+    let _ = try std.sys.Fs.close(move dfd)
+    if ch_res is .Err(e) {
+        return .Err("failed to chmod 0700 '${dir}' (errno ${e.code})")
+    }
+    .Ok(())
 }
 
 priv fn lc_ensure_parent_dir(path: str) needs { std.sys.Fs } {
@@ -543,6 +695,9 @@ priv fn lc_ensure_parent_dir(path: str) needs { std.sys.Fs } {
 
 /// Writes the default `vein-obsidian` configuration JSON to `path` (creating parent dirs).
 pub fn write_default_vein_config(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    if path.is_empty() {
+        return .Err("empty config path")
+    }
     lc_ensure_parent_dir(path)
     let text: str = VeinThemeConfig.defaults().to_json("vein-obsidian")
     let res: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, std.bytes.of_str(text))
@@ -555,6 +710,9 @@ pub fn write_default_vein_config(path: str) -> Result<(), str> needs { std.sys.F
 /// Ensures `~/.config/vein/config.json` exists, writing defaults if missing.
 pub fn ensure_default_vein_config() -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
     let path: str = default_vein_config_path()
+    if path.is_empty() {
+        return .Err("cannot resolve config path (HOME and XDG_CONFIG_HOME unset)")
+    }
     let ex: bool = std.sys.Fs.exists(path) catch { _ => false }
     if !ex {
         write_default_vein_config(path)?
@@ -599,7 +757,9 @@ pub fn VeinLiveConfig.open_path(path: str, now_ns: u64) -> VeinLiveConfig needs 
         file_present: false,
         last_error: .None,
     }
-    let _ = lc.reload_now()
+    if !lc.path.is_empty() {
+        let _ = lc.reload_now()
+    }
     lc
 }
 
@@ -610,6 +770,9 @@ pub fn VeinLiveConfig.to_json(lc: VeinLiveConfig) -> str {
 
 /// Forces an immediate reload from disk. Returns `true` if effective theme or behavior settings changed.
 pub fn VeinLiveConfig.reload_now(mut lc: VeinLiveConfig) -> bool needs { std.sys.Fs } {
+    if lc.path.is_empty() {
+        return false
+    }
     let old_theme: VeinThemeConfig = lc.theme
     let old_copy_on_select: bool = lc.copy_on_select
     let old_smart_ctrl_c: bool = lc.smart_ctrl_c
@@ -640,7 +803,7 @@ pub fn VeinLiveConfig.reload_now(mut lc: VeinLiveConfig) -> bool needs { std.sys
         return false
     }
 
-    match lc_apply_full_json(VeinThemeConfig.defaults(), "vein-obsidian", true, true, text) {
+    match lc_apply_full_json(VeinThemeConfig.defaults(), "vein-obsidian", true, true, text, false) {
         .Ok((next_theme, next_preset, next_cos, next_scc)) => {
             lc.theme = next_theme
             lc.preset_name = next_preset
@@ -657,8 +820,12 @@ pub fn VeinLiveConfig.reload_now(mut lc: VeinLiveConfig) -> bool needs { std.sys
 }
 
 /// Polls `stat()` mtime/size every ~200ms and reloads automatically if changed.
-/// Returns `true` when `lc.theme` or behavior settings were updated so the caller can repaint/sync immediately.
+/// On transient `ENOENT` (e.g. non-atomic editor save), preserves current config instead
+/// of wiping back to defaults, and reloads cleanly as soon as the file reappears.
 pub fn VeinLiveConfig.poll(mut lc: VeinLiveConfig, now_ns: u64) -> bool needs { std.sys.Fs } {
+    if lc.path.is_empty() {
+        return false
+    }
     if now_ns >= lc.last_poll_ns && (now_ns - lc.last_poll_ns) < VEIN_CONFIG_POLL_INTERVAL_NS {
         return false
     }
@@ -673,23 +840,23 @@ pub fn VeinLiveConfig.poll(mut lc: VeinLiveConfig, now_ns: u64) -> bool needs { 
             false
         }
         .Err(_) => {
-            if lc.file_present {
-                return lc.reload_now()
-            }
+            // Transient ENOENT during non-atomic saves must NOT wipe active config.
+            // Mark file_present = false so reappearance triggers a clean reload.
+            lc.file_present = false
             false
         }
     }
 }
 
 /// Applies a partial JSON override in memory (e.g. from `LiveCtrl` `set <json>`).
-/// Supports theme colors, layout numbers, `"preset"`, `"copy_on_select"`, and `"smart_ctrl_c"`.
-/// Returns `.Ok(changed)` on success or `.Err(reason)` on malformed JSON / unknown preset.
+/// Strictly validates hex colors, numeric clamp ranges, and booleans — returns `.Err(...)`
+/// on invalid values instead of silently accepting them.
 pub fn VeinLiveConfig.apply_override_json(mut lc: VeinLiveConfig, json_text: str) -> Result<bool, str> {
     let old_theme: VeinThemeConfig = lc.theme
     let old_cos: bool = lc.copy_on_select
     let old_scc: bool = lc.smart_ctrl_c
     let (next_theme, next_preset, next_cos, next_scc) =
-        lc_apply_full_json(lc.theme, lc.preset_name, lc.copy_on_select, lc.smart_ctrl_c, json_text)?
+        lc_apply_full_json(lc.theme, lc.preset_name, lc.copy_on_select, lc.smart_ctrl_c, json_text, true)?
     lc.theme = next_theme
     lc.preset_name = next_preset
     lc.copy_on_select = next_cos
@@ -722,6 +889,9 @@ pub fn VeinLiveConfig.apply_preset(mut lc: VeinLiveConfig, name: str) -> Result<
 /// Writes the default config file to `lc.path` if it does not yet exist.
 /// Returns `.Ok(true)` if newly written, `.Ok(false)` if already present.
 pub fn VeinLiveConfig.write_default_if_missing(lc: VeinLiveConfig) -> Result<bool, str> needs { std.sys.Fs } {
+    if lc.path.is_empty() {
+        return .Err("empty config path")
+    }
     let ex: bool = std.sys.Fs.exists(lc.path) catch { _ => false }
     if ex {
         return .Ok(false)
@@ -731,7 +901,7 @@ pub fn VeinLiveConfig.write_default_if_missing(lc: VeinLiveConfig) -> Result<boo
 }
 
 // ---------------------------------------------------------------------------
-// VeinSavedState — state preservation across binary hot-swap (exit code 42)
+// VeinSavedState — full UI & workspace persistence across restarts & normal quit
 // ---------------------------------------------------------------------------
 
 pub struct VeinSavedState {
@@ -743,10 +913,19 @@ pub struct VeinSavedState {
     pub win_h: f32,
     pub font_pt: f32,
     pub theme_preset: str = "",
+    pub workspace_mode: str = "terminals",
+    pub mission_tab: str = "topology",
+    pub watch_by_session: bool = false,
+    pub mission_all_sessions: bool = true,
+    pub logs_all_sessions: bool = false,
+    pub copy_on_select: bool = true,
+    pub smart_ctrl_c: bool = true,
+    pub collapsed_sessions: Vec<str> = [],
+    pub session_modes: Vec<str> = [],
 }
 
 pub fn VeinSavedState.to_json(st: VeinSavedState) -> str {
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
     b.push_str("{\"session_id\":")
     lc_push_json_str(mut b, st.session_id)
     b.push_str(",\"window_id\":")
@@ -765,6 +944,24 @@ pub fn VeinSavedState.to_json(st: VeinSavedState) -> str {
         b.push_str(",\"theme_preset\":")
         lc_push_json_str(mut b, st.theme_preset)
     }
+    b.push_str(",\"workspace_mode\":")
+    lc_push_json_str(mut b, st.workspace_mode)
+    b.push_str(",\"mission_tab\":")
+    lc_push_json_str(mut b, st.mission_tab)
+    b.push_str(",\"watch_by_session\":")
+    b.push_str(if st.watch_by_session { "true" } else { "false" })
+    b.push_str(",\"mission_all_sessions\":")
+    b.push_str(if st.mission_all_sessions { "true" } else { "false" })
+    b.push_str(",\"logs_all_sessions\":")
+    b.push_str(if st.logs_all_sessions { "true" } else { "false" })
+    b.push_str(",\"copy_on_select\":")
+    b.push_str(if st.copy_on_select { "true" } else { "false" })
+    b.push_str(",\"smart_ctrl_c\":")
+    b.push_str(if st.smart_ctrl_c { "true" } else { "false" })
+    b.push_str(",\"collapsed_sessions\":")
+    lc_push_str_array(mut b, st.collapsed_sessions.view_of())
+    b.push_str(",\"session_modes\":")
+    lc_push_str_array(mut b, st.session_modes.view_of())
     b.push_str("}\n")
     b.to_str() catch { _ => "{}\n" }
 }
@@ -781,10 +978,21 @@ pub fn VeinSavedState.from_json(text: str) -> Option<VeinSavedState> {
     let window_id: str = cur.str_or("window_id", "") catch { _ => "" }
     let show_sidebar: bool = cur.bool_or("show_sidebar", true) catch { _ => true }
     let watch_mode: bool = cur.bool_or("watch_mode", false) catch { _ => false }
-    let win_w: f32 = lc_read_f32_cursor(cur, "win_w", 320.0, 7680.0, 1320.0)
-    let win_h: f32 = lc_read_f32_cursor(cur, "win_h", 240.0, 4320.0, 840.0)
-    let font_pt: f32 = lc_read_f32_cursor(cur, "font_pt", 8.0, 36.0, 13.0)
+    let win_w: f32 = match lc_read_f32_cursor(cur, "win_w", 320.0, 7680.0, 1320.0, false) { .Ok(v) => v, .Err(_) => 1320.0 }
+    let win_h: f32 = match lc_read_f32_cursor(cur, "win_h", 240.0, 4320.0, 840.0, false) { .Ok(v) => v, .Err(_) => 840.0 }
+    let font_pt: f32 = match lc_read_f32_cursor(cur, "font_pt", VEIN_FONT_MIN_PT, VEIN_FONT_MAX_PT, 13.0, false) { .Ok(v) => v, .Err(_) => 13.0 }
     let theme_preset: str = cur.str_or("theme_preset", "") catch { _ => "" }
+    let raw_mode: str = std.text.ascii_lower_str(cur.str_or("workspace_mode", "terminals") catch { _ => "terminals" })
+    let workspace_mode: str = if raw_mode == "mission" || raw_mode == "logs" { raw_mode } else { "terminals" }
+    let raw_tab: str = std.text.ascii_lower_str(cur.str_or("mission_tab", "topology") catch { _ => "topology" })
+    let mission_tab: str = if raw_tab == "board" { "board" } else { "topology" }
+    let watch_by_session: bool = cur.bool_or("watch_by_session", false) catch { _ => false }
+    let mission_all_sessions: bool = cur.bool_or("mission_all_sessions", true) catch { _ => true }
+    let logs_all_sessions: bool = cur.bool_or("logs_all_sessions", false) catch { _ => false }
+    let copy_on_select: bool = cur.bool_or("copy_on_select", true) catch { _ => true }
+    let smart_ctrl_c: bool = cur.bool_or("smart_ctrl_c", true) catch { _ => true }
+    let collapsed_sessions: Vec<str> = lc_read_str_array(cur, "collapsed_sessions")
+    let session_modes: Vec<str> = lc_read_str_array(cur, "session_modes")
     .Some(VeinSavedState {
         session_id,
         window_id,
@@ -794,37 +1002,69 @@ pub fn VeinSavedState.from_json(text: str) -> Option<VeinSavedState> {
         win_h,
         font_pt,
         theme_preset,
+        workspace_mode,
+        mission_tab,
+        watch_by_session,
+        mission_all_sessions,
+        logs_all_sessions,
+        copy_on_select,
+        smart_ctrl_c,
+        collapsed_sessions: move collapsed_sessions,
+        session_modes: move session_modes,
     })
 }
 
-/// Atomically writes `st` to `path` (creating parent directories as needed).
-pub fn VeinSavedState.save_to(st: VeinSavedState, path: str) -> Result<(), str> needs { std.sys.Fs } {
-    lc_ensure_parent_dir(path)
+/// Atomically writes `st` to `path` using a private `0700` parent dir and a per-PID
+/// `0600` temp file (`state.json.<pid>.tmp`, created with `O_EXCL`) followed by `rename`.
+pub fn VeinSavedState.save_to(st: VeinSavedState, path: str) -> Result<(), str> needs { std.sys.Fs, std.os.Libc } {
+    if path.is_empty() {
+        return .Err("empty state path")
+    }
+    let parent_res: Result<str, std.NotFound> = try std.path.parent(path)
+    if parent_res is .Ok(parent) && !parent.is_empty() {
+        ensure_private_dir(parent)?
+    }
     let text: str = st.to_json()
-    let tmp_path: str = "${path}.tmp"
-    let w_res: Result<(), std.sys.IoError> = try std.sys.Fs.write(tmp_path, std.bytes.of_str(text))
-    if w_res is .Ok(_) {
-        let r_res: Result<(), std.sys.IoError> = try std.sys.Fs.rename(tmp_path, path)
-        if r_res is .Ok(_) {
-            return .Ok(())
-        }
+    let payload: Vec<u8> = std.bytes.of_str(text)
+    let tmp_path: str = "${path}.${std.os.current_pid()}.tmp"
+    let _ = try std.sys.Fs.remove(tmp_path)
+
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(tmp_path, .CreateNew)
+    let .Ok(fd) = move fd_res else {
+        return .Err("failed to create temp state file ${tmp_path}")
+    }
+    let chmod_res: Result<(), std.os.Errno> = try std.os.fchmod(fd.borrow().raw_fd(), LC_FILE_MODE_0600)
+    if chmod_res is .Err(_) {
+        let _ = try std.sys.Fs.close(move fd)
         let _ = try std.sys.Fs.remove(tmp_path)
+        return .Err("failed to chmod 0600 ${tmp_path}")
     }
-    let direct: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, std.bytes.of_str(text))
-    match direct {
-        .Ok(_) => .Ok(()),
-        .Err(_) => .Err("failed to write ${path}"),
+    let write_res: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, payload.view_of())
+    let _ = try std.sys.Fs.close(move fd)
+    if write_res is .Err(_) {
+        let _ = try std.sys.Fs.remove(tmp_path)
+        return .Err("failed to write ${tmp_path}")
     }
+    let ren_res: Result<(), std.sys.IoError> = try std.sys.Fs.rename(tmp_path, path)
+    if ren_res is .Err(_) {
+        let _ = try std.sys.Fs.remove(tmp_path)
+        return .Err("failed to rename ${tmp_path} -> ${path}")
+    }
+    .Ok(())
 }
 
-/// Saves hot-swap state to `$XDG_RUNTIME_DIR/vein/state.json`.
-pub fn VeinSavedState.save(st: VeinSavedState) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+/// Saves UI state to `$XDG_RUNTIME_DIR/vein/state.json` (private `0700` dir, `0600` file).
+pub fn VeinSavedState.save(st: VeinSavedState) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     let path: str = default_vein_state_path()
+    if path.is_empty() {
+        return .Err("cannot resolve private runtime dir for state.json")
+    }
     st.save_to(path)
 }
 
-/// Loads saved state from `path`, returning `.None` if absent or unreadable.
+/// Loads saved state from `path` without removing it, returning `.None` if absent or unreadable.
 pub fn VeinSavedState.load_from(path: str) -> Option<VeinSavedState> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
     let raw_opt: Option<str> = try {
         .Some(std.sys.Fs.read_text(path)?)
     } catch {
@@ -834,10 +1074,33 @@ pub fn VeinSavedState.load_from(path: str) -> Option<VeinSavedState> needs { std
     VeinSavedState.from_json(text)
 }
 
-/// Loads saved state from `$XDG_RUNTIME_DIR/vein/state.json`.
+/// Loads saved state from `$XDG_RUNTIME_DIR/vein/state.json` without unlinking it.
 pub fn VeinSavedState.load() -> Option<VeinSavedState> needs { std.sys.Env, std.sys.Fs } {
     let path: str = default_vein_state_path()
     VeinSavedState.load_from(path)
+}
+
+/// Explicit non-destructive peek of `path` (does NOT unlink the file).
+pub fn VeinSavedState.load_peek_from(path: str) -> Option<VeinSavedState> needs { std.sys.Fs } {
+    VeinSavedState.load_from(path)
+}
+
+/// Non-destructive peek of `$XDG_RUNTIME_DIR/vein/state.json` (unlink only after Window.open succeeds).
+pub fn VeinSavedState.load_peek() -> Option<VeinSavedState> needs { std.sys.Env, std.sys.Fs } {
+    VeinSavedState.load()
+}
+
+/// Removes `path` cleanly if present.
+pub fn VeinSavedState.remove_at(path: str) needs { std.sys.Fs } {
+    if !path.is_empty() {
+        let _ = try std.sys.Fs.remove(path)
+    }
+}
+
+/// Removes `$XDG_RUNTIME_DIR/vein/state.json` cleanly if present.
+pub fn VeinSavedState.remove() needs { std.sys.Env, std.sys.Fs } {
+    let path: str = default_vein_state_path()
+    VeinSavedState.remove_at(path)
 }
 
 /// Loads saved state from `path` and removes the file so subsequent cold starts stay clean.
@@ -856,13 +1119,14 @@ pub fn VeinSavedState.take() -> Option<VeinSavedState> needs { std.sys.Env, std.
 }
 
 // ---------------------------------------------------------------------------
-// Unit tests for VeinLiveConfig copy/paste settings & selection contrast
+// Unit tests for VeinLiveConfig, strict validation, ENOENT resilience, & VeinSavedState
 // ---------------------------------------------------------------------------
 
-test "VeinLiveConfig defaults, JSON roundtrip, and live patches for copy_on_select and smart_ctrl_c" {
-    provide { std.sys.SystemFs } {
-        let cfg_path: str = "/tmp/vein-live-config-unit-test/config.json"
-        let _ = try std.sys.Fs.remove(cfg_path)
+test "VeinLiveConfig defaults, JSON roundtrip, strict patch validation, and ENOENT resilience" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let dir: str = "/tmp/vein-live-config-unit-test-${std.os.current_pid()}"
+        let cfg_path: str = "${dir}/config.json"
+        let _ = try std.sys.Fs.remove_tree(dir)
         let lc: VeinLiveConfig = VeinLiveConfig.open_path(cfg_path, 1_000_000_000u64)
         assert lc.copy_on_select
         assert lc.smart_ctrl_c
@@ -871,40 +1135,96 @@ test "VeinLiveConfig defaults, JSON roundtrip, and live patches for copy_on_sele
         assert default_json.contains("\"copy_on_select\": true")
         assert default_json.contains("\"smart_ctrl_c\": true")
 
-        // Patch only copy_on_select -> false, preserving smart_ctrl_c and theme.
+        // Strict validation rejects bad hex colors, out-of-range numbers, and bad booleans.
+        assert lc.apply_live_patch("{\"bg\":\"#zzzzzz\"}") is .Err(_)
+        assert lc.apply_live_patch("{\"pane_radius\":99}") is .Err(_)
+        assert lc.apply_live_patch("{\"font_pt\":40}") is .Err(_)
+        assert lc.apply_live_patch("{\"sidebar_w\":500}") is .Err(_)
+        assert lc.apply_live_patch("{\"copy_on_select\":123}") is .Err(_)
+
+        // Valid patches succeed and preserve untouched fields.
         let .Ok(ch1) = lc.apply_live_patch("{\"copy_on_select\":false}") else { assert false; return }
-        assert ch1
-        assert !lc.copy_on_select
-        assert lc.smart_ctrl_c
+        assert ch1 && !lc.copy_on_select && lc.smart_ctrl_c
 
-        // Patch smart_ctrl_c -> false + pane_radius -> 12.
         let .Ok(ch2) = lc.apply_override_json("{\"smart_ctrl_c\":false,\"pane_radius\":12}") else { assert false; return }
-        assert ch2
-        assert !lc.copy_on_select
-        assert !lc.smart_ctrl_c
-        assert lc.theme.pane_radius == 12.0
+        assert ch2 && !lc.copy_on_select && !lc.smart_ctrl_c && lc.theme.pane_radius == 12.0
 
-        // Serialized JSON reflects live toggles and reloads cleanly from disk.
+        // Write to disk, load, then simulate transient ENOENT during non-atomic editor save.
         let saved_json: str = lc.to_json()
-        assert saved_json.contains("\"copy_on_select\": false")
-        assert saved_json.contains("\"smart_ctrl_c\": false")
-
-        let _ = try std.sys.Fs.make_dir_all("/tmp/vein-live-config-unit-test")
+        let _ = try std.sys.Fs.make_dir_all(dir)
         let _ = try std.sys.Fs.write(cfg_path, std.bytes.of_str(saved_json))
         let lc2: VeinLiveConfig = VeinLiveConfig.open_path(cfg_path, 2_000_000_000u64)
-        assert lc2.file_present
-        assert !lc2.copy_on_select
-        assert !lc2.smart_ctrl_c
-        assert lc2.theme.pane_radius == 12.0
+        assert lc2.file_present && !lc2.copy_on_select && !lc2.smart_ctrl_c && lc2.theme.pane_radius == 12.0
 
-        let _ = try std.sys.Fs.remove_tree("/tmp/vein-live-config-unit-test")
+        // Remove file briefly: poll MUST NOT wipe config back to defaults!
+        let _ = try std.sys.Fs.remove(cfg_path)
+        assert !lc2.poll(2_500_000_000u64)
+        assert !lc2.copy_on_select && !lc2.smart_ctrl_c && lc2.theme.pane_radius == 12.0
+
+        // File reappears with updated pane_gap -> poll reloads cleanly!
+        let _ = try std.sys.Fs.write(cfg_path, std.bytes.of_str("{\"pane_gap\":14,\"copy_on_select\":true}"))
+        assert lc2.poll(3_000_000_000u64)
+        assert lc2.file_present && lc2.copy_on_select && lc2.theme.pane_gap == 14.0
+
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+test "VeinSavedState atomic 0600 save_to, load_peek, remove, and full field roundtrip" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let dir: str = "/tmp/vein-state-unit-test-${std.os.current_pid()}"
+        let st_path: str = "${dir}/state.json"
+        let _ = try std.sys.Fs.remove_tree(dir)
+
+        let st: VeinSavedState = VeinSavedState {
+            session_id: "session:1",
+            window_id: "window:2",
+            show_sidebar: false,
+            watch_mode: true,
+            win_w: 1680.0,
+            win_h: 960.0,
+            font_pt: 14.5,
+            theme_preset: "tokyo-night",
+            workspace_mode: "mission",
+            mission_tab: "board",
+            watch_by_session: true,
+            mission_all_sessions: false,
+            logs_all_sessions: true,
+            copy_on_select: false,
+            smart_ctrl_c: false,
+            collapsed_sessions: ["session:a", "session:b"],
+            session_modes: ["session:1=mission", "session:a=logs"],
+        }
+        let .Ok(_) = st.save_to(st_path) else { assert false; return }
+
+        // Verify directory is 0700 and state file is 0600.
+        let .Ok(dst) = (try std.sys.Fs.stat(dir)) else { assert false; return }
+        assert (dst.mode & 0x1FFu16) == 448u16
+        let .Ok(fst) = (try std.sys.Fs.stat(st_path)) else { assert false; return }
+        assert (fst.mode & 0x1FFu16) == 384u16
+
+        // load_peek does not unlink.
+        let .Some(p1) = VeinSavedState.load_peek_from(st_path) else { assert false; return }
+        assert p1.session_id == "session:1" && p1.window_id == "window:2"
+        assert !p1.show_sidebar && p1.watch_mode && p1.watch_by_session
+        assert p1.workspace_mode == "mission" && p1.mission_tab == "board"
+        assert !p1.mission_all_sessions && p1.logs_all_sessions
+        assert !p1.copy_on_select && !p1.smart_ctrl_c
+        assert p1.collapsed_sessions.len() == 2u64 && p1.collapsed_sessions[1u64] == "session:b"
+        assert p1.session_modes.len() == 2u64 && p1.session_modes[0u64] == "session:1=mission"
+
+        // File still exists after peek until remove_at is called.
+        assert VeinSavedState.load_peek_from(st_path) is .Some(_)
+        VeinSavedState.remove_at(st_path)
+        assert VeinSavedState.load_peek_from(st_path) is .None
+
+        let _ = try std.sys.Fs.remove_tree(dir)
     }
 }
 
 test "VeinThemeConfig.terminal_theme uses high-contrast 78% selection tint" {
     let obs: VeinThemeConfig = VeinThemeConfig.defaults()
     let tt: ui.terminal.Theme = obs.terminal_theme()
-    // 78% blend of #111118 -> #D92648 yields R=173 (0xAD), clearly legible over dark obsidian.
     assert tt.selection_bg.r >= 165u8 && tt.selection_bg.r <= 180u8
     assert tt.selection_bg.r > tt.bg.r + 140u8
 }

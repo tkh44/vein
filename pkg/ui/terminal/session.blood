@@ -209,6 +209,13 @@ pub struct PaneState {
     pub dim_alpha: f32 = 0.0,
     pub cursor_blink_enabled: bool = true,
     pub copy_on_select: bool = false,
+    /// When `true`, bracketed (`?2004h`) multiline pastes skip `SafePaste` unless they contain
+    /// embedded control bytes or a `ESC[201~` bracket-end sequence (default `false` matches
+    /// upstream conservative `SafePaste` behavior).
+    pub safepaste_ignore_bracketed_newlines: bool = false,
+    /// Optional local hostname used to validate OSC 7 `file://<host>/...` URIs during link
+    /// detection so local shell CWDs resolve while remote SSH hosts are rejected.
+    pub local_hostname: str = "",
     /// When `true`, rows with RTL or Arabic-Indic scalars reorder visually via `vt.bidi_reorder_line`
     /// with `L4` bracket mirroring during rendering and pointer-column mapping (disabled by default
     /// so multi-pane TUIs and apps performing their own visual reordering remain untouched until
@@ -2099,9 +2106,14 @@ priv fn se_detect_link_at_cell(state: PaneState, row: u64, col: u64) -> Option<H
     }
 
     let .Some(hit_byte) = target_byte else { return .None }
+    let link_cwd: str = if state.local_hostname.len() > 0u64 {
+        strip_file_uri_cwd_for_host(state.snap_cwd, state.local_hostname) ?? ""
+    } else {
+        state.snap_cwd.clone()
+    }
     let .Some(found) = detect_link_at(
         line[seg_start..seg_end],
-        state.snap_cwd,
+        link_cwd,
         hit_byte - seg_start,
     ) else {
         return .None
@@ -3875,7 +3887,7 @@ pub fn PaneState.handle_input(
                     }
                 }
                 .Unsafe { has_newline: _, has_control, has_bracket_end } => {
-                    if bracketed && !has_control && !has_bracket_end {
+                    if state.safepaste_ignore_bracketed_newlines && bracketed && !has_control && !has_bracket_end {
                         let out: std.bytes.Bytes = std.bytes.Bytes.new()
                         vt.encode_paste_into(candidate, bracketed, mut out)
                         if out.len() > 0u64 {
@@ -4020,7 +4032,7 @@ pub fn PaneState.confirm_paste(mut state: PaneState, mut actions: Vec<PaneAction
             se_clear_overlay_pointer(mut state)
             se_flush_safepaste_deferred(mut state, mut actions, true)
             let bracketed: bool = state.term.modes().bracketed_paste
-            let payload: str = if bracketed { prompt.text } else { se_strip_trailing_newlines(prompt.text) }
+            let payload: str = prompt.text
             let out: std.bytes.Bytes = std.bytes.Bytes.new()
             vt.encode_paste_into(payload, bracketed, mut out)
             if out.len() > 0u64 {

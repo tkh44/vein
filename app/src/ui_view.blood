@@ -7,15 +7,17 @@
 /// Rex Lua Prompts (`rex.ui.input` / `rex.ui.pick`).
 namespace vein
 
-pub const VEIN_SIDEBAR_W_PT: f32 = 240.0
-pub const VEIN_TABBAR_H_PT: f32 = 40.0
+pub const VEIN_SIDEBAR_W_PT: f32 = 236.0
+pub const VEIN_TABBAR_H_PT: f32 = 38.0
 pub const VEIN_DIVIDER_PT: f32 = 1.0
 pub const PANE_HEADER_H_PT: f32 = 30.0
-pub const PANE_GAP_PT: f32 = 6.0
+pub const PANE_GAP_PT: f32 = 8.0
 pub const PANE_CARD_BORDER_PT: f32 = 1.0
 pub const SCROLL_PILL_W_PT: f32 = 76.0
 pub const SCROLL_PILL_H_PT: f32 = 24.0
 pub const SCROLL_PILL_MARGIN_PT: f32 = 12.0
+pub const VEIN_STATUS_BANNER_H_PT: f32 = 32.0
+pub const VEIN_CTX_MENU_COUNT: u64 = 12u64
 
 @derive(Copy, Eq)
 pub enum VeinWorkspaceMode {
@@ -73,10 +75,12 @@ pub enum VeinMsg {
     SetMissionFilter(VeinMissionFilter),
     SelectMissionMeta(u64),
     CloseMissionInspector,
+    PinMissionCoordinator(u64),
     JumpToMetaTerminal(u64),
     ZoomMissionMeta(u64),
     SplitMissionMeta(u64),
     CloseMissionMeta(u64),
+    CancelCloseMissionBlock,
     CopyMissionTail,
     ToggleMissionCoordFeed,
     SmartWorkerSplit,
@@ -85,9 +89,13 @@ pub enum VeinMsg {
     SetLogFilter(VeinLogFilter),
     ToggleLogsScope,
     ToggleLogFollow,
+    ToggleLogSearch,
     CopyLogsVisible,
     ClearLogs,
     JumpToLogEntry(u64),
+    DismissConfigError,
+    OpenFind,
+    RehydrateActiveWindow,
     OpenPalette,
     OpenThemePalette,
     OpenSwitcher,
@@ -117,6 +125,7 @@ pub enum VeinMsg {
     // Sessions & windows
     SelectSession(u64),
     SelectSessionWindow(u64, u64),
+    CloseSessionWindow(u64, u64),
     ToggleSessionCollapse(u64),
     DestroySession(u64),
     CancelDestroySession,
@@ -173,11 +182,17 @@ pub struct VeinModel {
     pub mission_all_sessions: bool,
     pub mission_filter: VeinMissionFilter,
     pub mission_selected_block: Option<str>,
+    pub mission_pinned_coord: Option<str>,
     pub mission_coord_expanded: bool,
+    pub mission_focus_idx: u64,
+    pub confirm_close_block: Option<str>,
     pub log_filter: VeinLogFilter,
     pub logs_all_sessions: bool,
     pub log_follow: bool,
+    pub log_frozen_seq: u64,
+    pub log_search_focused: bool,
     pub log_query: str,
+    pub logs_focus_idx: u64,
     pub is_focused: bool,
     pub palette_open: bool,
     pub palette_query: str,
@@ -194,7 +209,10 @@ pub struct VeinModel {
     pub ctx_menu_x: f32,
     pub ctx_menu_y: f32,
     pub ctx_menu_block_id: str,
+    pub ctx_menu_idx: u64,
     pub toast_text: str,
+    pub toast_level: u8,
+    pub config_error: str,
     pub home_dir: str,
     pub now_epoch_secs: u64,
     pub ghost_phase: u64,
@@ -290,7 +308,7 @@ pub fn vein_pane_gap(m: VeinModel) -> f32 {
 
 pub fn vein_pane_header_h(m: VeinModel) -> f32 {
     let h: f32 = m.theme.pane_header_h
-    if std.f32.is_finite(h) && h >= 0.0 && h <= 48.0 { h } else { PANE_HEADER_H_PT }
+    if std.f32.is_finite(h) && (h == 0.0 || (h >= 18.0 && h <= 48.0)) { h } else { PANE_HEADER_H_PT }
 }
 
 pub fn vein_pane_radius(m: VeinModel) -> f32 {
@@ -298,13 +316,41 @@ pub fn vein_pane_radius(m: VeinModel) -> f32 {
     if std.f32.is_finite(r) && r >= 0.0 && r <= 24.0 { r } else { 10.0 }
 }
 
+/// Height of the top disconnect / config-error banner when visible (0.0 when healthy).
+pub fn vein_status_banner_height(m: VeinModel) -> f32 {
+    if !m.rex.connected || !m.config_error.is_empty() {
+        VEIN_STATUS_BANNER_H_PT
+    } else {
+        0.0
+    }
+}
+
+/// Maps a 0-based keyboard navigation index in the right-click context menu to its `VeinMsg`.
+pub fn vein_ctx_menu_msg_at(idx: u64) -> Option<VeinMsg> {
+    if idx == 0u64 { return .Some(VeinMsg.CtxCopy) }
+    if idx == 1u64 { return .Some(VeinMsg.CtxPaste) }
+    if idx == 2u64 { return .Some(VeinMsg.CtxCopyVisible) }
+    if idx == 3u64 { return .Some(VeinMsg.OpenFind) }
+    if idx == 4u64 { return .Some(VeinMsg.CtxCopyBlockId) }
+    if idx == 5u64 { return .Some(VeinMsg.CtxCopySessionId) }
+    if idx == 6u64 { return .Some(VeinMsg.CtxCopyCwd) }
+    if idx == 7u64 { return .Some(VeinMsg.RehydrateActiveWindow) }
+    if idx == 8u64 { return .Some(VeinMsg.CtxSplitRight) }
+    if idx == 9u64 { return .Some(VeinMsg.CtxSplitDown) }
+    if idx == 10u64 { return .Some(VeinMsg.CtxZoom) }
+    if idx == 11u64 { return .Some(VeinMsg.CtxClose) }
+    .None
+}
+
 /// Exact workspace content rectangle `(x, y, w, h)` inside which rounded pane cards or graphical views render.
 pub fn vein_workspace_origin(m: VeinModel) -> (f32, f32, f32, f32) {
     let sb_w: f32 = vein_sidebar_width(m)
     let gap: f32 = vein_pane_gap(m)
     let top_h: f32 = vein_topbar_height(m)
+    let ban_h: f32 = vein_status_banner_height(m)
     let x: f32 = sb_w + gap
-    let y: f32 = if top_h > 0.0 { top_h } else { gap }
+    let top_chrome: f32 = top_h + ban_h
+    let y: f32 = if top_chrome > 0.0 { top_chrome + (if top_h == 0.0 { gap } else { 0.0 }) } else { gap }
     let w: f32 = if m.win_w > x + gap { m.win_w - x - gap } else { 1.0 }
     let h: f32 = if m.win_h > y + gap { m.win_h - y - gap } else { 1.0 }
     (x, y, w, h)
@@ -470,7 +516,11 @@ priv fn col_a(rgb: u32, a: f32) -> ui.Color { VeinThemeConfig.color_alpha(rgb, a
 priv fn tint(base: u32, accent: u32, pct: u32) -> ui.Color { col(VeinThemeConfig.tint_rgb(base, accent, pct)) }
 
 priv fn card_focus_border(t: VeinThemeConfig) -> ui.Color {
-    tint(t.border_rgb, t.focus_border_rgb, 28u32)
+    tint(t.border_rgb, t.focus_border_rgb, 55u32)
+}
+
+priv fn muted_readable_col(t: VeinThemeConfig) -> ui.Color {
+    tint(t.text_muted_rgb, t.text_dim_rgb, 48u32)
 }
 
 priv fn pill_active_border(t: VeinThemeConfig) -> ui.Color {
@@ -629,7 +679,23 @@ priv fn truncate_str(s: str, max_chars: u64) -> str {
         seen += 1u64
         p += step
     }
-    let prefix: str = std.text.trim_end(out.to_str() catch { _ => "" })
+    let prefix_raw: str = std.text.trim_end(out.to_str() catch { _ => "" })
+    let pb: Vec<u8> = std.bytes.of_str(prefix_raw)
+    let end_i: u64 = pb.len()
+    while end_i > 0u64 && (pb[end_i - 1u64] == '.' || pb[end_i - 1u64] == ' ') {
+        end_i -= 1u64
+    }
+    let prefix: str = if end_i == pb.len() {
+        prefix_raw
+    } else if end_i == 0u64 {
+        prefix_raw
+    } else {
+        let trimmed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end_i)
+        for ti in 0u64..end_i {
+            trimmed.push_byte(pb[ti])
+        }
+        trimmed.to_str() catch { _ => prefix_raw }
+    }
     "${prefix}…"
 }
 
@@ -879,7 +945,8 @@ priv fn window_display_name(rc: RexClient, session_id: str, window_id: str) -> s
     ""
 }
 
-priv fn session_needs_attention(rc: RexClient, active_sid: str) -> bool {
+priv fn session_attention_count(rc: RexClient, active_sid: str) -> u64 {
+    let n: u64 = 0u64
     for i in 0u64..rc.block_meta.len() {
         let bm = rc.block_meta[i]
         if !active_sid.is_empty() && bm.session_id != active_sid {
@@ -887,10 +954,14 @@ priv fn session_needs_attention(rc: RexClient, active_sid: str) -> bool {
         }
         let st: str = bm.agent_state
         if st == "blocked" || st == "error" {
-            return true
+            n += 1u64
         }
     }
-    false
+    n
+}
+
+priv fn session_needs_attention(rc: RexClient, active_sid: str) -> bool {
+    session_attention_count(rc, active_sid) > 0u64
 }
 
 // ---------------------------------------------------------------------------
@@ -928,7 +999,9 @@ priv fn builtin_palette_items() -> Vec<PaletteItem> {
         PaletteItem { id: 40u64, title: "Copy Session ID", category: "Edit", shortcut: "", msg: .CtxCopySessionId },
         PaletteItem { id: 41u64, title: "Copy Working Directory", category: "Edit", shortcut: "", msg: .CtxCopyCwd },
         PaletteItem { id: 38u64, title: "Toggle Copy on Select", category: "Edit", shortcut: "", msg: .ToggleCopyOnSelect },
-        PaletteItem { id: 20u64, title: "Toggle Sidebar / Top Tabs", category: "View", shortcut: "C-S-B", msg: .ToggleSidebar },
+        PaletteItem { id: 42u64, title: "Find in Terminal", category: "Edit", shortcut: "C-S-F", msg: .OpenFind },
+        PaletteItem { id: 43u64, title: "Refresh / Re-hydrate Panes", category: "View", shortcut: "", msg: .RehydrateActiveWindow },
+        PaletteItem { id: 20u64, title: "Toggle Sidebar / Top Tabs", category: "View", shortcut: "C-S-B / C-S-S", msg: .ToggleSidebar },
         PaletteItem { id: 21u64, title: "Toggle Activity / Watch Mode", category: "View", shortcut: "C-S-A", msg: .ToggleWatchMode },
         PaletteItem { id: 22u64, title: "Font Size: Increase", category: "Font", shortcut: "Ctrl+=", msg: .FontIncrease },
         PaletteItem { id: 23u64, title: "Font Size: Decrease", category: "Font", shortcut: "Ctrl+-", msg: .FontDecrease },
@@ -1293,23 +1366,69 @@ priv fn aggregate_window_ghost(rc: RexClient, w: RexWindowView) -> (Vec<u32>, u3
     (buckets, max_spark, any_working, any_blocked, any_done)
 }
 
-priv fn ghost_activity_rgb(any_working: bool, any_blocked: bool, any_done: bool, max_spark: u32, t: VeinThemeConfig) -> u32 {
-    if any_blocked {
-        return 0xF59E0Bu32
-    }
-    if !any_working && any_done && max_spark > 0u32 {
-        return 0x34D399u32
-    }
+priv fn ghost_activity_rgb(_any_working: bool, _any_blocked: bool, _any_done: bool, _max_spark: u32, t: VeinThemeConfig) -> u32 {
+    // Unified Vein signature accent across all liquid activity waveforms (no traffic-light colors).
     t.accent_rgb
 }
 
-/// Whisper-quiet oscilloscope Ghost Activity Waveform rendered behind active sidebar rows.
-/// Draws nothing when completely idle (`!any_working && max_spark == 0`), never intercepts clicks.
+/// Smooth Catmull-Rom cubic spline interpolation over control points `pts` at `u in [0, 1]`.
+priv fn eval_catmull_rom(pts: [f32], u: f32) -> f32 {
+    let n: u64 = pts.len()
+    if n == 0u64 { return 0.0 }
+    if n == 1u64 { return pts[0u64] }
+    let uc: f32 = if u < 0.0 { 0.0 } else if u > 1.0 { 1.0 } else { u }
+    let scaled: f32 = uc * (n - 1u64).to_f32()
+    let raw_i1: u64 = scaled.to_u64()
+    let i1: u64 = if raw_i1 + 1u64 >= n { n - 2u64 } else { raw_i1 }
+    let frac: f32 = scaled - i1.to_f32()
+    let i0: u64 = if i1 > 0u64 { i1 - 1u64 } else { 0u64 }
+    let i2: u64 = i1 + 1u64
+    let i3: u64 = if i1 + 2u64 < n { i1 + 2u64 } else { n - 1u64 }
+    let p0: f32 = pts[i0]
+    let p1: f32 = pts[i1]
+    let p2: f32 = pts[i2]
+    let p3: f32 = pts[i3]
+    let f2: f32 = frac * frac
+    let f3: f32 = f2 * frac
+    let v: f32 = 0.5 * (
+        (2.0 * p1)
+        + (-p0 + p2) * frac
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * f2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * f3
+    )
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+priv fn normalize_spark_ctrl(buckets: [u32], max_spark: u32) -> Vec<f32> {
+    let denom: f32 = if max_spark > 96u32 { max_spark.to_f32() } else { 96.0 }
+    let raw: Vec<f32> = Vec.filled<f32>(24u64, 0.0)
+    if max_spark > 0u32 {
+        let lim: u64 = if buckets.len() < 24u64 { buckets.len() } else { 24u64 }
+        for i in 0u64..lim {
+            let val: u32 = buckets[i]
+            if val > 0u32 {
+                let r: f32 = std.f32.sqrt(val.to_f32() / denom)
+                raw[i] = if r > 1.0 { 1.0 } else { r }
+            }
+        }
+    }
+    let out: Vec<f32> = Vec.filled<f32>(24u64, 0.0)
+    for i in 0u64..24u64 {
+        let pv: f32 = if i > 0u64 { raw[i - 1u64] } else { raw[0u64] }
+        let cv: f32 = raw[i]
+        let nv: f32 = if i + 1u64 < 24u64 { raw[i + 1u64] } else { raw[23u64] }
+        out[i] = 0.20 * pv + 0.60 * cv + 0.20 * nv
+    }
+    out
+}
+
+/// Dual-layer Catmull-Rom Liquid Glass Activity Waveform rendered behind active/blocked sidebar rows.
+/// Draws nothing when completely idle (`!is_active && max_spark == 0`), never intercepts clicks.
 priv fn draw_ghost_activity_bg(
     key: str,
     buckets: [u32],
     max_spark: u32,
-    any_working: bool,
+    is_active: bool,
     rgb: u32,
     w_pt: f32,
     h_pt: f32,
@@ -1317,114 +1436,258 @@ priv fn draw_ghost_activity_bg(
     phase_offset: f32,
     mut v: ui.View<VeinMsg>,
 ) {
-    if !any_working && max_spark == 0u32 {
+    if !is_active && max_spark == 0u32 {
         return
     }
     if w_pt < 28.0 || h_pt < 10.0 {
         return
     }
-    let denom: f32 = if max_spark > 96u32 { max_spark.to_f32() } else { 96.0 }
-    let raw_n: Vec<f32> = Vec.filled<f32>(24u64, 0.0)
-    if max_spark > 0u32 {
-        let lim: u64 = if buckets.len() < 24u64 { buckets.len() } else { 24u64 }
-        for i in 0u64..lim {
-            let val: u32 = buckets[i]
-            if val > 0u32 {
-                let r: f32 = std.f32.sqrt(val.to_f32() / denom)
-                raw_n[i] = if r > 1.0 { 1.0 } else { r }
-            }
+
+    let ctrl: Vec<f32> = normalize_spark_ctrl(buckets, max_spark)
+    let base_y: f32 = h_pt - 0.8
+    let max_amp: f32 = h_pt * 0.64
+    let t_anim: f32 = (ghost_phase.to_f32() * 0.08) + phase_offset
+    let has_real: bool = max_spark > 0u32
+    let span_x: f32 = w_pt - 8.0
+
+    // Sample 60 points for back & front Gouraud liquid fills (59 segs * 2 = 118 <= CTX_TRIS 128)
+    // and 72 points for the 2-pass front specular meniscus (71 * 2 = 142 <= CTX_STROKES 256).
+    let n_fill: u64 = 60u64
+    let n_crest: u64 = 72u64
+    let back_ys: Vec<f32> = Vec.filled<f32>(n_fill, base_y)
+    let front_ys: Vec<f32> = Vec.filled<f32>(n_fill, base_y)
+    let crest_ys: Vec<f32> = Vec.filled<f32>(n_crest, base_y)
+    let crest_amps: Vec<f32> = Vec.filled<f32>(n_crest, 0.0)
+
+    let bt: f32 = t_anim * 0.62 + 1.85
+    for i in 0u64..n_fill {
+        let u: f32 = i.to_f32() / (n_fill - 1u64).to_f32()
+        let sp_f: f32 = eval_catmull_rom(ctrl.view_of(), u)
+        let sp_b: f32 = eval_catmull_rom(ctrl.view_of(), if u > 0.05 { u - 0.05 } else { 0.0 })
+        let env: f32 = if u < 0.08 { u / 0.08 } else { 1.0 }
+
+        // Back parallax tide (slower, softer organic swell)
+        let b_rip: f32 = if is_active {
+            let sw: f32 = 0.5 + 0.5 * std.f32.sin(u * 4.2 - bt * 1.15)
+            let sw2: f32 = 0.5 + 0.5 * std.f32.sin(u * 7.5 + bt * 0.85 + 0.7)
+            0.16 + 0.22 * (0.68 * sw + 0.32 * sw2)
+        } else {
+            0.0
         }
+        let b_amp_raw: f32 = if sp_b * 0.88 > b_rip { sp_b * 0.88 } else { b_rip + sp_b * 0.22 }
+        let b_amp: f32 = (if b_amp_raw > 1.0 { 1.0 } else { b_amp_raw }) * env
+        back_ys[i] = base_y - b_amp * max_amp
+
+        // Front primary liquid tide
+        let f_rip: f32 = if is_active {
+            let r1: f32 = std.f32.sin(u * 3.2 * 3.14159 - t_anim * 1.5)
+            let r2: f32 = 0.45 * std.f32.sin(u * 6.4 * 3.14159 + t_anim * 2.2)
+            let norm_r: f32 = 0.5 + 0.34 * (r1 + r2)
+            0.15 + 0.23 * (if norm_r < 0.0 { 0.0 } else if norm_r > 1.0 { 1.0 } else { norm_r })
+        } else {
+            0.0
+        }
+        let f_amp_raw: f32 = if sp_f > f_rip { sp_f + f_rip * 0.14 } else { f_rip + sp_f * 0.28 }
+        let f_amp: f32 = (if f_amp_raw > 1.0 { 1.0 } else { f_amp_raw }) * env
+        front_ys[i] = base_y - f_amp * max_amp
     }
 
-    let base_y: f32 = h_pt - 1.0
-    let max_amp: f32 = h_pt * 0.62
-    let phase_rad: f32 = (ghost_phase.to_f32() * 0.34) + phase_offset
-    let ys: Vec<f32> = Vec.filled<f32>(24u64, base_y)
-    for i in 0u64..24u64 {
-        let prev_v: f32 = if i > 0u64 { raw_n[i - 1u64] } else { raw_n[0u64] }
-        let cur_v: f32 = raw_n[i]
-        let next_v: f32 = if i + 1u64 < 24u64 { raw_n[i + 1u64] } else { raw_n[23u64] }
-        let sm: f32 = 0.22 * prev_v + 0.56 * cur_v + 0.22 * next_v
-
-        let amp: f32 = if any_working {
-            let xn: f32 = i.to_f32() / 23.0
-            let w1: f32 = 0.5 + 0.5 * std.f32.sin(xn * 5.2 - phase_rad)
-            let w2: f32 = 0.5 + 0.5 * std.f32.sin(xn * 9.8 - phase_rad * 1.45 + 1.1)
-            let breath: f32 = 0.14 + 0.20 * (0.65 * w1 + 0.35 * w2)
-            let combined: f32 = if sm > breath { sm } else { breath + sm * 0.25 }
-            if combined > 1.0 { 1.0 } else { combined }
+    for i in 0u64..n_crest {
+        let u: f32 = i.to_f32() / (n_crest - 1u64).to_f32()
+        let sp_f: f32 = eval_catmull_rom(ctrl.view_of(), u)
+        let env: f32 = if u < 0.08 { u / 0.08 } else { 1.0 }
+        let f_rip: f32 = if is_active {
+            let r1: f32 = std.f32.sin(u * 3.2 * 3.14159 - t_anim * 1.5)
+            let r2: f32 = 0.45 * std.f32.sin(u * 6.4 * 3.14159 + t_anim * 2.2)
+            let norm_r: f32 = 0.5 + 0.34 * (r1 + r2)
+            0.15 + 0.23 * (if norm_r < 0.0 { 0.0 } else if norm_r > 1.0 { 1.0 } else { norm_r })
         } else {
-            sm
+            0.0
         }
-        let env: f32 = if i == 0u64 { 0.35 } else if i == 1u64 { 0.72 } else { 1.0 }
-        ys[i] = base_y - (amp * env * max_amp)
+        let f_amp_raw: f32 = if sp_f > f_rip { sp_f + f_rip * 0.14 } else { f_rip + sp_f * 0.28 }
+        let f_amp: f32 = (if f_amp_raw > 1.0 { 1.0 } else { f_amp_raw }) * env
+        crest_amps[i] = f_amp
+        crest_ys[i] = base_y - f_amp * max_amp
     }
 
     let base_col: ui.Color = col(rgb)
-    let has_real: bool = max_spark > 0u32
-    let fill_lo: f32 = if has_real { 0.03 } else { 0.02 }
-    let fill_hi: f32 = if has_real { 0.14 } else { 0.085 }
-    let crest_lo: f32 = if has_real { 0.04 } else { 0.03 }
-    let crest_hi: f32 = if has_real { 0.30 } else { 0.22 }
-    let span_x: f32 = w_pt - 8.0
+    let spec_rgb: u32 = VeinThemeConfig.tint_rgb(rgb, 0xFFF5F7u32, 42u32)
+    let spec_col: ui.Color = col(spec_rgb)
+    let back_lo: f32 = if has_real { 0.02 } else { 0.015 }
+    let back_hi: f32 = if has_real { 0.09 } else { 0.065 }
+    let front_lo: f32 = if has_real { 0.04 } else { 0.025 }
+    let front_hi: f32 = if has_real { 0.18 } else { 0.115 }
+    let sub_hi: f32 = if has_real { 0.16 } else { 0.11 }
+    let crest_lo: f32 = if has_real { 0.05 } else { 0.035 }
+    let crest_hi: f32 = if has_real { 0.46 } else { 0.36 }
 
-    v.canvas_static(key, ui.Size.new(w_pt, h_pt), |mut c| {
+    // Layer A: Back parallax tide fill + whisper crest
+    v.canvas_static("${key}_b", ui.Size.new(w_pt, h_pt), |mut c| {
         let c_bot: ui.Color = base_col.with_alpha(0.0)
-        for i in 0u64..23u64 {
-            let t0: f32 = i.to_f32() / 23.0
-            let t1: f32 = (i + 1u64).to_f32() / 23.0
-            let e0: f32 = t0 * (0.35 + 0.65 * t0)
-            let e1: f32 = t1 * (0.35 + 0.65 * t1)
+        for i in 0u64..(n_fill - 1u64) {
+            let t0: f32 = i.to_f32() / (n_fill - 1u64).to_f32()
+            let t1: f32 = (i + 1u64).to_f32() / (n_fill - 1u64).to_f32()
+            let e0: f32 = t0 * (0.30 + 0.70 * t0)
+            let e1: f32 = t1 * (0.30 + 0.70 * t1)
             let x0: f32 = 4.0 + t0 * span_x
             let x1: f32 = 4.0 + t1 * span_x
-            let y0: f32 = ys[i]
-            let y1: f32 = ys[i + 1u64]
-            if y0 < base_y - 0.15 || y1 < base_y - 0.15 {
-                let fa0: f32 = fill_lo + (fill_hi - fill_lo) * e0
-                let fa1: f32 = fill_lo + (fill_hi - fill_lo) * e1
+            let y0: f32 = back_ys[i]
+            let y1: f32 = back_ys[i + 1u64]
+            if y0 < base_y - 0.12 || y1 < base_y - 0.12 {
+                let fa0: f32 = back_lo + (back_hi - back_lo) * e0
+                let fa1: f32 = back_lo + (back_hi - back_lo) * e1
                 let p0: ui.canvas.Pt = ui.canvas.Pt.new(x0, y0)
                 let p1: ui.canvas.Pt = ui.canvas.Pt.new(x1, y1)
                 let b0: ui.canvas.Pt = ui.canvas.Pt.new(x0, base_y)
                 let b1: ui.canvas.Pt = ui.canvas.Pt.new(x1, base_y)
                 c.tri(p0, p1, b1, base_col.with_alpha(fa0), base_col.with_alpha(fa1), c_bot, 0u32)
                 c.tri(p0, b1, b0, base_col.with_alpha(fa0), c_bot, c_bot, 0u32)
-                let ca: f32 = crest_lo + (crest_hi - crest_lo) * ((e0 + e1) * 0.5)
-                c.line(p0, p1, ui.canvas.StrokeStyle { width: 1.0, ink: base_col.with_alpha(ca), caps: ui.CAP_ROUND })
+                let bca: f32 = 0.02 + 0.12 * ((e0 + e1) * 0.5)
+                c.line(p0, p1, ui.canvas.StrokeStyle { width: 0.8, ink: base_col.with_alpha(bca), caps: ui.CAP_ROUND })
+            }
+        }
+    })
+    v.decorative()
+
+    // Layer B: Front liquid tide fill + 72-sample 2-pass specular meniscus
+    v.canvas_static("${key}_f", ui.Size.new(w_pt, h_pt), |mut c| {
+        let c_bot: ui.Color = base_col.with_alpha(0.0)
+        for i in 0u64..(n_fill - 1u64) {
+            let t0: f32 = i.to_f32() / (n_fill - 1u64).to_f32()
+            let t1: f32 = (i + 1u64).to_f32() / (n_fill - 1u64).to_f32()
+            let e0: f32 = t0 * (0.30 + 0.70 * t0)
+            let e1: f32 = t1 * (0.30 + 0.70 * t1)
+            let x0: f32 = 4.0 + t0 * span_x
+            let x1: f32 = 4.0 + t1 * span_x
+            let y0: f32 = front_ys[i]
+            let y1: f32 = front_ys[i + 1u64]
+            if y0 < base_y - 0.12 || y1 < base_y - 0.12 {
+                let fa0: f32 = front_lo + (front_hi - front_lo) * e0
+                let fa1: f32 = front_lo + (front_hi - front_lo) * e1
+                let p0: ui.canvas.Pt = ui.canvas.Pt.new(x0, y0)
+                let p1: ui.canvas.Pt = ui.canvas.Pt.new(x1, y1)
+                let b0: ui.canvas.Pt = ui.canvas.Pt.new(x0, base_y)
+                let b1: ui.canvas.Pt = ui.canvas.Pt.new(x1, base_y)
+                c.tri(p0, p1, b1, base_col.with_alpha(fa0), base_col.with_alpha(fa1), c_bot, 0u32)
+                c.tri(p0, b1, b0, base_col.with_alpha(fa0), c_bot, c_bot, 0u32)
+            }
+        }
+        // Pass 1: 2.5pt subsurface liquid glow right below the surface
+        // Pass 2: 1.0pt bright specular surface-tension highlight crest
+        for i in 0u64..(n_crest - 1u64) {
+            let t0: f32 = i.to_f32() / (n_crest - 1u64).to_f32()
+            let t1: f32 = (i + 1u64).to_f32() / (n_crest - 1u64).to_f32()
+            let em: f32 = ((t0 + t1) * 0.5)
+            let ease: f32 = em * (0.30 + 0.70 * em)
+            let x0: f32 = 4.0 + t0 * span_x
+            let x1: f32 = 4.0 + t1 * span_x
+            let y0: f32 = crest_ys[i]
+            let y1: f32 = crest_ys[i + 1u64]
+            if y0 < base_y - 0.12 || y1 < base_y - 0.12 {
+                let p0_sub: ui.canvas.Pt = ui.canvas.Pt.new(x0, y0 + 0.9)
+                let p1_sub: ui.canvas.Pt = ui.canvas.Pt.new(x1, y1 + 0.9)
+                c.line(p0_sub, p1_sub, ui.canvas.StrokeStyle {
+                    width: 2.5, ink: base_col.with_alpha(0.025 + sub_hi * ease), caps: ui.CAP_ROUND,
+                })
+                let peak: f32 = (crest_amps[i] + crest_amps[i + 1u64]) * 0.5
+                let ca: f32 = crest_lo + (crest_hi - crest_lo) * ease * (0.72 + 0.28 * peak)
+                let ink_c: ui.Color = if peak > 0.35 { spec_col.with_alpha(ca) } else { base_col.with_alpha(ca) }
+                c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), ui.canvas.StrokeStyle {
+                    width: 1.0, ink: ink_c, caps: ui.CAP_ROUND,
+                })
             }
         }
     })
     v.decorative()
 }
 
-/// GPU 24-bucket PTY throughput sparkline (`rx_spark`), zero CPU overhead.
-priv fn draw_sparkline(key: str, buckets: [u32], w_pt: f32, h_pt: f32, ink: ui.Color, base_ink: ui.Color, mut v: ui.View<VeinMsg>) {
-    let max_v: u32 = 1u32
+/// Smooth miniature Catmull-Rom Liquid Activity Sparkline + Specular Meniscus for Mission Control cards.
+priv fn draw_mission_sparkline(
+    key: str,
+    buckets: [u32],
+    w_pt: f32,
+    h_pt: f32,
+    rgb: u32,
+    base_ink: ui.Color,
+    is_active: bool,
+    ghost_phase: u64,
+    phase_offset: f32,
+    mut v: ui.View<VeinMsg>,
+) {
+    let max_spark: u32 = 0u32
     for i in 0u64..buckets.len() {
-        if buckets[i] > max_v {
-            max_v = buckets[i]
+        if buckets[i] > max_spark {
+            max_spark = buckets[i]
         }
     }
-    let n: u64 = if buckets.len() > 0u64 { buckets.len() } else { 24u64 }
-    let base_st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: 0.85, ink: base_ink, caps: ui.CAP_ROUND }
-    let bar_w: f32 = if n > 1u64 { (w_pt - 4.0) / n.to_f32() * 0.62 } else { 2.0 }
-    let eff_w: f32 = if bar_w >= 1.2 { if bar_w <= 3.5 { bar_w } else { 3.5 } } else { 1.2 }
-    let bar_st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: eff_w, ink, caps: ui.CAP_ROUND }
-    let idle_st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: eff_w, ink: base_ink, caps: ui.CAP_ROUND }
+    let base_y: f32 = h_pt - 1.2
+    let base_st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: 0.85, ink: base_ink.with_alpha(0.65), caps: ui.CAP_ROUND }
+    if !is_active && max_spark == 0u32 {
+        v.canvas_static(key, ui.Size.new(w_pt, h_pt), |mut c| {
+            c.line(ui.canvas.Pt.new(1.5, base_y), ui.canvas.Pt.new(w_pt - 1.5, base_y), base_st)
+        })
+        v.decorative()
+        return
+    }
+
+    let ctrl: Vec<f32> = normalize_spark_ctrl(buckets, max_spark)
+    let n_pts: u64 = 48u64
+    let ys: Vec<f32> = Vec.filled<f32>(n_pts, base_y)
+    let amps: Vec<f32> = Vec.filled<f32>(n_pts, 0.0)
+    let max_amp: f32 = if h_pt > 5.0 { h_pt - 3.2 } else { 2.0 }
+    let t_anim: f32 = (ghost_phase.to_f32() * 0.08) + phase_offset
+    let span_x: f32 = if w_pt > 5.0 { w_pt - 4.0 } else { 2.0 }
+
+    for i in 0u64..n_pts {
+        let u: f32 = i.to_f32() / (n_pts - 1u64).to_f32()
+        let sp: f32 = eval_catmull_rom(ctrl.view_of(), u)
+        let rip: f32 = if is_active {
+            let r1: f32 = std.f32.sin(u * 3.2 * 3.14159 - t_anim * 1.5)
+            let r2: f32 = 0.45 * std.f32.sin(u * 6.4 * 3.14159 + t_anim * 2.2)
+            let nr: f32 = 0.5 + 0.34 * (r1 + r2)
+            0.14 + 0.24 * (if nr < 0.0 { 0.0 } else if nr > 1.0 { 1.0 } else { nr })
+        } else {
+            0.0
+        }
+        let a_raw: f32 = if sp > rip { sp + rip * 0.12 } else { rip + sp * 0.25 }
+        let env: f32 = if u < 0.08 { u / 0.08 } else { 1.0 }
+        let a: f32 = (if a_raw > 1.0 { 1.0 } else { a_raw }) * env
+        amps[i] = a
+        ys[i] = base_y - a * max_amp
+    }
+
+    let base_col: ui.Color = col(rgb)
+    let spec_col: ui.Color = col(VeinThemeConfig.tint_rgb(rgb, 0xFFF5F7u32, 42u32))
 
     v.canvas_static(key, ui.Size.new(w_pt, h_pt), |mut c| {
-        let by: f32 = h_pt - 1.5
-        c.line(ui.canvas.Pt.new(1.0, by), ui.canvas.Pt.new(w_pt - 1.0, by), base_st)
-        let usable_h: f32 = if h_pt > 4.0 { h_pt - 3.5 } else { 2.0 }
-        let step_x: f32 = if n > 1u64 { (w_pt - 4.0) / (n - 1u64).to_f32() } else { 1.0 }
-        for i in 0u64..buckets.len() {
-            let x: f32 = 2.0 + i.to_f32() * step_x
-            let val: u32 = buckets[i]
-            if val > 0u32 {
-                let frac: f32 = val.to_f32() / max_v.to_f32()
-                let bh: f32 = 2.0 + frac * (usable_h - 2.0)
-                c.line(ui.canvas.Pt.new(x, by - 0.5), ui.canvas.Pt.new(x, by - bh), bar_st)
-            } else {
-                c.line(ui.canvas.Pt.new(x, by - 0.5), ui.canvas.Pt.new(x, by - 1.4), idle_st)
+        c.line(ui.canvas.Pt.new(1.5, base_y), ui.canvas.Pt.new(w_pt - 1.5, base_y), base_st)
+        let c_bot: ui.Color = base_col.with_alpha(0.0)
+        for i in 0u64..(n_pts - 1u64) {
+            let t0: f32 = i.to_f32() / (n_pts - 1u64).to_f32()
+            let t1: f32 = (i + 1u64).to_f32() / (n_pts - 1u64).to_f32()
+            let e0: f32 = t0 * (0.28 + 0.72 * t0)
+            let e1: f32 = t1 * (0.28 + 0.72 * t1)
+            let x0: f32 = 2.0 + t0 * span_x
+            let x1: f32 = 2.0 + t1 * span_x
+            let y0: f32 = ys[i]
+            let y1: f32 = ys[i + 1u64]
+            if y0 < base_y - 0.12 || y1 < base_y - 0.12 {
+                let fa0: f32 = 0.04 + 0.18 * e0
+                let fa1: f32 = 0.04 + 0.18 * e1
+                let p0: ui.canvas.Pt = ui.canvas.Pt.new(x0, y0)
+                let p1: ui.canvas.Pt = ui.canvas.Pt.new(x1, y1)
+                let b0: ui.canvas.Pt = ui.canvas.Pt.new(x0, base_y)
+                let b1: ui.canvas.Pt = ui.canvas.Pt.new(x1, base_y)
+                c.tri(p0, p1, b1, base_col.with_alpha(fa0), base_col.with_alpha(fa1), c_bot, 0u32)
+                c.tri(p0, b1, b0, base_col.with_alpha(fa0), c_bot, c_bot, 0u32)
+                let em: f32 = (e0 + e1) * 0.5
+                c.line(ui.canvas.Pt.new(x0, y0 + 0.8), ui.canvas.Pt.new(x1, y1 + 0.8), ui.canvas.StrokeStyle {
+                    width: 2.2, ink: base_col.with_alpha(0.03 + 0.15 * em), caps: ui.CAP_ROUND,
+                })
+                let peak: f32 = (amps[i] + amps[i + 1u64]) * 0.5
+                let ca: f32 = 0.10 + 0.42 * em * (0.72 + 0.28 * peak)
+                let ink_c: ui.Color = if peak > 0.35 { spec_col.with_alpha(ca) } else { base_col.with_alpha(ca) }
+                c.line(p0, p1, ui.canvas.StrokeStyle { width: 1.0, ink: ink_c, caps: ui.CAP_ROUND })
             }
         }
     })
@@ -1582,14 +1845,38 @@ priv fn draw_session_mode_switcher(
     let off_st: ui.StyleId = v.style(ui.Style {
         bg: .Some(ui.Color.clear()),
         hover_bg: .Some(col(t.surface_rgb)),
-        color: .Some(if is_active_session { col(t.text_muted_rgb) } else { col_a(t.text_muted_rgb, 0.80) }),
+        color: .Some(if is_active_session { muted_readable_col(t) } else { muted_readable_col(t).with_alpha(0.82) }),
         hover_color: .Some(col(t.text_dim_rgb)),
         radius: 5.0,
         pad: ui.Insets { left: 5.0, top: 3.0, right: 5.0, bottom: 3.0, specified: true },
         font: ui.Font.aligned(10.0, ui.FACE_REGULAR, .Center),
         text_trim: .Cap,
     })
+    let att_on_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(col(t.surface_hover_rgb)),
+        color: .Some(col(0xFBBF24u32)),
+        radius: 5.0,
+        pad: ui.Insets { left: 5.0, top: 3.0, right: 5.0, bottom: 3.0, specified: true },
+        font: ui.Font.aligned(10.0, ui.FACE_SEMIBOLD, .Center),
+        text_trim: .Cap,
+    })
+    let att_off_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(col_a(0x332410u32, 0.55)),
+        hover_bg: .Some(col(0x332410u32)),
+        color: .Some(col(0xFBBF24u32)),
+        radius: 5.0,
+        pad: ui.Insets { left: 5.0, top: 3.0, right: 5.0, bottom: 3.0, specified: true },
+        font: ui.Font.aligned(10.0, ui.FACE_SEMIBOLD, .Center),
+        text_trim: .Cap,
+    })
     let mission_lbl: str = if has_att { "Mission !" } else { "Mission" }
+    let miss_st: ui.StyleId = if is_active_session && (m.workspace_mode is .Mission) {
+        if has_att { att_on_st } else { on_st }
+    } else if has_att {
+        att_off_st
+    } else {
+        off_st
+    }
 
     v.row("mode_seg_${si}", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: wrap_st }) { mut v =>
         v.button_box(
@@ -1605,7 +1892,7 @@ priv fn draw_session_mode_switcher(
             mission_lbl,
             .Fill,
             .Hug,
-            if is_active_session && (m.workspace_mode is .Mission) { on_st } else { off_st },
+            miss_st,
             VeinMsg.SetSessionWorkspaceMode(si, .Mission),
         )
         v.button_box(
@@ -1642,11 +1929,20 @@ priv fn draw_mode_switcher(m: VeinModel, compact: bool, mut v: ui.View<VeinMsg>)
     let off_st: ui.StyleId = v.style(ui.Style {
         bg: .Some(ui.Color.clear()),
         hover_bg: .Some(col(t.surface_rgb)),
-        color: .Some(col(t.text_muted_rgb)),
+        color: .Some(muted_readable_col(t)),
         hover_color: .Some(col(t.text_dim_rgb)),
         radius: 5.5,
         pad: ui.Insets { left: if compact { 7.0 } else { 6.0 }, top: 3.5, right: if compact { 7.0 } else { 6.0 }, bottom: 3.5, specified: true },
         font: ui.Font.aligned(10.5, ui.FACE_REGULAR, .Center),
+        text_trim: .Cap,
+    })
+    let att_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(if m.workspace_mode is .Mission { col(t.surface_hover_rgb) } else { col_a(0x332410u32, 0.55) }),
+        hover_bg: .Some(col(0x332410u32)),
+        color: .Some(col(0xFBBF24u32)),
+        radius: 5.5,
+        pad: ui.Insets { left: if compact { 7.0 } else { 6.0 }, top: 3.5, right: if compact { 7.0 } else { 6.0 }, bottom: 3.5, specified: true },
+        font: ui.Font.aligned(10.5, ui.FACE_SEMIBOLD, .Center),
         text_trim: .Cap,
     })
     let item_w: ui.Sizing = if compact { .Hug } else { .Fill }
@@ -1666,7 +1962,7 @@ priv fn draw_mode_switcher(m: VeinModel, compact: bool, mut v: ui.View<VeinMsg>)
             mission_lbl,
             item_w,
             .Hug,
-            if m.workspace_mode is .Mission { on_st } else { off_st },
+            if has_att { att_st } else if m.workspace_mode is .Mission { on_st } else { off_st },
             VeinMsg.SetWorkspaceMode(.Mission),
         )
         v.button_box(
@@ -1692,11 +1988,6 @@ priv fn draw_sidebar_header(m: VeinModel, mut v: ui.View<VeinMsg>) {
         pressed_bg: .Some(col(t.surface_rgb)),
         radius: 6.0,
     })
-    let watch_active_st: ui.StyleId = v.style(ui.Style {
-        bg: .Some(col(t.text_rgb)),
-        hover_bg: .Some(col(t.text_rgb).with_alpha(0.90)),
-        radius: 13.0,
-    })
     let icon_ink: ui.Color = col(t.text_dim_rgb)
 
     v.row("sb_hdr", ui.Box {
@@ -1719,37 +2010,12 @@ priv fn draw_sidebar_header(m: VeinModel, mut v: ui.View<VeinMsg>) {
             v.text("sb_name", "vein", word_st)
         }
 
-        v.row("sb_tools", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
-            let w_st: ui.StyleId = if m.watch_mode { watch_active_st } else { icon_btn_st }
-            let w_ink: ui.Color = if m.watch_mode { col(t.bg_rgb) } else { icon_ink }
-            v.row("btn_watch", ui.Box {
-                w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: w_st,
-            }) { mut v =>
-                draw_icon_eye(w_ink, mut v)
-            }
-            v.on_click(VeinMsg.ToggleWatchMode)
-
-            v.row("btn_cmd", ui.Box {
-                w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: icon_btn_st,
-            }) { mut v =>
-                draw_icon_search(icon_ink, mut v)
-            }
-            v.on_click(VeinMsg.OpenPalette)
-
-            v.row("btn_new", ui.Box {
-                w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: icon_btn_st,
-            }) { mut v =>
-                draw_icon_plus(icon_ink, 12.0, mut v)
-            }
-            v.on_click(VeinMsg.NewShellSession)
-
-            v.row("btn_hide_sb", ui.Box {
-                w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: icon_btn_st,
-            }) { mut v =>
-                draw_icon_sidebar(icon_ink, mut v)
-            }
-            v.on_click(VeinMsg.ToggleSidebar)
+        v.row("btn_hide_sb", ui.Box {
+            w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: icon_btn_st,
+        }) { mut v =>
+            draw_icon_sidebar(icon_ink, mut v)
         }
+        v.on_click(VeinMsg.ToggleSidebar)
     }
 }
 
@@ -1790,7 +2056,7 @@ priv fn draw_sidebar_window_row(
     let pane_count: u64 = w.blocks.len()
     let primary_text: str = if is_blocked && !blocked_msg.is_empty() { blocked_msg } else { raw_title }
 
-    let right_px: f32 = (if pane_count > 1u64 { 18.0 } else { 0.0 }) + (if show_status_dot { 22.0 } else { 0.0 })
+    let right_px: f32 = 18.0 + (if pane_count > 1u64 { 18.0 } else { 0.0 }) + (if show_status_dot { 22.0 } else { 0.0 })
     let usable_px: f32 = sb_w - 64.0 - right_px
     let total_budget: u64 = if usable_px > 60.0 { (usable_px / 6.8).to_u64() } else { 10u64 }
     let short_dir: str = if !is_blocked && !pwd_raw.is_empty() && total_budget >= 18u64 {
@@ -1844,30 +2110,36 @@ priv fn draw_sidebar_window_row(
         text_trim: .Cap,
     })
     let cwd_st: ui.StyleId = v.style(ui.Style {
-        color: .Some(col(t.text_muted_rgb)),
+        color: .Some(muted_readable_col(t)),
         font: ui.Font.sized(11.0, ui.FACE_REGULAR),
         text_trim: .Cap,
     })
     let cnt_st: ui.StyleId = v.style(ui.Style {
         bg: .Some(col(t.surface_hover_rgb)),
-        color: .Some(col(t.text_muted_rgb)),
+        color: .Some(muted_readable_col(t)),
         radius: 4.0,
         pad: ui.Insets { left: 4.0, top: 1.0, right: 4.0, bottom: 1.0, specified: true },
         font: ui.Font.sized(9.5, ui.FACE_MEDIUM),
         text_trim: .Cap,
     })
+    let wdel_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(accent_soft_hover(t)),
+        radius: 4.0,
+    })
 
     let w_row_w: f32 = if sb_w > 32.0 { sb_w - 16.0 } else { 120.0 }
-    let w_ghost_rgb: u32 = ghost_activity_rgb(w_working, w_blocked || is_blocked, w_done, w_max_spark, t)
+    let w_ghost_active: bool = w_working
+    let w_ghost_rgb: u32 = ghost_activity_rgb(w_working, false, w_done, w_max_spark, t)
     v.stack("wrow_${si}_${wi}", ui.Box {
         w: .Fill, h: .Fixed { pt: 33.0 }, style: row_st,
     }) { mut v =>
-        if w_working || w_max_spark > 0u32 {
+        if w_ghost_active || w_max_spark > 0u32 {
             draw_ghost_activity_bg(
                 "wg_${si}_${wi}",
                 w_buckets.view_of(),
                 w_max_spark,
-                w_working,
+                w_ghost_active,
                 w_ghost_rgb,
                 w_row_w,
                 33.0,
@@ -1877,31 +2149,43 @@ priv fn draw_sidebar_window_row(
             )
         }
         v.row("fg", ui.Box {
-            w: .Fill, h: .Fill, gap: 7.0, align: .Center, justify: .SpaceBetween,
-            pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0, specified: true },
+            w: .Fill, h: .Fill, gap: 4.0, align: .Center, justify: .SpaceBetween,
+            pad: ui.Insets { left: 8.0, top: 0.0, right: 5.0, bottom: 0.0, specified: true },
         }) { mut v =>
-            v.row("l", ui.Box {
-                w: .Fill, h: .Fill, gap: 7.0, align: .Center, style: v.style(ui.Style { clip_children: true }),
+            v.row("wbody", ui.Box {
+                w: .Fill, h: .Fill, gap: 6.0, align: .Center, justify: .SpaceBetween,
+                style: v.style(ui.Style { clip_children: true }),
             }) { mut v =>
-                draw_program_badge(badge, 18.0, mut v)
-                v.text("ttl", display_title, title_st)
-                if !short_dir.is_empty() {
-                    v.text("cwd", short_dir, cwd_st)
-                }
-            }
-            if (pane_count > 1u64) || show_status_dot {
-                v.row("r", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
-                    if pane_count > 1u64 {
-                        v.text("pcnt", "${pane_count}", cnt_st)
-                    }
-                    if show_status_dot {
-                        draw_status_indicator(state, prog, any_bell, t, mut v)
+                v.row("l", ui.Box {
+                    w: .Fill, h: .Fill, gap: 7.0, align: .Center, style: v.style(ui.Style { clip_children: true }),
+                }) { mut v =>
+                    draw_program_badge(badge, 18.0, mut v)
+                    v.text("ttl", display_title, title_st)
+                    if !short_dir.is_empty() {
+                        v.text("cwd", short_dir, cwd_st)
                     }
                 }
+                if (pane_count > 1u64) || show_status_dot {
+                    v.row("r", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                        if pane_count > 1u64 {
+                            v.text("pcnt", "${pane_count}", cnt_st)
+                        }
+                        if show_status_dot {
+                            draw_status_indicator(state, prog, any_bell, t, mut v)
+                        }
+                    }
+                }
             }
+            v.on_click(VeinMsg.SelectSessionWindow(si, wi))
+
+            v.row("wdel", ui.Box {
+                w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center, style: wdel_st,
+            }) { mut v =>
+                draw_icon_close(col(t.text_muted_rgb).with_alpha(0.70), 8.5, mut v)
+            }
+            v.on_click(VeinMsg.CloseSessionWindow(si, wi))
         }
     }
-    v.on_click(VeinMsg.SelectSessionWindow(si, wi))
 }
 
 priv fn draw_sidebar_sessions_tree(m: VeinModel, sb_w: f32, mut v: ui.View<VeinMsg>) {
@@ -1959,8 +2243,10 @@ priv fn draw_sidebar_sessions_tree(m: VeinModel, sb_w: f32, mut v: ui.View<VeinM
             let is_act_s: bool = s.session_id == active_sid
             let is_collapsed: bool = vein_is_session_collapsed(m, s.session_id)
             let s_label: str = if s.label.is_empty() { s.session_id.clone() } else { s.label.clone() }
-            let s_short: str = truncate_str(s_label, 15u64)
+            let s_att_cnt: u64 = session_attention_count(m.rex, s.session_id)
+            let s_short: str = truncate_str(s_label, if is_collapsed && s_att_cnt > 0u64 { 12u64 } else { 15u64 })
             let (s_buckets, s_max_spark, s_working, s_blocked, s_done) = aggregate_session_ghost(m.rex, s.session_id)
+            let s_ghost_active: bool = s_working
             let s_ghost_rgb: u32 = ghost_activity_rgb(s_working, s_blocked, s_done, s_max_spark, t)
             let s_hdr_w: f32 = if sb_w > 32.0 { sb_w - 16.0 } else { 120.0 }
 
@@ -1969,7 +2255,7 @@ priv fn draw_sidebar_sessions_tree(m: VeinModel, sb_w: f32, mut v: ui.View<VeinM
                 pad: ui.Insets { left: 0.0, top: if si == 0u64 { 2.0 } else { 8.0 }, right: 0.0, bottom: 2.0, specified: true },
             }) { mut v =>
                 let sh_txt_st: ui.StyleId = v.style(ui.Style {
-                    color: .Some(if is_act_s { col(t.text_dim_rgb) } else { col(t.text_muted_rgb) }),
+                    color: .Some(if is_act_s { col(t.text_dim_rgb) } else { muted_readable_col(t) }),
                     font: ui.Font.sized(11.0, ui.FACE_MEDIUM),
                     text_trim: .Cap,
                 })
@@ -1984,15 +2270,25 @@ priv fn draw_sidebar_sessions_tree(m: VeinModel, sb_w: f32, mut v: ui.View<VeinM
                     radius: 6.0,
                     clip_children: true,
                 })
+                let att_pill_st: ui.StyleId = v.style(ui.Style {
+                    bg: .Some(col(0x332410u32)),
+                    border: .Some(col_a(0xF59E0Bu32, 0.55)),
+                    border_w: 0.75,
+                    color: .Some(col(0xFBBF24u32)),
+                    radius: 4.0,
+                    pad: ui.Insets { left: 4.0, top: 1.0, right: 4.0, bottom: 1.0, specified: true },
+                    font: ui.Font.sized(9.0, ui.FACE_BOLD),
+                    text_trim: .Cap,
+                })
                 v.stack("shdr_bg_${si}", ui.Box {
                     w: .Fill, h: .Fixed { pt: 26.0 }, style: sh_wrap_st,
                 }) { mut v =>
-                    if s_working || s_max_spark > 0u32 {
+                    if s_ghost_active || s_max_spark > 0u32 {
                         draw_ghost_activity_bg(
                             "sg_${si}",
                             s_buckets.view_of(),
                             s_max_spark,
-                            s_working,
+                            s_ghost_active,
                             s_ghost_rgb,
                             s_hdr_w,
                             26.0,
@@ -2013,8 +2309,11 @@ priv fn draw_sidebar_sessions_tree(m: VeinModel, sb_w: f32, mut v: ui.View<VeinM
                             }
                             v.on_click(VeinMsg.ToggleSessionCollapse(si))
 
-                            v.row("sh_l", ui.Box { w: .Fill, h: .Hug, align: .Center, style: sh_click_st }) { mut v =>
+                            v.row("sh_l", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center, style: sh_click_st }) { mut v =>
                                 v.text("sname", s_short, sh_txt_st)
+                                if is_collapsed && s_att_cnt > 0u64 {
+                                    v.text("satt", "!${s_att_cnt}", att_pill_st)
+                                }
                             }
                             v.on_click(VeinMsg.SelectSession(si))
                         }
@@ -2777,8 +3076,8 @@ priv fn draw_pane_header(
     let badge: ProgramBadge = infer_program_badge(app_name, win_v.label, fallback_lbl, raw_title)
 
     let has_exit_pill: bool = exit_opt is .Some(_)
-    let has_port_pill: bool = !ports.is_empty() && !has_exit_pill
-    let extra_pill_px: f32 = if has_exit_pill { 64.0 } else if has_port_pill { 48.0 } else { 0.0 }
+    let has_port_pill: bool = !ports.is_empty()
+    let extra_pill_px: f32 = (if has_exit_pill { 60.0 } else { 0.0 }) + (if has_port_pill { 56.0 } else { 0.0 })
     let left_avail: f32 = if card_w > 140.0 + extra_pill_px { card_w - 134.0 - extra_pill_px } else { 40.0 }
     let show_cwd: bool = !pwd_raw.is_empty() && left_avail >= 160.0
     let show_status_pill: bool = (state == "working" || state == "blocked" || state == "error") && left_avail >= 120.0
@@ -2806,7 +3105,7 @@ priv fn draw_pane_header(
         text_trim: .Cap,
     })
     let cwd_st: ui.StyleId = v.style(ui.Style {
-        color: .Some(col(t.text_muted_rgb)),
+        color: .Some(muted_readable_col(t)),
         font: ui.Font.sized(11.5, ui.FACE_REGULAR),
         text_trim: .Cap,
     })
@@ -2819,7 +3118,7 @@ priv fn draw_pane_header(
     let close_btn_st: ui.StyleId = v.style(ui.Style {
         bg: .Some(ui.Color.clear()), hover_bg: .Some(accent_soft_hover(t)), radius: 5.0,
     })
-    let ctrl_ink: ui.Color = if is_focused_pane { col(t.text_dim_rgb) } else { col(t.text_muted_rgb) }
+    let ctrl_ink: ui.Color = if is_focused_pane { col(t.text_dim_rgb) } else { muted_readable_col(t) }
 
     v.row("phdr", ui.Box {
         w: .Fill, h: .Fixed { pt: hdr_h }, gap: 6.0, align: .Center, justify: .SpaceBetween,
@@ -2839,16 +3138,26 @@ priv fn draw_pane_header(
                     draw_status_indicator("working", prog, false, t, mut v)
                 } else if state == "blocked" {
                     let b_st: ui.StyleId = v.style(ui.Style {
-                        bg: .Some(col(0x2B2112u32)), color: .Some(col(0xF5B942u32)), radius: 4.0,
+                        bg: .Some(col(0x2B2112u32)),
+                        border: .Some(col_a(0xF59E0Bu32, 0.45)),
+                        border_w: 0.75,
+                        color: .Some(col(0xF5B942u32)),
+                        radius: 5.0,
                         pad: ui.Insets { left: 5.0, top: 2.0, right: 5.0, bottom: 2.0, specified: true },
-                        font: ui.Font.sized(9.5, ui.FACE_SEMIBOLD), text_trim: .Cap,
+                        font: ui.Font.sized(9.5, ui.FACE_SEMIBOLD),
+                        text_trim: .Cap,
                     })
                     v.text("ph_sb", "input", b_st)
                 } else if state == "error" {
                     let e_st: ui.StyleId = v.style(ui.Style {
-                        bg: .Some(col(0x2B141Au32)), color: .Some(col(0xF07188u32)), radius: 4.0,
+                        bg: .Some(col(0x2B141Au32)),
+                        border: .Some(col(0x4A222Eu32)),
+                        border_w: 0.75,
+                        color: .Some(col(0xF07188u32)),
+                        radius: 5.0,
                         pad: ui.Insets { left: 5.0, top: 2.0, right: 5.0, bottom: 2.0, specified: true },
-                        font: ui.Font.sized(9.5, ui.FACE_SEMIBOLD), text_trim: .Cap,
+                        font: ui.Font.sized(9.5, ui.FACE_SEMIBOLD),
+                        text_trim: .Cap,
                     })
                     v.text("ph_se", "error", e_st)
                 }
@@ -2859,6 +3168,24 @@ priv fn draw_pane_header(
         }
 
         v.row("ph_r", ui.Box { w: .Hug, h: .Fill, gap: 3.0, align: .Center }) { mut v =>
+            if !ports.is_empty() && card_w >= 210.0 {
+                let pt_st: ui.StyleId = v.style(ui.Style {
+                    bg: .Some(col(0x172436u32)),
+                    border: .Some(col(0x243B56u32)),
+                    border_w: 0.75,
+                    color: .Some(col(0x60A5FAu32)),
+                    radius: 5.0,
+                    pad: ui.Insets { left: 5.0, top: 2.0, right: 5.0, bottom: 2.0, specified: true },
+                    font: ui.Font.sized(9.5, ui.FACE_MONO),
+                    text_trim: .Cap,
+                })
+                let port_lbl: str = if ports.len() > 1u64 {
+                    ":${ports[0u64]} +${ports.len() - 1u64}"
+                } else {
+                    ":${ports[0u64]}"
+                }
+                v.text("ph_port", port_lbl, pt_st)
+            }
             if exit_opt is .Some(code) && card_w >= 210.0 {
                 let is_ok: bool = code == 0i32
                 let ex_st: ui.StyleId = v.style(ui.Style {
@@ -2873,18 +3200,6 @@ priv fn draw_pane_header(
                 })
                 let ex_lbl: str = if is_ok { "Exited" } else { "Exit ${code}" }
                 v.text("ph_exit", ex_lbl, ex_st)
-            } else if !ports.is_empty() && card_w >= 210.0 {
-                let pt_st: ui.StyleId = v.style(ui.Style {
-                    bg: .Some(col(0x172436u32)),
-                    border: .Some(col(0x243B56u32)),
-                    border_w: 0.75,
-                    color: .Some(col(0x60A5FAu32)),
-                    radius: 5.0,
-                    pad: ui.Insets { left: 5.0, top: 2.0, right: 5.0, bottom: 2.0, specified: true },
-                    font: ui.Font.sized(9.5, ui.FACE_MONO),
-                    text_trim: .Cap,
-                })
-                v.text("ph_port", ":${ports[0u64]}", pt_st)
             }
 
             if bi_opt is .Some(bi) {
@@ -3093,6 +3408,7 @@ priv fn draw_mission_worker_card(
     meta_idx: u64,
     is_coordinator: bool,
     is_selected: bool,
+    is_kb_focused: bool,
     card_w_hint: f32,
     mut v: ui.View<VeinMsg>,
 ) {
@@ -3102,14 +3418,14 @@ priv fn draw_mission_worker_card(
     let win_lbl: str = window_display_name(m.rex, bm.session_id, bm.window_id)
     let raw_title: str = m.rex.block_display_title(bm.block_id, bm.label)
     let badge: ProgramBadge = infer_program_badge(bm.app_name, win_lbl, bm.label, raw_title)
-    let short_dir: str = shorten_cwd(bm.pwd, m.home_dir, 26u64)
+    let short_dir: str = shorten_cwd(bm.pwd, m.home_dir, 30u64)
     let elapsed: str = format_elapsed(bm.agent_updated_at, m.now_epoch_secs)
-    let spark_ink: ui.Color = state_semantic_color(bm.agent_state, t)
     let spark_base: ui.Color = col(t.border_rgb)
-    let empty_spark: Vec<u32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let empty_spark: Vec<u32> = Vec.filled<u32>(24u64, 0u32)
+    let is_working: bool = bm.agent_state == "working"
 
-    let max_t: u64 = if card_w_hint > 240.0 { ((card_w_hint - 130.0) / 6.8).to_u64() } else { 18u64 }
-    let title_disp: str = truncate_str(raw_title, if max_t >= 12u64 { max_t } else { 12u64 })
+    let max_t: u64 = if card_w_hint > 240.0 { ((card_w_hint - 135.0) / 6.7).to_u64() } else { 18u64 }
+    let title_disp: str = truncate_str(raw_title, if max_t >= 14u64 { max_t } else { 14u64 })
     let note_txt: str = if !bm.agent_msg.is_empty() {
         bm.agent_msg.clone()
     } else {
@@ -3117,8 +3433,8 @@ priv fn draw_mission_worker_card(
     }
     let card_h: f32 = mission_card_height(is_coordinator, !note_txt.is_empty())
 
-    let bdr_col: ui.Color = if is_selected {
-        tint(t.border_rgb, t.accent_rgb, 55u32)
+    let bdr_col: ui.Color = if is_selected || is_kb_focused {
+        tint(t.border_rgb, t.accent_rgb, 62u32)
     } else if bm.agent_state == "blocked" {
         col_a(0xF59E0Bu32, 0.55)
     } else if is_coordinator {
@@ -3127,10 +3443,10 @@ priv fn draw_mission_worker_card(
         col(t.border_rgb)
     }
     let card_st: ui.StyleId = v.style(ui.Style {
-        bg: .Some(col(t.card_rgb)),
+        bg: .Some(if is_kb_focused && !is_selected { col(VeinThemeConfig.tint_rgb(t.card_rgb, t.surface_rgb, 30u32)) } else { col(t.card_rgb) }),
         hover_bg: .Some(col(VeinThemeConfig.tint_rgb(t.card_rgb, t.surface_rgb, 45u32))),
         border: .Some(bdr_col),
-        border_w: if is_selected || is_coordinator { 1.15 } else { 1.0 },
+        border_w: if is_selected || is_kb_focused || is_coordinator { 1.15 } else { 1.0 },
         radius: 10.0,
         pad: ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 10.0, specified: true },
         clip_children: true,
@@ -3139,7 +3455,7 @@ priv fn draw_mission_worker_card(
         color: .Some(col(t.text_rgb)), font: ui.Font.sized(12.5, ui.FACE_MEDIUM), text_trim: .Cap,
     })
     let dim_st: ui.StyleId = v.style(ui.Style {
-        color: .Some(col(t.text_muted_rgb)), font: ui.Font.sized(11.0, ui.FACE_REGULAR), text_trim: .Cap,
+        color: .Some(muted_readable_col(t)), font: ui.Font.sized(11.0, ui.FACE_REGULAR), text_trim: .Cap,
     })
     let focus_btn_st: ui.StyleId = v.style(ui.Style {
         bg: .Some(col(t.surface_rgb)),
@@ -3176,7 +3492,7 @@ priv fn draw_mission_worker_card(
             }
         }
 
-        // Row 2: Dimmed CWD + Scope subtitle + GPU Throughput Sparkline + Port/Exit + Jump
+        // Row 2: Dimmed CWD + Scope subtitle + Liquid Sparkline + Port & Exit + Pin/Jump
         v.row("mc_r2", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
             v.row("mc_r2l", ui.Box {
                 w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: v.style(ui.Style { clip_children: true }),
@@ -3186,15 +3502,21 @@ priv fn draw_mission_worker_card(
                 } else {
                     "${sess_lbl} / ${win_lbl}"
                 }
-                v.text("mc_cwd", truncate_str(meta_sub, 30u64), dim_st)
+                v.text("mc_cwd", truncate_str(meta_sub, 34u64), dim_st)
                 if !bm.listening_ports.is_empty() {
                     let pt_st: ui.StyleId = v.style(ui.Style {
                         bg: .Some(col(0x172436u32)), color: .Some(col(0x60A5FAu32)), radius: 4.0,
                         pad: ui.Insets { left: 4.0, top: 1.5, right: 4.0, bottom: 1.5, specified: true },
                         font: ui.Font.sized(9.5, ui.FACE_MONO), text_trim: .Cap,
                     })
-                    v.text("mc_pt", ":${bm.listening_ports[0u64]}", pt_st)
-                } else if bm.last_exit is .Some(code) {
+                    let p_lbl: str = if bm.listening_ports.len() > 1u64 {
+                        ":${bm.listening_ports[0u64]} +${bm.listening_ports.len() - 1u64}"
+                    } else {
+                        ":${bm.listening_ports[0u64]}"
+                    }
+                    v.text("mc_pt", p_lbl, pt_st)
+                }
+                if bm.last_exit is .Some(code) {
                     let ex_st: ui.StyleId = v.style(ui.Style {
                         bg: .Some(if code == 0i32 { col(0x132B23u32) } else { col(0x2B141Au32) }),
                         color: .Some(if code == 0i32 { col(0x34D399u32) } else { col(0xF07188u32) }),
@@ -3205,25 +3527,70 @@ priv fn draw_mission_worker_card(
                     v.text("mc_ex", if code == 0i32 { "Exited" } else { "Exit ${code}" }, ex_st)
                 }
             }
-            v.row("mc_r2r", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.row("mc_r2r", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
                 if !is_coordinator {
                     if m.rex.find_pane_idx(bm.block_id) is .Some(pi) {
-                        draw_sparkline("w_sp", m.rex.panes[pi].rx_spark.view_of(), 64.0, 15.0, spark_ink, spark_base, mut v)
+                        draw_mission_sparkline(
+                            "w_sp_${meta_idx}",
+                            m.rex.panes[pi].rx_spark.view_of(),
+                            68.0,
+                            16.0,
+                            t.accent_rgb,
+                            spark_base,
+                            is_working,
+                            m.ghost_phase,
+                            meta_idx.to_f32() * 0.9,
+                            mut v,
+                        )
                     } else {
-                        draw_sparkline("w_sp", empty_spark.view_of(), 64.0, 15.0, spark_ink, spark_base, mut v)
+                        draw_mission_sparkline(
+                            "w_sp_${meta_idx}",
+                            empty_spark.view_of(),
+                            68.0,
+                            16.0,
+                            t.accent_rgb,
+                            spark_base,
+                            is_working,
+                            m.ghost_phase,
+                            meta_idx.to_f32() * 0.9,
+                            mut v,
+                        )
                     }
+                    v.button_styled("mc_pin", "Pin", focus_btn_st, VeinMsg.PinMissionCoordinator(meta_idx))
                 }
                 v.button_styled("mc_go", "Focus", focus_btn_st, VeinMsg.JumpToMetaTerminal(meta_idx))
             }
         }
 
-        // Coordinator gets a full-width 26pt GPU sparkline strip
+        // Coordinator gets a full-width 26pt smooth Liquid Sparkline strip
         if is_coordinator {
             let sp_w: f32 = if card_w_hint > 48.0 { card_w_hint - 26.0 } else { 220.0 }
             if m.rex.find_pane_idx(bm.block_id) is .Some(pi) {
-                draw_sparkline("c_sp", m.rex.panes[pi].rx_spark.view_of(), sp_w, 26.0, spark_ink, spark_base, mut v)
+                draw_mission_sparkline(
+                    "c_sp_${meta_idx}",
+                    m.rex.panes[pi].rx_spark.view_of(),
+                    sp_w,
+                    26.0,
+                    t.accent_rgb,
+                    spark_base,
+                    is_working,
+                    m.ghost_phase,
+                    0.4,
+                    mut v,
+                )
             } else {
-                draw_sparkline("c_sp", empty_spark.view_of(), sp_w, 26.0, spark_ink, spark_base, mut v)
+                draw_mission_sparkline(
+                    "c_sp_${meta_idx}",
+                    empty_spark.view_of(),
+                    sp_w,
+                    26.0,
+                    t.accent_rgb,
+                    spark_base,
+                    is_working,
+                    m.ghost_phase,
+                    0.4,
+                    mut v,
+                )
             }
         }
 
@@ -3238,13 +3605,20 @@ priv fn draw_mission_worker_card(
                 font: ui.Font.sized(11.0, ui.FACE_REGULAR),
                 text_trim: .Cap,
             })
-            v.text("mc_msg", truncate_str(note_txt, 54u64), msg_st)
+            let note_cap: u64 = if card_w_hint > 240.0 { ((card_w_hint - 44.0) / 6.4).to_u64() } else { 32u64 }
+            v.text("mc_msg", truncate_str(note_txt, if note_cap >= 24u64 { note_cap } else { 24u64 }), msg_st)
         }
     }
     v.on_click(VeinMsg.SelectMissionMeta(meta_idx))
 }
 
-priv fn draw_mission_inspector(m: VeinModel, sel_bid: str, mut v: ui.View<VeinMsg>) {
+priv fn mission_inspector_width(ws_w: f32) -> f32 {
+    let frac_w: f32 = ws_w * 0.36
+    let clamped: f32 = if frac_w < 304.0 { frac_w } else { 304.0 }
+    if clamped < 240.0 { 240.0 } else { clamped }
+}
+
+priv fn draw_mission_inspector(m: VeinModel, sel_bid: str, ws_w: f32, mut v: ui.View<VeinMsg>) {
     let t: VeinThemeConfig = m.theme
     let .Some(mi) = m.rex.find_block_meta_idx(sel_bid) else { return }
     let bm = m.rex.block_meta[mi]
@@ -3252,8 +3626,11 @@ priv fn draw_mission_inspector(m: VeinModel, sel_bid: str, mut v: ui.View<VeinMs
     let win_lbl: str = window_display_name(m.rex, bm.session_id, bm.window_id)
     let raw_title: str = m.rex.block_display_title(bm.block_id, bm.label)
     let badge: ProgramBadge = infer_program_badge(bm.app_name, win_lbl, bm.label, raw_title)
-    let short_dir: str = shorten_cwd(bm.pwd, m.home_dir, 36u64)
-    let tail_lines: Vec<str> = m.rex.pane_tail_lines(bm.block_id, 10u64)
+    let insp_w: f32 = mission_inspector_width(ws_w)
+    let tail_chars: u64 = if insp_w > 60.0 { ((insp_w - 44.0) / 6.3).to_u64() } else { 28u64 }
+    let title_chars: u64 = if insp_w > 100.0 { ((insp_w - 86.0) / 7.0).to_u64() } else { 18u64 }
+    let short_dir: str = shorten_cwd(bm.pwd, m.home_dir, if tail_chars >= 24u64 { tail_chars } else { 24u64 })
+    let tail_lines: Vec<str> = m.rex.pane_tail_lines(bm.block_id, 14u64)
 
     let panel_st: ui.StyleId = v.style(ui.Style {
         bg: .Some(col(t.sidebar_rgb)),
@@ -3267,7 +3644,7 @@ priv fn draw_mission_inspector(m: VeinModel, sel_bid: str, mut v: ui.View<VeinMs
         color: .Some(col(t.text_rgb)), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), text_trim: .Cap,
     })
     let lbl_st: ui.StyleId = v.style(ui.Style {
-        color: .Some(col(t.text_muted_rgb)), font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), text_trim: .Cap,
+        color: .Some(muted_readable_col(t)), font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), text_trim: .Cap,
     })
     let val_st: ui.StyleId = v.style(ui.Style {
         color: .Some(col(t.text_dim_rgb)), font: ui.Font.sized(11.5, ui.FACE_REGULAR), text_trim: .Cap,
@@ -3305,13 +3682,24 @@ priv fn draw_mission_inspector(m: VeinModel, sel_bid: str, mut v: ui.View<VeinMs
         pad: ui.Insets { left: 8.0, top: 5.0, right: 8.0, bottom: 5.0, specified: true },
         font: ui.Font.sized(11.0, ui.FACE_MEDIUM),
     })
+    let danger_btn_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(accent_soft_bg(t)),
+        hover_bg: .Some(accent_soft_hover(t)),
+        border: .Some(card_focus_border(t)),
+        border_w: 0.75,
+        color: .Some(col(t.text_rgb)),
+        radius: 6.0,
+        pad: ui.Insets { left: 8.0, top: 5.0, right: 8.0, bottom: 5.0, specified: true },
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+    })
 
-    v.col("m_insp", ui.Box { w: .Fixed { pt: 304.0 }, h: .Fill, gap: 10.0, style: panel_st }) { mut v =>
+    let is_confirming_close: bool = m.confirm_close_block == .Some(bm.block_id.clone())
+    v.col("m_insp", ui.Box { w: .Fixed { pt: insp_w }, h: .Fill, gap: 10.0, style: panel_st }) { mut v =>
         // Inspector header
         v.row("mi_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
             v.row("mi_hl", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
                 draw_program_badge(badge, 18.0, mut v)
-                v.text("mi_t", truncate_str(raw_title, 24u64), ttl_st)
+                v.text("mi_t", truncate_str(raw_title, if title_chars >= 14u64 { title_chars } else { 14u64 }), ttl_st)
             }
             v.row("mi_x", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: close_st }) { mut v =>
                 draw_icon_close(col(t.text_dim_rgb), 10.0, mut v)
@@ -3319,88 +3707,97 @@ priv fn draw_mission_inspector(m: VeinModel, sel_bid: str, mut v: ui.View<VeinMs
             v.on_click(VeinMsg.CloseMissionInspector)
         }
 
-        // Status + Location metadata
-        v.row("mi_st", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-            draw_semantic_status_pill(bm.agent_state, bm.agent_progress, t, mut v)
-            v.text("mi_loc", truncate_str("${sess_lbl} / ${win_lbl}", 24u64), val_st)
-        }
-
-        if !short_dir.is_empty() {
-            v.col("mi_cwd", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                v.text("cl", "DIRECTORY", lbl_st)
-                v.text("cv", short_dir, val_st)
+        // Scrollable Inspector Body
+        v.scroll("m_insp_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+            // Status + Location metadata
+            v.row("mi_st", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                draw_semantic_status_pill(bm.agent_state, bm.agent_progress, t, mut v)
+                v.text("mi_loc", truncate_str("${sess_lbl} / ${win_lbl}", 24u64), val_st)
             }
-        }
 
-        // Progress bar (if OSC 7501 progress set)
-        if bm.agent_progress is .Some(pct) && pct <= 100u8 {
-            let track_st: ui.StyleId = v.style(ui.Style { bg: .Some(col(t.surface_rgb)), radius: 3.0 })
-            let fill_w: f32 = 276.0 * (pct.to_f32() / 100.0)
-            let fill_st: ui.StyleId = v.style(ui.Style { bg: .Some(col(t.accent_rgb)), radius: 3.0 })
-            v.col("mi_prg", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
-                v.text("pl", "PROGRESS · ${pct}%", lbl_st)
-                v.row("ptrk", ui.Box { w: .Fill, h: .Fixed { pt: 6.0 }, style: track_st }) { mut v =>
-                    v.rect("pfil", ui.Box { w: .Fixed { pt: if fill_w > 4.0 { fill_w } else { 4.0 } }, h: .Fill, style: fill_st })
-                    v.decorative()
+            if !short_dir.is_empty() {
+                v.col("mi_cwd", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("cl", "DIRECTORY", lbl_st)
+                    v.text("cv", short_dir, val_st)
                 }
             }
-        }
 
-        if !bm.agent_msg.is_empty() {
-            v.col("mi_msg", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
-                v.text("ml", "STATUS", lbl_st)
-                v.text("mv", truncate_str(bm.agent_msg, 64u64), val_st)
+            // Progress bar (if OSC 7501 progress set)
+            if bm.agent_progress is .Some(pct) && pct <= 100u8 {
+                let track_st: ui.StyleId = v.style(ui.Style { bg: .Some(col(t.surface_rgb)), radius: 3.0 })
+                let bar_span: f32 = if insp_w > 30.0 { insp_w - 28.0 } else { 180.0 }
+                let fill_w: f32 = bar_span * (pct.to_f32() / 100.0)
+                let fill_st: ui.StyleId = v.style(ui.Style { bg: .Some(col(t.accent_rgb)), radius: 3.0 })
+                v.col("mi_prg", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                    v.text("pl", "PROGRESS · ${pct}%", lbl_st)
+                    v.row("ptrk", ui.Box { w: .Fill, h: .Fixed { pt: 6.0 }, style: track_st }) { mut v =>
+                        v.rect("pfil", ui.Box { w: .Fixed { pt: if fill_w > 4.0 { fill_w } else { 4.0 } }, h: .Fill, style: fill_st })
+                        v.decorative()
+                    }
+                }
             }
-        }
 
-        // Live Terminal Tail (last 10 sanitized lines directly from `pane.term`)
-        let copy_tail_st: ui.StyleId = v.style(ui.Style {
-            bg: .Some(col(t.surface_rgb)),
-            hover_bg: .Some(col(t.surface_hover_rgb)),
-            border: .Some(col(t.border_rgb)),
-            border_w: 0.75,
-            color: .Some(col(t.text_dim_rgb)),
-            hover_color: .Some(col(t.text_rgb)),
-            radius: 5.0,
-            pad: ui.Insets { left: 7.0, top: 2.5, right: 7.0, bottom: 2.5, specified: true },
-            font: ui.Font.sized(10.0, ui.FACE_MEDIUM),
-            text_trim: .Cap,
-        })
-        v.col("mi_tail", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
-            v.row("tl_hdr", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
-                v.text("tl", "LIVE OUTPUT TAIL", lbl_st)
-                v.button_styled("a_ctail", "Copy Tail", copy_tail_st, VeinMsg.CopyMissionTail)
+            if !bm.agent_msg.is_empty() {
+                v.col("mi_msg", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                    v.text("ml", "STATUS", lbl_st)
+                    v.text("mv", truncate_str(bm.agent_msg, 88u64), val_st)
+                }
             }
-            v.col("tbox", ui.Box { w: .Fill, h: .Fill, gap: 3.0, style: term_box_st }) { mut v =>
-                if tail_lines.is_empty() {
-                    v.text("t_emp", "No recent output buffered.", mono_st)
-                } else {
-                    for li in 0u64..tail_lines.len() {
-                        v.text("tl_${li}", truncate_str(tail_lines[li], 38u64), mono_st)
+
+            // Live Terminal Tail (sanitized lines directly from `pane.term`)
+            let copy_tail_st: ui.StyleId = v.style(ui.Style {
+                bg: .Some(col(t.surface_rgb)),
+                hover_bg: .Some(col(t.surface_hover_rgb)),
+                border: .Some(col(t.border_rgb)),
+                border_w: 0.75,
+                color: .Some(col(t.text_dim_rgb)),
+                hover_color: .Some(col(t.text_rgb)),
+                radius: 5.0,
+                pad: ui.Insets { left: 7.0, top: 2.5, right: 7.0, bottom: 2.5, specified: true },
+                font: ui.Font.sized(10.0, ui.FACE_MEDIUM),
+                text_trim: .Cap,
+            })
+            v.col("mi_tail", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                v.row("tl_hdr", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("tl", "LIVE OUTPUT TAIL", lbl_st)
+                    v.button_styled("a_ctail", "Copy Tail", copy_tail_st, VeinMsg.CopyMissionTail)
+                }
+                v.col("tbox", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: term_box_st }) { mut v =>
+                    if tail_lines.is_empty() {
+                        v.text("t_emp", "No recent output buffered.", mono_st)
+                    } else {
+                        for li in 0u64..tail_lines.len() {
+                            v.text("tl_${li}", truncate_str(tail_lines[li], if tail_chars >= 26u64 { tail_chars } else { 26u64 }), mono_st)
+                        }
                     }
                 }
             }
         }
 
-        // Quick Action Controls
+        // Quick Action Controls (with two-click Close confirmation)
         v.row("mi_acts", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
             v.button_styled("a_foc", "Focus", pri_btn_st, VeinMsg.JumpToMetaTerminal(mi))
             v.button_styled("a_zm", "Zoom", sec_btn_st, VeinMsg.ZoomMissionMeta(mi))
             v.button_styled("a_sp", "Split", sec_btn_st, VeinMsg.SplitMissionMeta(mi))
-            v.button_styled("a_cl", "Close", sec_btn_st, VeinMsg.CloseMissionMeta(mi))
+            if is_confirming_close {
+                v.button_styled("a_cl_ok", "Close?", danger_btn_st, VeinMsg.CloseMissionMeta(mi))
+                v.button_styled("a_cl_no", "No", sec_btn_st, VeinMsg.CancelCloseMissionBlock)
+            } else {
+                v.button_styled("a_cl", "Close", sec_btn_st, VeinMsg.CloseMissionMeta(mi))
+            }
         }
     }
 }
 
-priv fn draw_mission_topology(m: VeinModel, meta_indices: [u64], ws_w: f32, ws_h: f32, mut v: ui.View<VeinMsg>) {
+priv fn draw_mission_topology(m: VeinModel, meta_indices: [u64], ws_w: f32, _ws_h: f32, mut v: ui.View<VeinMsg>) {
     let t: VeinThemeConfig = m.theme
     let sec_lbl_st: ui.StyleId = v.style(ui.Style {
-        color: .Some(col(t.text_muted_rgb)), font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), text_trim: .Cap,
+        color: .Some(muted_readable_col(t)), font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), text_trim: .Cap,
     })
 
     if meta_indices.len() == 0u64 {
         let emp_st: ui.StyleId = v.style(ui.Style {
-            color: .Some(col(t.text_muted_rgb)), font: ui.Font.sized(12.5, ui.FACE_REGULAR),
+            color: .Some(muted_readable_col(t)), font: ui.Font.sized(12.5, ui.FACE_REGULAR),
         })
         v.col("m_topo_emp", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.text("te_msg", "No panes match this filter.", emp_st)
@@ -3408,26 +3805,38 @@ priv fn draw_mission_topology(m: VeinModel, meta_indices: [u64], ws_w: f32, ws_h
         return
     }
 
-    // Pick Coordinator (first leaf of active window if present, else first matching pane)
+    // Pick Coordinator: pinned block if present, else first leaf of active window, else first matching pane
     let coord_pos: u64 = 0u64
-    let first_active_bid: str = match m.rex.active_view {
-        .Some(av) => match m.rex.active_window_idx() {
-            .Some(wi) => if !av.windows[wi].slots.is_empty() {
-                av.windows[wi].slots[0u64].block_id.clone()
-            } else if !av.windows[wi].blocks.is_empty() {
-                av.windows[wi].blocks[0u64].block_id.clone()
-            } else {
-                ""
+    let is_pinned_coord: bool = false
+    if m.mission_pinned_coord is .Some(pbid) {
+        for k in 0u64..meta_indices.len() {
+            if m.rex.block_meta[meta_indices[k]].block_id == pbid {
+                coord_pos = k
+                is_pinned_coord = true
+                break
+            }
+        }
+    }
+    if !is_pinned_coord {
+        let first_active_bid: str = match m.rex.active_view {
+            .Some(av) => match m.rex.active_window_idx() {
+                .Some(wi) => if !av.windows[wi].slots.is_empty() {
+                    av.windows[wi].slots[0u64].block_id.clone()
+                } else if !av.windows[wi].blocks.is_empty() {
+                    av.windows[wi].blocks[0u64].block_id.clone()
+                } else {
+                    ""
+                },
+                .None => "",
             },
             .None => "",
-        },
-        .None => "",
-    }
-    if !first_active_bid.is_empty() {
-        for k in 0u64..meta_indices.len() {
-            if m.rex.block_meta[meta_indices[k]].block_id == first_active_bid {
-                coord_pos = k
-                break
+        }
+        if !first_active_bid.is_empty() {
+            for k in 0u64..meta_indices.len() {
+                if m.rex.block_meta[meta_indices[k]].block_id == first_active_bid {
+                    coord_pos = k
+                    break
+                }
             }
         }
     }
@@ -3440,103 +3849,117 @@ priv fn draw_mission_topology(m: VeinModel, meta_indices: [u64], ws_w: f32, ws_h
     }
 
     let has_insp: bool = m.mission_selected_block is .Some(_)
-    let insp_w: f32 = if has_insp { 312.0 } else { 0.0 }
+    let insp_w: f32 = if has_insp { mission_inspector_width(ws_w) + 8.0 } else { 0.0 }
     let graph_w: f32 = if ws_w > insp_w + 360.0 { ws_w - insp_w } else { 360.0 }
     let coord_w: f32 = if workers.is_empty() {
         if graph_w > 480.0 { 460.0 } else { graph_w - 20.0 }
     } else if graph_w > 760.0 {
-        296.0
+        304.0
     } else {
         244.0
     }
-    let conn_h: f32 = if ws_h > 180.0 { ws_h - 110.0 } else { 220.0 }
+    let raw_worker_w: f32 = if graph_w > coord_w + 56.0 { graph_w - coord_w - 56.0 } else { 260.0 }
+    let worker_w: f32 = if raw_worker_w > 560.0 { 560.0 } else { raw_worker_w }
+
+    let cbm = m.rex.block_meta[coord_mi]
+    let c_has_note: bool = !cbm.agent_msg.is_empty() || !find_latest_coord_for_block(m.rex, cbm.block_id, cbm.app_name).is_empty()
+    let coord_h: f32 = mission_card_height(true, c_has_note)
+    let y0: f32 = coord_h * 0.5
+
+    let edge_colors: Vec<ui.Color> = []
+    let edge_ys: Vec<f32> = []
+    let cum_y: f32 = 0.0
+    for wi in 0u64..workers.len() {
+        let wbm = m.rex.block_meta[workers[wi]]
+        let w_has_note: bool = !wbm.agent_msg.is_empty() || !find_latest_coord_for_block(m.rex, wbm.block_id, wbm.app_name).is_empty()
+        let wh: f32 = mission_card_height(false, w_has_note)
+        let mid_y: f32 = cum_y + wh * 0.5
+        cum_y += wh + 8.0
+        let wst: str = wbm.agent_state
+        let ec: ui.Color = if wst == "blocked" || wst == "error" || wst == "working" || wst == "done" {
+            state_semantic_color(wst, t).with_alpha(0.68)
+        } else {
+            col(t.border_rgb)
+        }
+        edge_colors.push(ec)
+        edge_ys.push(mid_y)
+    }
+    let bez_h: f32 = (if cum_y > coord_h { cum_y } else { coord_h }) + 12.0
 
     v.row("m_topo_row", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
-        // Left: Coordinator Hub Column
-        v.col("m_coord_col", ui.Box { w: .Fixed { pt: coord_w }, h: .Fill, gap: 8.0 }) { mut v =>
-            v.text("c_hdr", "COORDINATOR", sec_lbl_st)
-            let c_sel: bool = m.mission_selected_block == .Some(m.rex.block_meta[coord_mi].block_id.clone())
-            draw_mission_worker_card(m, coord_mi, true, c_sel, coord_w, mut v)
-        }
-
-        // Center: Smooth GPU Bezier Connector Gutter with exact per-card Y midpoints
-        if !workers.is_empty() {
-            let cbm = m.rex.block_meta[coord_mi]
-            let c_has_note: bool = !cbm.agent_msg.is_empty() || !find_latest_coord_for_block(m.rex, cbm.block_id, cbm.app_name).is_empty()
-            let coord_h: f32 = mission_card_height(true, c_has_note)
-            let y0: f32 = coord_h * 0.5
-
-            let edge_colors: Vec<ui.Color> = []
-            let edge_ys: Vec<f32> = []
-            let cum_y: f32 = 0.0
-            for wi in 0u64..workers.len() {
-                let wbm = m.rex.block_meta[workers[wi]]
-                let w_has_note: bool = !wbm.agent_msg.is_empty() || !find_latest_coord_for_block(m.rex, wbm.block_id, wbm.app_name).is_empty()
-                let wh: f32 = mission_card_height(false, w_has_note)
-                let mid_y: f32 = cum_y + wh * 0.5
-                cum_y += wh + 8.0
-                if mid_y > conn_h - 8.0 { break }
-                let wst: str = wbm.agent_state
-                let ec: ui.Color = if wst == "blocked" || wst == "error" || wst == "working" || wst == "done" {
-                    state_semantic_color(wst, t).with_alpha(0.68)
-                } else {
-                    col(t.border_rgb)
+        // Unified scroll container so Coordinator + Bezier curves + Workers scroll together in lockstep!
+        v.scroll("m_topo_scroll", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            v.row("m_topo_inner", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Start }) { mut v =>
+                // Left: Primary / Pinned Coordinator Hub Column
+                v.col("m_coord_col", ui.Box { w: .Fixed { pt: coord_w }, h: .Hug, gap: 8.0 }) { mut v =>
+                    v.text("c_hdr", if is_pinned_coord { "COORDINATOR (PINNED)" } else { "PRIMARY" }, sec_lbl_st)
+                    let c_sel: bool = m.mission_selected_block == .Some(m.rex.block_meta[coord_mi].block_id.clone())
+                    let c_kb: bool = m.mission_focus_idx == 0u64
+                    draw_mission_worker_card(m, coord_mi, true, c_sel, c_kb, coord_w, mut v)
                 }
-                edge_colors.push(ec)
-                edge_ys.push(mid_y)
-            }
-            v.col("m_edges", ui.Box {
-                w: .Fixed { pt: 44.0 }, h: .Fill,
-                pad: ui.Insets { left: 0.0, top: 18.0, right: 0.0, bottom: 0.0, specified: true },
-            }) { mut v =>
-                v.canvas_static("topo_bez", ui.Size.new(44.0, conn_h), |mut c| {
-                    let dot_st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle {
-                        width: 2.4, ink: col(t.accent_rgb).with_alpha(0.75), caps: ui.CAP_ROUND,
-                    }
-                    c.arc(ui.canvas.Pt.new(2.0, y0), 1.4, 0.0, 6.283185, dot_st)
-                    for ei in 0u64..edge_colors.len() {
-                        let y1: f32 = edge_ys[ei]
-                        let st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle {
-                            width: 1.45, ink: edge_colors[ei], caps: ui.CAP_ROUND,
-                        }
-                        let end_st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle {
-                            width: 2.2, ink: edge_colors[ei], caps: ui.CAP_ROUND,
-                        }
-                        c.cubic_bezier(
-                            ui.canvas.Pt.new(2.0, y0),
-                            ui.canvas.Pt.new(22.0, y0),
-                            ui.canvas.Pt.new(22.0, y1),
-                            ui.canvas.Pt.new(42.0, y1),
-                            st,
-                        )
-                        c.arc(ui.canvas.Pt.new(42.0, y1), 1.3, 0.0, 6.283185, end_st)
-                    }
-                })
-                v.decorative()
-            }
 
-            // Right: Worker Cards Column
-            let worker_w_hint: f32 = if graph_w > coord_w + 56.0 { graph_w - coord_w - 56.0 } else { 260.0 }
-            v.col("m_workers_col", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
-                v.text("w_hdr", "WORKERS · ${workers.len()}", sec_lbl_st)
-                v.scroll("m_workers_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
-                    for wi in 0u64..workers.len() {
-                        let wmi: u64 = workers[wi]
-                        let w_sel: bool = m.mission_selected_block == .Some(m.rex.block_meta[wmi].block_id.clone())
-                        draw_mission_worker_card(m, wmi, false, w_sel, worker_w_hint, mut v)
+                // Center: Scroll-Synced GPU Bezier Connector Gutter with exact per-card Y midpoints
+                if !workers.is_empty() {
+                    v.col("m_edges", ui.Box {
+                        w: .Fixed { pt: 44.0 }, h: .Fixed { pt: bez_h + 18.0 },
+                        pad: ui.Insets { left: 0.0, top: 18.0, right: 0.0, bottom: 0.0, specified: true },
+                    }) { mut v =>
+                        v.canvas_static("topo_bez", ui.Size.new(44.0, bez_h), |mut c| {
+                            let dot_st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle {
+                                width: 2.4, ink: col(t.accent_rgb).with_alpha(0.75), caps: ui.CAP_ROUND,
+                            }
+                            c.arc(ui.canvas.Pt.new(2.0, y0), 1.4, 0.0, 6.283185, dot_st)
+                            for ei in 0u64..edge_colors.len() {
+                                let y1: f32 = edge_ys[ei]
+                                let st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle {
+                                    width: 1.45, ink: edge_colors[ei], caps: ui.CAP_ROUND,
+                                }
+                                let end_st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle {
+                                    width: 2.2, ink: edge_colors[ei], caps: ui.CAP_ROUND,
+                                }
+                                c.cubic_bezier(
+                                    ui.canvas.Pt.new(2.0, y0),
+                                    ui.canvas.Pt.new(22.0, y0),
+                                    ui.canvas.Pt.new(22.0, y1),
+                                    ui.canvas.Pt.new(42.0, y1),
+                                    st,
+                                )
+                                c.arc(ui.canvas.Pt.new(42.0, y1), 1.3, 0.0, 6.283185, end_st)
+                            }
+                        })
+                        v.decorative()
+                    }
+
+                    // Right: Constrained-width Worker Cards Column
+                    v.col("m_workers_col", ui.Box { w: .Fixed { pt: worker_w }, h: .Hug, gap: 8.0 }) { mut v =>
+                        v.text("w_hdr", "WORKERS · ${workers.len()}", sec_lbl_st)
+                        for wi in 0u64..workers.len() {
+                            let wmi: u64 = workers[wi]
+                            let w_sel: bool = m.mission_selected_block == .Some(m.rex.block_meta[wmi].block_id.clone())
+                            let w_kb: bool = m.mission_focus_idx == (wi + 1u64)
+                            draw_mission_worker_card(m, wmi, false, w_sel, w_kb, worker_w, mut v)
+                        }
                     }
                 }
             }
-        } else {
-            v.spacer("m_topo_sp", .Fill, .Fill)
         }
 
         // Slide-over Right Inspector Drawer
         if m.mission_selected_block is .Some(sel_bid) {
             v.spacer("m_insp_gap", .Fixed { pt: 8.0 }, .Fill)
-            draw_mission_inspector(m, sel_bid, mut v)
+            draw_mission_inspector(m, sel_bid, ws_w, mut v)
         }
     }
+}
+
+priv fn coord_item_in_scope(m: VeinModel, ci: RexCoordItem, active_sid: str) -> bool {
+    if m.mission_all_sessions || active_sid.is_empty() || ci.block_id.is_empty() {
+        return true
+    }
+    if m.rex.find_block_meta_idx(ci.block_id) is .Some(mi) {
+        return m.rex.block_meta[mi].session_id == active_sid
+    }
+    true
 }
 
 priv fn draw_board_lane(
@@ -3546,17 +3969,24 @@ priv fn draw_board_lane(
     dot_rgb: u32,
     pane_indices: [u64],
     coord_lane: str,
+    lane_w_est: f32,
     mut v: ui.View<VeinMsg>,
 ) {
     let t: VeinThemeConfig = m.theme
+    let active_sid: str = m.rex.active_session_id() ?? ""
     let lane_coords: Vec<u64> = []
     for ci in 0u64..m.rex.coord_items.len() {
         let item = m.rex.coord_items[ci]
-        if item.lane == coord_lane && (item.kind == "task" || item.kind == "blocker" || item.kind == "claim") {
+        if item.lane == coord_lane
+            && (item.kind == "task" || item.kind == "blocker" || item.kind == "claim")
+            && coord_item_in_scope(m, item, active_sid)
+        {
             lane_coords.push(ci)
         }
     }
     let total_n: u64 = pane_indices.len() + lane_coords.len()
+    let title_cap: u64 = if lane_w_est > 80.0 { ((lane_w_est - 54.0) / 6.6).to_u64() } else { 18u64 }
+    let msg_cap: u64 = if lane_w_est > 64.0 { ((lane_w_est - 40.0) / 6.0).to_u64() } else { 24u64 }
 
     let lane_st: ui.StyleId = v.style(ui.Style {
         bg: .Some(col_a(t.sidebar_rgb, 0.72)),
@@ -3570,9 +4000,19 @@ priv fn draw_board_lane(
         color: .Some(col(t.text_dim_rgb)), font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), text_trim: .Cap,
     })
     let cnt_st: ui.StyleId = v.style(ui.Style {
-        color: .Some(col(t.text_muted_rgb)), font: ui.Font.sized(10.5, ui.FACE_MONO), text_trim: .Cap,
+        color: .Some(muted_readable_col(t)), font: ui.Font.sized(10.5, ui.FACE_MONO), text_trim: .Cap,
     })
     let dot_st: ui.StyleId = v.style(ui.Style { bg: .Some(col(dot_rgb)), radius: 3.5 })
+    let task_tag_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(accent_soft_bg(t)),
+        border: .Some(card_focus_border(t)),
+        border_w: 0.65,
+        color: .Some(col(t.accent_hover_rgb)),
+        radius: 4.0,
+        pad: ui.Insets { left: 4.0, top: 1.0, right: 4.0, bottom: 1.0, specified: true },
+        font: ui.Font.sized(8.5, ui.FACE_BOLD),
+        text_trim: .Cap,
+    })
 
     v.col(key, ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: lane_st }) { mut v =>
         v.row("lhdr", ui.Box {
@@ -3588,22 +4028,30 @@ priv fn draw_board_lane(
         }
 
         v.scroll("lscroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
-            // Live Rex pane cards in this lane
+            if total_n == 0u64 {
+                let emp_st: ui.StyleId = v.style(ui.Style {
+                    color: .Some(col(t.text_muted_rgb)), font: ui.Font.sized(11.0, ui.FACE_REGULAR),
+                    pad: ui.Insets { left: 6.0, top: 10.0, right: 6.0, bottom: 6.0, specified: true },
+                })
+                v.text("l_emp", "No items", emp_st)
+            }
+
+            // Live Rex pane cards in this lane (click opens Inspector drawer)
             for pi in 0u64..pane_indices.len() {
                 let mi: u64 = pane_indices[pi]
                 let bm = m.rex.block_meta[mi]
                 let win_lbl: str = window_display_name(m.rex, bm.session_id, bm.window_id)
                 let raw_t: str = m.rex.block_display_title(bm.block_id, bm.label)
                 let badge: ProgramBadge = infer_program_badge(bm.app_name, win_lbl, bm.label, raw_t)
-                let short_dir: str = shorten_cwd(bm.pwd, m.home_dir, 20u64)
+                let short_dir: str = shorten_cwd(bm.pwd, m.home_dir, if title_cap >= 18u64 { title_cap } else { 18u64 })
                 let elapsed: str = format_elapsed(bm.agent_updated_at, m.now_epoch_secs)
                 let is_sel: bool = m.mission_selected_block == .Some(bm.block_id.clone())
 
                 let kc_st: ui.StyleId = v.style(ui.Style {
                     bg: .Some(col(t.card_rgb)),
                     hover_bg: .Some(col(t.surface_rgb)),
-                    border: .Some(if is_sel { tint(t.border_rgb, t.accent_rgb, 55u32) } else { col(t.border_rgb) }),
-                    border_w: if is_sel { 1.1 } else { 0.85 },
+                    border: .Some(if is_sel { tint(t.border_rgb, t.accent_rgb, 60u32) } else { col(t.border_rgb) }),
+                    border_w: if is_sel { 1.15 } else { 0.85 },
                     radius: 8.0,
                     pad: ui.Insets.all(9.0),
                     clip_children: true,
@@ -3612,13 +4060,13 @@ priv fn draw_board_lane(
                     color: .Some(col(t.text_rgb)), font: ui.Font.sized(11.5, ui.FACE_MEDIUM), text_trim: .Cap,
                 })
                 let ks_st: ui.StyleId = v.style(ui.Style {
-                    color: .Some(col(t.text_muted_rgb)), font: ui.Font.sized(10.5, ui.FACE_REGULAR), text_trim: .Cap,
+                    color: .Some(muted_readable_col(t)), font: ui.Font.sized(10.5, ui.FACE_REGULAR), text_trim: .Cap,
                 })
 
                 v.col_ix(mi + 140_000u64, ui.Box { w: .Fill, h: .Hug, gap: 5.0, style: kc_st }) { mut v =>
                     v.row("kt_r", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
                         draw_program_badge(badge, 16.0, mut v)
-                        v.text("kt", truncate_str(raw_t, 24u64), kt_st)
+                        v.text("kt", truncate_str(raw_t, if title_cap >= 18u64 { title_cap } else { 18u64 }), kt_st)
                     }
                     v.row("ks_r", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
                         v.text("ks", if !short_dir.is_empty() { short_dir } else { win_lbl }, ks_st)
@@ -3632,10 +4080,10 @@ priv fn draw_board_lane(
                             pad: ui.Insets { left: 6.0, top: 3.0, right: 6.0, bottom: 3.0, specified: true },
                             font: ui.Font.sized(10.0, ui.FACE_REGULAR), text_trim: .Cap,
                         })
-                        v.text("km", truncate_str(bm.agent_msg, 30u64), km_st)
+                        v.text("km", truncate_str(bm.agent_msg, if msg_cap >= 24u64 { msg_cap } else { 24u64 }), km_st)
                     }
                 }
-                v.on_click(VeinMsg.JumpToMetaTerminal(mi))
+                v.on_click(VeinMsg.SelectMissionMeta(mi))
             }
 
             // Structured `vein coord task` items in this lane
@@ -3643,6 +4091,7 @@ priv fn draw_board_lane(
                 let ci = m.rex.coord_items[lane_coords[k]]
                 let kc_st: ui.StyleId = v.style(ui.Style {
                     bg: .Some(col(t.card_rgb)),
+                    hover_bg: .Some(col(t.surface_rgb)),
                     border: .Some(col(t.border_rgb)),
                     border_w: 0.75,
                     radius: 8.0,
@@ -3653,17 +4102,25 @@ priv fn draw_board_lane(
                     color: .Some(col(t.text_rgb)), font: ui.Font.sized(11.5, ui.FACE_MEDIUM), text_trim: .Cap,
                 })
                 let ks_st: ui.StyleId = v.style(ui.Style {
-                    color: .Some(col(t.text_muted_rgb)), font: ui.Font.sized(10.0, ui.FACE_REGULAR), text_trim: .Cap,
+                    color: .Some(muted_readable_col(t)), font: ui.Font.sized(10.0, ui.FACE_REGULAR), text_trim: .Cap,
                 })
                 let cbadge: ProgramBadge = infer_program_badge(ci.agent, "", "", ci.kind)
-                v.col_ix(ci.id + 160_000u64, ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: kc_st }) { mut v =>
-                    v.row("ct_r", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                        draw_program_badge(cbadge, 16.0, mut v)
-                        v.text("ct", truncate_str(ci.text, 28u64), kt_st)
+                v.col_ix(ci.id + 160_000u64, ui.Box { w: .Fill, h: .Hug, gap: 5.0, style: kc_st }) { mut v =>
+                    v.row("ct_r", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.row("ct_l", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                            draw_program_badge(cbadge, 16.0, mut v)
+                            v.text("ct", truncate_str(ci.text, if title_cap >= 18u64 { title_cap } else { 18u64 }), kt_st)
+                        }
+                        v.text("ct_tag", "TASK", task_tag_st)
                     }
                     v.row("cs_r", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
                         v.text("cs", "${ci.agent} · ${ci.kind}", ks_st)
-                        v.text("ca", format_elapsed(.Some(ci.ts_secs), m.now_epoch_secs), ks_st)
+                        v.text("ca", format_hms_utc(ci.ts_secs), ks_st)
+                    }
+                }
+                if !ci.block_id.is_empty() {
+                    if m.rex.find_block_meta_idx(ci.block_id) is .Some(cmi) {
+                        v.on_click(VeinMsg.SelectMissionMeta(cmi))
                     }
                 }
             }
@@ -3671,7 +4128,7 @@ priv fn draw_board_lane(
     }
 }
 
-priv fn draw_mission_board(m: VeinModel, meta_indices: [u64], mut v: ui.View<VeinMsg>) {
+priv fn draw_mission_board(m: VeinModel, meta_indices: [u64], ws_w: f32, mut v: ui.View<VeinMsg>) {
     let att_ix: Vec<u64> = []
     let wrk_ix: Vec<u64> = []
     let don_ix: Vec<u64> = []
@@ -3689,16 +4146,36 @@ priv fn draw_mission_board(m: VeinModel, meta_indices: [u64], mut v: ui.View<Vei
             idl_ix.push(mi)
         }
     }
-    v.row("m_board", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
-        draw_board_lane(m, "ln_att", "Needs Attention", 0xF59E0Bu32, att_ix.view_of(), "attention", mut v)
-        draw_board_lane(m, "ln_wrk", "In Flight", m.theme.accent_rgb, wrk_ix.view_of(), "in_flight", mut v)
-        draw_board_lane(m, "ln_don", "Done", 0x34D399u32, don_ix.view_of(), "done", mut v)
-        draw_board_lane(m, "ln_idl", "Idle", 0x636778u32, idl_ix.view_of(), "idle", mut v)
+    let has_insp: bool = m.mission_selected_block is .Some(_)
+    let insp_w: f32 = if has_insp { mission_inspector_width(ws_w) + 8.0 } else { 0.0 }
+    let board_w: f32 = if ws_w > insp_w + 320.0 { ws_w - insp_w } else { 320.0 }
+    let lane_w_est: f32 = (board_w - 24.0) / 4.0
+
+    v.row("m_board_wrap", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        v.row("m_board", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+            draw_board_lane(m, "ln_att", "Needs Attention", 0xF59E0Bu32, att_ix.view_of(), "attention", lane_w_est, mut v)
+            draw_board_lane(m, "ln_wrk", "In Flight", m.theme.accent_rgb, wrk_ix.view_of(), "in_flight", lane_w_est, mut v)
+            draw_board_lane(m, "ln_don", "Done", 0x34D399u32, don_ix.view_of(), "done", lane_w_est, mut v)
+            draw_board_lane(m, "ln_idl", "Idle", 0x636778u32, idl_ix.view_of(), "idle", lane_w_est, mut v)
+        }
+        if m.mission_selected_block is .Some(sel_bid) {
+            v.spacer("mb_insp_gap", .Fixed { pt: 8.0 }, .Fill)
+            draw_mission_inspector(m, sel_bid, ws_w, mut v)
+        }
     }
 }
 
 priv fn draw_mission_coord_strip(m: VeinModel, mut v: ui.View<VeinMsg>) {
     let t: VeinThemeConfig = m.theme
+    let active_sid: str = m.rex.active_session_id() ?? ""
+    let scoped_coords: Vec<u64> = []
+    for i in 0u64..m.rex.coord_items.len() {
+        if coord_item_in_scope(m, m.rex.coord_items[i], active_sid) {
+            scoped_coords.push(i)
+        }
+    }
+    let n: u64 = scoped_coords.len()
+
     let strip_st: ui.StyleId = v.style(ui.Style {
         bg: .Some(col(t.card_rgb)),
         border: .Some(col(t.border_rgb)),
@@ -3711,12 +4188,15 @@ priv fn draw_mission_coord_strip(m: VeinModel, mut v: ui.View<VeinMsg>) {
         color: .Some(col(t.text_dim_rgb)), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), text_trim: .Cap,
     })
     let dim_st: ui.StyleId = v.style(ui.Style {
-        color: .Some(col(t.text_muted_rgb)), font: ui.Font.sized(11.0, ui.FACE_REGULAR), text_trim: .Cap,
+        color: .Some(muted_readable_col(t)), font: ui.Font.sized(11.0, ui.FACE_REGULAR), text_trim: .Cap,
     })
-    let n: u64 = m.rex.coord_items.len()
+    let row_hit_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(col(t.surface_rgb)), radius: 5.0,
+        pad: ui.Insets { left: 4.0, top: 2.0, right: 4.0, bottom: 2.0, specified: true },
+    })
     let latest_preview: str = if n > 0u64 {
-        let last = m.rex.coord_items[n - 1u64]
-        "${last.agent} [${last.kind}]: ${truncate_str(last.text, 64u64)}"
+        let last = m.rex.coord_items[scoped_coords[n - 1u64]]
+        "${last.agent} [${last.kind}]: ${truncate_str(last.text, 72u64)}"
     } else {
         "Post updates via `vein coord post note <agent> <msg>`"
     }
@@ -3733,26 +4213,57 @@ priv fn draw_mission_coord_strip(m: VeinModel, mut v: ui.View<VeinMsg>) {
 
         if m.mission_coord_expanded && n > 0u64 {
             let mono_st: ui.StyleId = v.style(ui.Style {
-                color: .Some(col(t.text_muted_rgb)), font: ui.Font.sized(10.0, ui.FACE_MONO), text_trim: .Cap,
+                color: .Some(muted_readable_col(t)), font: ui.Font.sized(10.0, ui.FACE_MONO), text_trim: .Cap,
             })
             let body_st: ui.StyleId = v.style(ui.Style {
                 color: .Some(col(t.text_dim_rgb)), font: ui.Font.sized(11.0, ui.FACE_REGULAR), text_trim: .Cap,
             })
-            v.scroll("cs_list", ui.Box { w: .Fill, h: .Fixed { pt: 92.0 }, gap: 4.0 }) { mut v =>
+            v.scroll("cs_list", ui.Box { w: .Fill, h: .Fixed { pt: 92.0 }, gap: 3.0 }) { mut v =>
                 let shown: u64 = 0u64
                 let idx: u64 = n
                 while idx > 0u64 && shown < 20u64 {
                     idx -= 1u64
                     shown += 1u64
-                    let ci = m.rex.coord_items[idx]
-                    v.row_ix(ci.id + 180_000u64, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    let ci = m.rex.coord_items[scoped_coords[idx]]
+                    v.row_ix(ci.id + 180_000u64, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: row_hit_st }) { mut v =>
                         v.text("ts", format_hms_utc(ci.ts_secs), mono_st)
                         v.text("ag", "${ci.agent} [${ci.kind}]", lbl_st)
-                        v.text("tx", truncate_str(ci.text, 90u64), body_st)
+                        v.text("tx", truncate_str(ci.text, 96u64), body_st)
+                    }
+                    if !ci.block_id.is_empty() {
+                        if m.rex.find_block_meta_idx(ci.block_id) is .Some(cmi) {
+                            v.on_click(VeinMsg.JumpToMetaTerminal(cmi))
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+priv fn draw_mission_filter_chips(
+    m: VeinModel,
+    n_att: u64,
+    n_wrk: u64,
+    n_don: u64,
+    n_idl: u64,
+    n_tasks: u64,
+    chip_on_st: ui.StyleId,
+    chip_off_st: ui.StyleId,
+    mut v: ui.View<VeinMsg>,
+) {
+    let total_panes: u64 = n_att + n_wrk + n_don + n_idl
+    let all_lbl: str = if (m.mission_tab is .Board) && n_tasks > 0u64 {
+        "Panes ${total_panes} · Tasks ${n_tasks}"
+    } else {
+        "All ${total_panes}"
+    }
+    v.row("mb_c", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+        v.button_styled("mf_all", all_lbl, if m.mission_filter is .All { chip_on_st } else { chip_off_st }, VeinMsg.SetMissionFilter(.All))
+        v.button_styled("mf_att", "Blocked ${n_att}", if m.mission_filter is .Attention { chip_on_st } else { chip_off_st }, VeinMsg.SetMissionFilter(.Attention))
+        v.button_styled("mf_wrk", "Working ${n_wrk}", if m.mission_filter is .Working { chip_on_st } else { chip_off_st }, VeinMsg.SetMissionFilter(.Working))
+        v.button_styled("mf_don", "Done ${n_don}", if m.mission_filter is .Done { chip_on_st } else { chip_off_st }, VeinMsg.SetMissionFilter(.Done))
+        v.button_styled("mf_idl", "Idle ${n_idl}", if m.mission_filter is .Idle { chip_on_st } else { chip_off_st }, VeinMsg.SetMissionFilter(.Idle))
     }
 }
 
@@ -3777,6 +4288,13 @@ priv fn draw_mission_view(m: VeinModel, ws_w: f32, ws_h: f32, mut v: ui.View<Vei
         else { n_idl += 1u64 }
         if mission_matches_filter(st, m.mission_filter) {
             scoped.push(i)
+        }
+    }
+    let n_tasks: u64 = 0u64
+    for ci in 0u64..m.rex.coord_items.len() {
+        let item = m.rex.coord_items[ci]
+        if (item.kind == "task" || item.kind == "blocker" || item.kind == "claim") && coord_item_in_scope(m, item, active_sid) {
+            n_tasks += 1u64
         }
     }
 
@@ -3804,7 +4322,7 @@ priv fn draw_mission_view(m: VeinModel, ws_w: f32, ws_h: f32, mut v: ui.View<Vei
     })
     let chip_off_st: ui.StyleId = v.style(ui.Style {
         bg: .Some(ui.Color.clear()), hover_bg: .Some(col(t.surface_rgb)),
-        color: .Some(col(t.text_muted_rgb)), hover_color: .Some(col(t.text_dim_rgb)), radius: 6.0,
+        color: .Some(muted_readable_col(t)), hover_color: .Some(col(t.text_dim_rgb)), radius: 6.0,
         pad: ui.Insets { left: 7.0, top: 3.5, right: 7.0, bottom: 3.5, specified: true },
         font: ui.Font.sized(10.5, ui.FACE_MEDIUM), text_trim: .Cap,
     })
@@ -3834,6 +4352,7 @@ priv fn draw_mission_view(m: VeinModel, ws_w: f32, ws_h: f32, mut v: ui.View<Vei
     } else {
         "Workspace"
     }
+    let inline_filters: bool = ws_w >= 920.0
 
     v.col("vein_mission", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
         // Slim 40pt Telemetry & Controls Header
@@ -3846,14 +4365,8 @@ priv fn draw_mission_view(m: VeinModel, ws_w: f32, ws_h: f32, mut v: ui.View<Vei
                 v.button_styled("mt_scp", if m.mission_all_sessions { "All Workspaces" } else { active_ws_lbl }, act_st, VeinMsg.ToggleMissionScope)
             }
 
-            if ws_w >= 860.0 {
-                v.row("mb_c", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
-                    v.button_styled("mf_all", "All ${n_att + n_wrk + n_don + n_idl}", if m.mission_filter is .All { chip_on_st } else { chip_off_st }, VeinMsg.SetMissionFilter(.All))
-                    v.button_styled("mf_att", "Blocked ${n_att}", if m.mission_filter is .Attention { chip_on_st } else { chip_off_st }, VeinMsg.SetMissionFilter(.Attention))
-                    v.button_styled("mf_wrk", "Working ${n_wrk}", if m.mission_filter is .Working { chip_on_st } else { chip_off_st }, VeinMsg.SetMissionFilter(.Working))
-                    v.button_styled("mf_don", "Done ${n_don}", if m.mission_filter is .Done { chip_on_st } else { chip_off_st }, VeinMsg.SetMissionFilter(.Done))
-                    v.button_styled("mf_idl", "Idle ${n_idl}", if m.mission_filter is .Idle { chip_on_st } else { chip_off_st }, VeinMsg.SetMissionFilter(.Idle))
-                }
+            if inline_filters {
+                draw_mission_filter_chips(m, n_att, n_wrk, n_don, n_idl, n_tasks, chip_on_st, chip_off_st, mut v)
             }
 
             v.row("mb_r", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
@@ -3862,11 +4375,18 @@ priv fn draw_mission_view(m: VeinModel, ws_w: f32, ws_h: f32, mut v: ui.View<Vei
             }
         }
 
+        // Responsive 2nd ribbon row so status filters are NEVER hidden on narrow/1080p viewports!
+        if !inline_filters {
+            v.row("m_flt_row", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, gap: 6.0, align: .Center, style: bar_st }) { mut v =>
+                draw_mission_filter_chips(m, n_att, n_wrk, n_don, n_idl, n_tasks, chip_on_st, chip_off_st, mut v)
+            }
+        }
+
         // Main Mission Body
         v.col("m_body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             match m.mission_tab {
                 .Topology => draw_mission_topology(m, scoped.view_of(), ws_w, ws_h, mut v),
-                .Board => draw_mission_board(m, scoped.view_of(), mut v),
+                .Board => draw_mission_board(m, scoped.view_of(), ws_w, mut v),
             }
         }
 
@@ -3894,25 +4414,95 @@ pub fn vein_log_matches_scope(entry: RexLogEntry, active_sid: str, all_sessions:
     all_sessions || active_sid.is_empty() || entry.session_id.is_empty() || entry.session_id == active_sid
 }
 
-priv fn draw_logs_view(m: VeinModel, mut v: ui.View<VeinMsg>) {
+/// Complete log row predicate shared with `main.blood` (`CopyLogsVisible`) so copied rows match visible rows 1:1.
+pub fn vein_log_matches_all(
+    entry: RexLogEntry,
+    active_sid: str,
+    all_sessions: bool,
+    filter: VeinLogFilter,
+    query: str,
+    frozen_seq: u64,
+) -> bool {
+    if !vein_log_matches_scope(entry, active_sid, all_sessions) {
+        return false
+    }
+    if frozen_seq > 0u64 && entry.seq > frozen_seq {
+        return false
+    }
+    if !log_matches_filter(entry, filter) {
+        return false
+    }
+    let q: str = std.text.trim(query)
+    if !q.is_empty() {
+        let hay: str = "${entry.kind} ${entry.app_name} ${entry.summary} ${entry.detail}"
+        if !str_contains_ci(hay, q) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn draw_logs_view(m: VeinModel, ws_w: f32, mut v: ui.View<VeinMsg>) {
     let t: VeinThemeConfig = m.theme
     let active_sid: str = m.rex.active_session_id() ?? ""
     let active_ws_lbl: str = if !active_sid.is_empty() {
-        truncate_str(session_display_name(m.rex, active_sid), 18u64)
+        truncate_str(session_display_name(m.rex, active_sid), 16u64)
     } else {
         "Workspace"
     }
+    let eff_frozen: u64 = if m.log_follow { 0u64 } else { m.log_frozen_seq }
     let matched: Vec<u64> = []
+    let total_matched: u64 = 0u64
     if !(m.log_filter is .Pty) {
         let idx: u64 = m.rex.logs.len()
-        while idx > 0u64 && matched.len() < 120u64 {
+        while idx > 0u64 {
             idx -= 1u64
             let entry = m.rex.logs[idx]
-            if vein_log_matches_scope(entry, active_sid, m.logs_all_sessions) && log_matches_filter(entry, m.log_filter) {
-                matched.push(idx)
+            if vein_log_matches_all(entry, active_sid, m.logs_all_sessions, m.log_filter, m.log_query, eff_frozen) {
+                total_matched += 1u64
+                if matched.len() < 256u64 {
+                    matched.push(idx)
+                }
+            }
+        }
+        // Insertion-sort descending by `seq` so timestamps never invert even if seeded out-of-order.
+        let si: u64 = 1u64
+        while si < matched.len() {
+            let cur_li: u64 = matched[si]
+            let cur_seq: u64 = m.rex.logs[cur_li].seq
+            let sj: u64 = si
+            while sj > 0u64 && m.rex.logs[matched[sj - 1u64]].seq < cur_seq {
+                matched[sj] = matched[sj - 1u64]
+                sj -= 1u64
+            }
+            matched[sj] = cur_li
+            si += 1u64
+        }
+    }
+
+    let pty_panes: u64 = 0u64
+    let pty_lines_total: u64 = 0u64
+    if m.log_filter is .Pty {
+        let pq: str = std.text.trim(m.log_query)
+        for mi in 0u64..m.rex.block_meta.len() {
+            let bm = m.rex.block_meta[mi]
+            if !m.logs_all_sessions && !active_sid.is_empty() && bm.session_id != active_sid {
+                continue
+            }
+            let lines: Vec<str> = m.rex.pane_tail_lines(bm.block_id, 8u64)
+            let pane_hits: u64 = 0u64
+            for li in 0u64..lines.len() {
+                if pq.is_empty() || str_contains_ci(lines[li], pq) {
+                    pane_hits += 1u64
+                }
+            }
+            if pane_hits > 0u64 {
+                pty_panes += 1u64
+                pty_lines_total += pane_hits
             }
         }
     }
+
     let bar_st: ui.StyleId = v.style(ui.Style {
         bg: .Some(col(t.card_rgb)),
         border: .Some(col(t.border_rgb)),
@@ -3923,7 +4513,7 @@ priv fn draw_logs_view(m: VeinModel, mut v: ui.View<VeinMsg>) {
     })
     let chip_off_st: ui.StyleId = v.style(ui.Style {
         bg: .Some(ui.Color.clear()), hover_bg: .Some(col(t.surface_rgb)),
-        color: .Some(col(t.text_muted_rgb)), hover_color: .Some(col(t.text_dim_rgb)), radius: 6.0,
+        color: .Some(muted_readable_col(t)), hover_color: .Some(col(t.text_dim_rgb)), radius: 6.0,
         pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0, specified: true },
         font: ui.Font.sized(11.0, ui.FACE_MEDIUM), text_trim: .Cap,
     })
@@ -3947,6 +4537,15 @@ priv fn draw_logs_view(m: VeinModel, mut v: ui.View<VeinMsg>) {
         pad: ui.Insets { left: 8.0, top: 4.0, right: 8.0, bottom: 4.0, specified: true },
         font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), text_trim: .Cap,
     })
+    let search_pill_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(col(t.bg_rgb)),
+        hover_bg: .Some(col(t.surface_rgb)),
+        border: .Some(if m.log_search_focused { card_focus_border(t) } else { col(t.border_rgb) }),
+        border_w: if m.log_search_focused { 1.0 } else { 0.75 },
+        radius: 6.5,
+        pad: ui.Insets { left: 7.0, top: 0.0, right: 8.0, bottom: 0.0, specified: true },
+        clip_children: true,
+    })
     let stream_st: ui.StyleId = v.style(ui.Style {
         bg: .Some(col(t.card_rgb)),
         border: .Some(col(t.border_rgb)),
@@ -3956,25 +4555,53 @@ priv fn draw_logs_view(m: VeinModel, mut v: ui.View<VeinMsg>) {
         clip_children: true,
     })
     let ts_st: ui.StyleId = v.style(ui.Style {
-        color: .Some(col(t.text_muted_rgb)), font: ui.Font.sized(10.5, ui.FACE_MONO), text_trim: .Cap,
+        color: .Some(muted_readable_col(t)), font: ui.Font.sized(10.5, ui.FACE_MONO), text_trim: .Cap,
     })
     let sum_st: ui.StyleId = v.style(ui.Style {
         color: .Some(col(t.text_rgb)), font: ui.Font.sized(11.5, ui.FACE_MONO), text_trim: .Cap,
     })
     let det_st: ui.StyleId = v.style(ui.Style {
-        color: .Some(col(t.text_muted_rgb)), font: ui.Font.sized(11.0, ui.FACE_MONO), text_trim: .Cap,
+        bg: .Some(col(t.surface_rgb)),
+        color: .Some(muted_readable_col(t)),
+        radius: 4.0,
+        pad: ui.Insets { left: 5.0, top: 1.5, right: 5.0, bottom: 1.5, specified: true },
+        font: ui.Font.sized(10.0, ui.FACE_MONO),
+        text_trim: .Cap,
     })
     let row_st: ui.StyleId = v.style(ui.Style {
         bg: .Some(ui.Color.clear()), hover_bg: .Some(col(t.surface_rgb)), radius: 5.0,
         pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0, specified: true },
         clip_children: true,
     })
+    let row_foc_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(col(t.surface_hover_rgb)),
+        border: .Some(pill_active_border(t)),
+        border_w: 0.75,
+        radius: 5.0,
+        pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0, specified: true },
+        clip_children: true,
+    })
+
+    // Dynamic text budgets scaled to available canvas width (zero arbitrary 68-char ceiling!)
+    let dyn_chars: u64 = if ws_w > 340.0 { ((ws_w - 280.0) / 6.7).to_u64() } else { 42u64 }
+    let sum_cap: u64 = if dyn_chars >= 48u64 { dyn_chars } else { 48u64 }
+    let det_cap: u64 = if dyn_chars > 64u64 { dyn_chars / 2u64 } else { 32u64 }
+    let pty_cap: u64 = if ws_w > 180.0 { ((ws_w - 92.0) / 6.7).to_u64() } else { 64u64 }
+    let search_w: f32 = if ws_w >= 1060.0 { 176.0 } else if ws_w >= 860.0 { 132.0 } else { 104.0 }
+    let cnt_lbl: str = if m.log_filter is .Pty {
+        "${pty_lines_total} lines · ${pty_panes} panes"
+    } else if total_matched > matched.len() {
+        "${matched.len()} of ${total_matched} events"
+    } else {
+        "${matched.len()} events"
+    }
+    let scope_lbl: str = if m.logs_all_sessions { "Scope: All" } else { "Scope: ${active_ws_lbl}" }
 
     v.col("vein_logs", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
-        // Top Filter Bar
+        // Top Filter, Search & Actions Bar
         v.row("lg_bar", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, gap: 8.0, align: .Center, justify: .SpaceBetween, style: bar_st }) { mut v =>
             v.row("lg_flts", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
-                v.button_styled("lg_scp", if m.logs_all_sessions { "All" } else { active_ws_lbl }, act_st, VeinMsg.ToggleLogsScope)
+                v.button_styled("lg_scp", scope_lbl, act_st, VeinMsg.ToggleLogsScope)
                 v.button_styled("lf_all", "All", if m.log_filter is .All { chip_on_st } else { chip_off_st }, VeinMsg.SetLogFilter(.All))
                 v.button_styled("lf_att", "Attention", if m.log_filter is .Attention { chip_on_st } else { chip_off_st }, VeinMsg.SetLogFilter(.Attention))
                 v.button_styled("lf_sts", "Status", if m.log_filter is .Status { chip_on_st } else { chip_off_st }, VeinMsg.SetLogFilter(.Status))
@@ -3983,7 +4610,30 @@ priv fn draw_logs_view(m: VeinModel, mut v: ui.View<VeinMsg>) {
                 v.button_styled("lf_pty", "PTY Tail", if m.log_filter is .Pty { chip_on_st } else { chip_off_st }, VeinMsg.SetLogFilter(.Pty))
             }
             v.row("lg_acts", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                let cnt_lbl: str = if m.log_filter is .Pty { "${m.rex.logs.len()} events" } else { "${matched.len()} events" }
+                // Interactive Search Pill (`/` shortcut or click)
+                v.row("lg_srch", ui.Box {
+                    w: .Fixed { pt: search_w }, h: .Fixed { pt: 26.0 }, gap: 5.0, align: .Center, style: search_pill_st,
+                }) { mut v =>
+                    draw_icon_search(if m.log_search_focused { col(t.text_dim_rgb) } else { muted_readable_col(t) }, mut v)
+                    if m.log_query.is_empty() {
+                        let ph_st: ui.StyleId = v.style(ui.Style {
+                            color: .Some(muted_readable_col(t)), font: ui.Font.sized(10.5, ui.FACE_REGULAR), text_trim: .Cap,
+                        })
+                        v.text("lg_sph", if m.log_search_focused { "Filter logs..." } else { "/ Filter..." }, ph_st)
+                    } else {
+                        let q_st: ui.StyleId = v.style(ui.Style {
+                            color: .Some(col(t.text_rgb)), font: ui.Font.sized(10.5, ui.FACE_MONO), text_trim: .Cap,
+                        })
+                        v.text("lg_sq", truncate_str(m.log_query, 18u64), q_st)
+                    }
+                    if m.log_search_focused {
+                        let caret_st: ui.StyleId = v.style(ui.Style { bg: .Some(col(t.accent_rgb)), radius: 1.0 })
+                        v.rect("lg_caret", ui.Box { w: .Fixed { pt: 1.5 }, h: .Fixed { pt: 12.0 }, style: caret_st })
+                        v.decorative()
+                    }
+                }
+                v.on_click(VeinMsg.ToggleLogSearch)
+
                 v.text("lg_cnt", cnt_lbl, ts_st)
                 v.button_styled("lg_fol", if m.log_follow { "Follow: On" } else { "Follow: Off" }, if m.log_follow { fol_on_st } else { act_st }, VeinMsg.ToggleLogFollow)
                 v.button_styled("lg_cpy", "Copy", act_st, VeinMsg.CopyLogsVisible)
@@ -3994,8 +4644,9 @@ priv fn draw_logs_view(m: VeinModel, mut v: ui.View<VeinMsg>) {
         // Main Stream Card
         v.scroll("lg_stream", ui.Box { w: .Fill, h: .Fill, gap: 2.0, style: stream_st }) { mut v =>
             if m.log_filter is .Pty {
-                // Live Multi-Pane PTY Tail Mode (directly from live `pane.term`, workspace-scoped)
+                // Live Multi-Pane PTY Tail Mode (workspace-scoped + query-filtered)
                 let drew_pty: bool = false
+                let pq: str = std.text.trim(m.log_query)
                 let hdr_st: ui.StyleId = v.style(ui.Style {
                     color: .Some(col(t.text_dim_rgb)), font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), text_trim: .Cap,
                 })
@@ -4004,7 +4655,13 @@ priv fn draw_logs_view(m: VeinModel, mut v: ui.View<VeinMsg>) {
                     if !m.logs_all_sessions && !active_sid.is_empty() && bm.session_id != active_sid {
                         continue
                     }
-                    let lines: Vec<str> = m.rex.pane_tail_lines(bm.block_id, 6u64)
+                    let raw_lines: Vec<str> = m.rex.pane_tail_lines(bm.block_id, 8u64)
+                    let lines: Vec<str> = []
+                    for li in 0u64..raw_lines.len() {
+                        if pq.is_empty() || str_contains_ci(raw_lines[li], pq) {
+                            lines.push(raw_lines[li].clone())
+                        }
+                    }
                     if lines.is_empty() { continue }
                     drew_pty = true
                     let win_lbl: str = window_display_name(m.rex, bm.session_id, bm.window_id)
@@ -4016,7 +4673,7 @@ priv fn draw_logs_view(m: VeinModel, mut v: ui.View<VeinMsg>) {
                     }) { mut v =>
                         v.row("ph", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, gap: 7.0, align: .Center, style: row_st }) { mut v =>
                             draw_program_badge(badge, 16.0, mut v)
-                            v.text("pt", truncate_str(raw_t, 56u64), hdr_st)
+                            v.text("pt", truncate_str(raw_t, sum_cap), hdr_st)
                             v.text("pw", win_lbl, ts_st)
                         }
                         v.on_click(VeinMsg.JumpToMetaTerminal(mi))
@@ -4025,19 +4682,23 @@ priv fn draw_logs_view(m: VeinModel, mut v: ui.View<VeinMsg>) {
                                 w: .Fill, h: .Fixed { pt: 20.0 }, align: .Center,
                                 pad: ui.Insets { left: 28.0, top: 0.0, right: 8.0, bottom: 0.0, specified: true },
                             }) { mut v =>
-                                v.text("lt", truncate_str(lines[li], 110u64), sum_st)
+                                v.text("lt", truncate_str(lines[li], pty_cap), sum_st)
                             }
                         }
                     }
                 }
                 if !drew_pty {
-                    v.text("lg_p_emp", "No live terminal panes in this workspace.", det_st)
+                    let emp_st: ui.StyleId = v.style(ui.Style {
+                        color: .Some(muted_readable_col(t)), font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+                        pad: ui.Insets.all(14.0),
+                    })
+                    v.text("lg_p_emp", "No matching live terminal output in this scope.", emp_st)
                 }
             } else {
-                // Structured Rex Event + Coordination Log Stream (newest first, workspace-scoped)
+                // Structured Rex Event + Coordination Log Stream (descending `seq`, workspace-scoped)
                 if matched.is_empty() {
                     let emp_st: ui.StyleId = v.style(ui.Style {
-                        color: .Some(col(t.text_muted_rgb)), font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+                        color: .Some(muted_readable_col(t)), font: ui.Font.sized(12.0, ui.FACE_REGULAR),
                         pad: ui.Insets.all(14.0),
                     })
                     v.text("lg_empty", "No matching log events yet. Live Rex events and `vein log emit` stream here automatically.", emp_st)
@@ -4045,6 +4706,7 @@ priv fn draw_logs_view(m: VeinModel, mut v: ui.View<VeinMsg>) {
                     for k in 0u64..matched.len() {
                         let li: u64 = matched[k]
                         let e = m.rex.logs[li]
+                        let is_kb: bool = k == m.logs_focus_idx
                         let badge: ProgramBadge = infer_program_badge(e.app_name, "", "", e.summary)
                         let (k_bg, k_fg) = if e.level >= 3u8 {
                             (col(0x2F141Au32), col(0xF07188u32))
@@ -4063,16 +4725,27 @@ priv fn draw_logs_view(m: VeinModel, mut v: ui.View<VeinMsg>) {
                             font: ui.Font.sized(9.0, ui.FACE_SEMIBOLD), text_trim: .Cap,
                         })
                         let kind_tag: str = std.text.ascii_upper_str(e.kind)
+                        let row_sum_cap: u64 = if !e.detail.is_empty() && sum_cap > det_cap + 16u64 {
+                            sum_cap - det_cap / 2u64
+                        } else {
+                            sum_cap
+                        }
 
                         v.row_ix(e.seq + 220_000u64, ui.Box {
-                            w: .Fill, h: .Fixed { pt: 25.0 }, gap: 8.0, align: .Center, style: row_st,
+                            w: .Fill, h: .Fixed { pt: 25.0 }, gap: 8.0, align: .Center, justify: .SpaceBetween,
+                            style: if is_kb { row_foc_st } else { row_st },
                         }) { mut v =>
-                            v.text("ts", format_hms_utc(e.ts_secs), ts_st)
-                            draw_program_badge(badge, 15.0, mut v)
-                            v.text("kd", kind_tag, kind_st)
-                            v.text("sm", truncate_str(e.summary, 68u64), sum_st)
+                            v.row("lgl", ui.Box {
+                                w: .Fill, h: .Fill, gap: 8.0, align: .Center,
+                                style: v.style(ui.Style { clip_children: true }),
+                            }) { mut v =>
+                                v.text("ts", format_hms_utc(e.ts_secs), ts_st)
+                                draw_program_badge(badge, 15.0, mut v)
+                                v.text("kd", kind_tag, kind_st)
+                                v.text("sm", truncate_str(e.summary, row_sum_cap), sum_st)
+                            }
                             if !e.detail.is_empty() {
-                                v.text("dt", truncate_str(e.detail, 46u64), det_st)
+                                v.text("dt", truncate_str(e.detail, det_cap), det_st)
                             }
                         }
                         if !e.block_id.is_empty() {
@@ -4177,7 +4850,7 @@ priv fn draw_session_switcher(m: VeinModel, mut v: ui.View<VeinMsg>) {
     let host_lbl: str = host_display_label(m.rex)
 
     let backdrop_st: ui.StyleId = v.style(ui.Style {
-        bg: .Some(col_a(0x050609u32, 0.36)), overlay: true, blocks_input: true,
+        bg: .Some(col_a(0x050609u32, 0.56)), overlay: true, blocks_input: true,
     })
     let pop_w: f32 = if m.win_w > 340.0 { 292.0 } else { 260.0 }
     let pop_x: f32 = if vein_sidebar_width(m) > 0.0 { 12.0 } else { 38.0 }
@@ -4295,7 +4968,7 @@ priv fn draw_session_switcher(m: VeinModel, mut v: ui.View<VeinMsg>) {
                                 }
                                 if !e.is_create {
                                     if e.session_idx is .Some(si) && si < 9u64 {
-                                        v.text("sw_num", "${si + 1u64}", kbd_st)
+                                        v.text("sw_num", "C-${si + 1u64}", kbd_st)
                                     }
                                 }
                             }
@@ -4753,7 +5426,7 @@ priv fn draw_prompt_modal(m: VeinModel, mut v: ui.View<VeinMsg>) {
 }
 
 // ---------------------------------------------------------------------------
-// Right-Click Pane Context Menu & Transient Action Toast Pill
+// Right-Click Pane Context Menu, Status/Error Banner & Semantic Toast Pill
 // ---------------------------------------------------------------------------
 
 priv fn draw_ctx_menu_row(
@@ -4761,23 +5434,34 @@ priv fn draw_ctx_menu_row(
     label: str,
     shortcut: str,
     destructive: bool,
+    is_sel: bool,
     t: VeinThemeConfig,
     msg: VeinMsg,
     mut v: ui.View<VeinMsg>,
 ) {
-    let row_st: ui.StyleId = v.style(ui.Style {
-        bg: .Some(ui.Color.clear()),
-        hover_bg: .Some(if destructive { col_a(0xD92648u32, 0.16) } else { col(t.surface_hover_rgb) }),
-        radius: 6.0,
-        pad: ui.Insets { left: 9.0, top: 0.0, right: 9.0, bottom: 0.0, specified: true },
-    })
+    let row_st: ui.StyleId = if is_sel {
+        v.style(ui.Style {
+            bg: .Some(if destructive { col_a(0xD92648u32, 0.20) } else { col(t.surface_hover_rgb) }),
+            border: .Some(if destructive { col_a(0xD92648u32, 0.45) } else { pill_active_border(t) }),
+            border_w: 0.75,
+            radius: 6.0,
+            pad: ui.Insets { left: 9.0, top: 0.0, right: 9.0, bottom: 0.0, specified: true },
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.clear()),
+            hover_bg: .Some(if destructive { col_a(0xD92648u32, 0.16) } else { col(t.surface_hover_rgb) }),
+            radius: 6.0,
+            pad: ui.Insets { left: 9.0, top: 0.0, right: 9.0, bottom: 0.0, specified: true },
+        })
+    }
     let lbl_st: ui.StyleId = v.style(ui.Style {
         color: .Some(if destructive { col(0xF07188u32) } else { col(t.text_rgb) }),
         font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
         text_trim: .Cap,
     })
     let sc_st: ui.StyleId = v.style(ui.Style {
-        color: .Some(col(t.text_muted_rgb)),
+        color: .Some(muted_readable_col(t)),
         font: ui.Font.sized(10.0, ui.FACE_MONO),
         text_trim: .Cap,
     })
@@ -4794,8 +5478,8 @@ priv fn draw_ctx_menu_row(
 
 priv fn draw_context_menu(m: VeinModel, mut v: ui.View<VeinMsg>) {
     let t: VeinThemeConfig = m.theme
-    let menu_w: f32 = 204.0
-    let est_h: f32 = 314.0
+    let menu_w: f32 = 216.0
+    let est_h: f32 = 372.0
     let margin: f32 = 8.0
     let raw_x: f32 = if std.f32.is_finite(m.ctx_menu_x) { m.ctx_menu_x } else { margin }
     let raw_y: f32 = if std.f32.is_finite(m.ctx_menu_y) { m.ctx_menu_y } else { margin }
@@ -4803,6 +5487,7 @@ priv fn draw_context_menu(m: VeinModel, mut v: ui.View<VeinMsg>) {
     let max_y: f32 = if m.win_h > est_h + margin { m.win_h - est_h - margin } else { margin }
     let x: f32 = if raw_x < margin { margin } else if raw_x > max_x { max_x } else { raw_x }
     let y: f32 = if raw_y < margin { margin } else if raw_y > max_y { max_y } else { raw_y }
+    let sel: u64 = m.ctx_menu_idx
 
     let backdrop_st: ui.StyleId = v.style(ui.Style {
         bg: .Some(ui.Color.clear()),
@@ -4833,9 +5518,10 @@ priv fn draw_context_menu(m: VeinModel, mut v: ui.View<VeinMsg>) {
             pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true },
         }) { mut v =>
             v.col("ctx_card", ui.Box { w: .Fixed { pt: menu_w }, h: .Hug, gap: 1.0, style: menu_st }) { mut v =>
-                draw_ctx_menu_row("ctx_cp", "Copy", "C-S-C", false, t, VeinMsg.CtxCopy, mut v)
-                draw_ctx_menu_row("ctx_ps", "Paste", "C-S-V", false, t, VeinMsg.CtxPaste, mut v)
-                draw_ctx_menu_row("ctx_cv", "Copy Visible", "", false, t, VeinMsg.CtxCopyVisible, mut v)
+                draw_ctx_menu_row("ctx_cp", "Copy", "C-S-C", false, sel == 0u64, t, VeinMsg.CtxCopy, mut v)
+                draw_ctx_menu_row("ctx_ps", "Paste", "C-S-V", false, sel == 1u64, t, VeinMsg.CtxPaste, mut v)
+                draw_ctx_menu_row("ctx_cv", "Copy Visible", "", false, sel == 2u64, t, VeinMsg.CtxCopyVisible, mut v)
+                draw_ctx_menu_row("ctx_fn", "Find in Terminal", "C-S-F", false, sel == 3u64, t, VeinMsg.OpenFind, mut v)
 
                 v.col("ctx_div1_w", ui.Box {
                     w: .Fill, h: .Hug,
@@ -4845,9 +5531,10 @@ priv fn draw_context_menu(m: VeinModel, mut v: ui.View<VeinMsg>) {
                     v.decorative()
                 }
 
-                draw_ctx_menu_row("ctx_bid", "Copy Pane ID", "", false, t, VeinMsg.CtxCopyBlockId, mut v)
-                draw_ctx_menu_row("ctx_sid", "Copy Session ID", "", false, t, VeinMsg.CtxCopySessionId, mut v)
-                draw_ctx_menu_row("ctx_cwd", "Copy Path (CWD)", "", false, t, VeinMsg.CtxCopyCwd, mut v)
+                draw_ctx_menu_row("ctx_bid", "Copy Pane ID", "", false, sel == 4u64, t, VeinMsg.CtxCopyBlockId, mut v)
+                draw_ctx_menu_row("ctx_sid", "Copy Session ID", "", false, sel == 5u64, t, VeinMsg.CtxCopySessionId, mut v)
+                draw_ctx_menu_row("ctx_cwd", "Copy Path (CWD)", "", false, sel == 6u64, t, VeinMsg.CtxCopyCwd, mut v)
+                draw_ctx_menu_row("ctx_reh", "Refresh / Re-hydrate", "", false, sel == 7u64, t, VeinMsg.RehydrateActiveWindow, mut v)
 
                 v.col("ctx_div2_w", ui.Box {
                     w: .Fill, h: .Hug,
@@ -4857,11 +5544,77 @@ priv fn draw_context_menu(m: VeinModel, mut v: ui.View<VeinMsg>) {
                     v.decorative()
                 }
 
-                draw_ctx_menu_row("ctx_sr", "Split Right", "C-S-D", false, t, VeinMsg.CtxSplitRight, mut v)
-                draw_ctx_menu_row("ctx_sd", "Split Down", "C-S-E", false, t, VeinMsg.CtxSplitDown, mut v)
-                draw_ctx_menu_row("ctx_zm", "Zoom Pane", "C-S-Z", false, t, VeinMsg.CtxZoom, mut v)
-                draw_ctx_menu_row("ctx_cl", "Close Pane", "C-S-W", true, t, VeinMsg.CtxClose, mut v)
+                draw_ctx_menu_row("ctx_sr", "Split Right", "C-S-D", false, sel == 8u64, t, VeinMsg.CtxSplitRight, mut v)
+                draw_ctx_menu_row("ctx_sd", "Split Down", "C-S-E", false, sel == 9u64, t, VeinMsg.CtxSplitDown, mut v)
+                draw_ctx_menu_row("ctx_zm", "Zoom Pane", "C-S-Z", false, sel == 10u64, t, VeinMsg.CtxZoom, mut v)
+                draw_ctx_menu_row("ctx_cl", "Close Pane", "C-S-W", true, sel == 11u64, t, VeinMsg.CtxClose, mut v)
             }
+        }
+    }
+}
+
+priv fn draw_status_banner(m: VeinModel, mut v: ui.View<VeinMsg>) {
+    let t: VeinThemeConfig = m.theme
+    if !m.rex.connected {
+        let ban_st: ui.StyleId = v.style(ui.Style {
+            bg: .Some(col(0x28131Bu32)),
+            border: .Some(col(0x4E2231u32)),
+            border_w: 0.75,
+            pad: ui.Insets { left: 12.0, top: 0.0, right: 10.0, bottom: 0.0, specified: true },
+            clip_children: true,
+        })
+        let dot_st: ui.StyleId = v.style(ui.Style { bg: .Some(col(0xF07188u32)), radius: 3.5 })
+        let msg_st: ui.StyleId = v.style(ui.Style {
+            color: .Some(col(0xF8D5DCu32)), font: ui.Font.sized(11.5, ui.FACE_MEDIUM), text_trim: .Cap,
+        })
+        let btn_st: ui.StyleId = v.style(ui.Style {
+            bg: .Some(col(t.accent_rgb)), hover_bg: .Some(col(t.accent_hover_rgb)),
+            color: .Some(col(0xFFFFFFu32)), radius: 5.5,
+            pad: ui.Insets { left: 9.0, top: 3.5, right: 9.0, bottom: 3.5, specified: true },
+            font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), text_trim: .Cap,
+        })
+        let err_msg: str = match m.rex.last_error {
+            .Some(e) => if !e.is_empty() { "Disconnected from Rex · ${truncate_str(e, 72u64)}" } else { "Disconnected from Rex server" },
+            .None => "Disconnected from Rex server",
+        }
+        v.row("vein_banner_dis", ui.Box {
+            w: .Fill, h: .Fixed { pt: VEIN_STATUS_BANNER_H_PT }, gap: 8.0, align: .Center, justify: .SpaceBetween, style: ban_st,
+        }) { mut v =>
+            v.row("bd_l", ui.Box { w: .Fill, h: .Fill, gap: 7.0, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                v.rect("bd_dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot_st })
+                v.decorative()
+                v.text("bd_msg", err_msg, msg_st)
+            }
+            v.button_styled("bd_rec", "Reconnect", btn_st, VeinMsg.Reconnect)
+        }
+    } else if !m.config_error.is_empty() {
+        let ban_st: ui.StyleId = v.style(ui.Style {
+            bg: .Some(col(0x2B2112u32)),
+            border: .Some(col(0x523E1Eu32)),
+            border_w: 0.75,
+            pad: ui.Insets { left: 12.0, top: 0.0, right: 10.0, bottom: 0.0, specified: true },
+            clip_children: true,
+        })
+        let dot_st: ui.StyleId = v.style(ui.Style { bg: .Some(col(0xF59E0Bu32)), radius: 3.5 })
+        let msg_st: ui.StyleId = v.style(ui.Style {
+            color: .Some(col(0xFDE68Au32)), font: ui.Font.sized(11.5, ui.FACE_MEDIUM), text_trim: .Cap,
+        })
+        let btn_st: ui.StyleId = v.style(ui.Style {
+            bg: .Some(col(0x3D2E16u32)), hover_bg: .Some(col(0x4F3B1Cu32)),
+            border: .Some(col_a(0xF59E0Bu32, 0.45)), border_w: 0.75,
+            color: .Some(col(0xFDE68Au32)), radius: 5.5,
+            pad: ui.Insets { left: 9.0, top: 3.5, right: 9.0, bottom: 3.5, specified: true },
+            font: ui.Font.sized(10.5, ui.FACE_MEDIUM), text_trim: .Cap,
+        })
+        v.row("vein_banner_cfg", ui.Box {
+            w: .Fill, h: .Fixed { pt: VEIN_STATUS_BANNER_H_PT }, gap: 8.0, align: .Center, justify: .SpaceBetween, style: ban_st,
+        }) { mut v =>
+            v.row("bc_l", ui.Box { w: .Fill, h: .Fill, gap: 7.0, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                v.rect("bc_dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot_st })
+                v.decorative()
+                v.text("bc_msg", "Config error: ${truncate_str(m.config_error, 84u64)}", msg_st)
+            }
+            v.button_styled("bc_dis", "Dismiss", btn_st, VeinMsg.DismissConfigError)
         }
     }
 }
@@ -4869,13 +5622,20 @@ priv fn draw_context_menu(m: VeinModel, mut v: ui.View<VeinMsg>) {
 priv fn draw_toast_pill(m: VeinModel, mut v: ui.View<VeinMsg>) {
     if m.toast_text.is_empty() { return }
     let t: VeinThemeConfig = m.theme
+    let (dot_rgb, bdr_rgb, bg_rgb) = if m.toast_level >= 2u8 {
+        (0xF07188u32, 0x4E2231u32, 0x1D1116u32)
+    } else if m.toast_level == 1u8 {
+        (0xF59E0Bu32, 0x4F3B1Cu32, 0x1E1810u32)
+    } else {
+        (0x34D399u32, 0x2A2C3Cu32, 0x14151Du32)
+    }
     let wrap_st: ui.StyleId = v.style(ui.Style {
         overlay: true,
         blocks_input: false,
     })
     let pill_st: ui.StyleId = v.style(ui.Style {
-        bg: .Some(col_a(0x14151Du32, 0.96)),
-        border: .Some(col(0x2A2C3Cu32)),
+        bg: .Some(col_a(bg_rgb, 0.96)),
+        border: .Some(col(bdr_rgb)),
         border_w: 1.0,
         radius: 999.0,
         pad: ui.Insets { left: 11.0, top: 6.0, right: 12.0, bottom: 6.0, specified: true },
@@ -4886,7 +5646,7 @@ priv fn draw_toast_pill(m: VeinModel, mut v: ui.View<VeinMsg>) {
         blocks_input: false,
     })
     let dot_st: ui.StyleId = v.style(ui.Style {
-        bg: .Some(col(0x34D399u32)),
+        bg: .Some(col(dot_rgb)),
         radius: 3.5,
         overlay: true,
         blocks_input: false,
@@ -4924,6 +5684,7 @@ pub fn vein_draw(m: VeinModel, mut v: ui.View<VeinMsg>) {
     let root_st: ui.StyleId = v.style(ui.Style { bg: .Some(col(t.bg_rgb)), clip_children: true })
     let sb_w: f32 = vein_sidebar_width(m)
     let top_h: f32 = vein_topbar_height(m)
+    let ban_h: f32 = vein_status_banner_height(m)
     let gap: f32 = vein_pane_gap(m)
     let (_, _, ws_w, ws_h) = vein_workspace_origin(m)
 
@@ -4935,6 +5696,9 @@ pub fn vein_draw(m: VeinModel, mut v: ui.View<VeinMsg>) {
             v.col("vein_main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 if top_h > 0.0 {
                     draw_topbar(m, top_h, mut v)
+                }
+                if ban_h > 0.0 {
+                    draw_status_banner(m, mut v)
                 }
 
                 let ws_pad: ui.Insets = ui.Insets {
@@ -4950,7 +5714,7 @@ pub fn vein_draw(m: VeinModel, mut v: ui.View<VeinMsg>) {
                             draw_mission_view(m, ws_w, ws_h, mut v)
                         }
                         .Logs => {
-                            draw_logs_view(m, mut v)
+                            draw_logs_view(m, ws_w, mut v)
                         }
                         .Terminals => {
                             let drew_term: bool = false

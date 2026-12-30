@@ -77,7 +77,7 @@ Usage:
   ./dev.sh view <mode>            Shorthand for \`./dev.sh cmd view <terminals|mission|logs>\`
   ./dev.sh trace <op>             Shorthand for \`./dev.sh cmd trace <on|off|dump|clear>\`
   ./dev.sh inject <action...>     Shorthand for \`./dev.sh cmd inject <action...>\`
-  ./dev.sh qa [all|wave2|inspect|trace|scroll|palette|theme|mission|logs|coord|skill|link X Y]
+  ./dev.sh qa [all|wave2|security|inspect|trace|scroll|palette|theme|mission|logs|coord|skill|link X Y]
                                   Run automated interactive QA checks via control socket & CLI
   ./dev.sh build                  Incremental dev build + hot-swap if Vein is running
   ./dev.sh help                   Print this help
@@ -89,8 +89,8 @@ Live control commands (via ./dev.sh cmd ...):
   ./dev.sh cmd view terminals | mission | logs
   ./dev.sh cmd mission topology | board
   ./dev.sh cmd coord status
-  ./dev.sh cmd 'coord post handoff codex finished proto'
-  ./dev.sh cmd 'coord task in_flight ui build board'
+  ./dev.sh cmd 'coord post [--block <id>] handoff codex finished proto'
+  ./dev.sh cmd 'coord task [--block <id>] in_flight ui build board'
   ./dev.sh cmd 'log emit info cli hello world'
   ./dev.sh cmd logs [N]
   ./dev.sh cmd layout smart-split | rebalance
@@ -345,6 +345,11 @@ def run_theme(snap):
             fail("theme.set", f"unexpected reply: {r2!r}")
         else:
             ok("theme.set", r2)
+        r_bad = send('set {"bg_rgb":"#zzzzzz"}')
+        if r_bad.startswith("err"):
+            ok("theme.set_validation", r_bad)
+        else:
+            fail("theme.set_validation", f"expected err on invalid color, got {r_bad!r}")
     finally:
         send("reload")
         if orig:
@@ -465,17 +470,44 @@ def run_skill():
     else:
         skip("cli.live_ctl", f"socket {sock_path} not running")
 
+def run_security():
+    import stat as pystat
+    d_mode = pystat.S_IMODE(os.stat(os.path.dirname(sock_path)).st_mode)
+    s_mode = pystat.S_IMODE(os.stat(sock_path).st_mode)
+    if d_mode == 0o700:
+        ok("sec.dir_mode", "0700")
+    else:
+        fail("sec.dir_mode", f"expected 0700, got {oct(d_mode)}")
+    if s_mode == 0o600:
+        ok("sec.sock_mode", "0600")
+    else:
+        fail("sec.sock_mode", f"expected 0600, got {oct(s_mode)}")
+    for label, cmd in (
+        ("sec.screenshot_traversal", "screenshot /tmp/../escape.png"),
+        ("sec.screenshot_non_png", "screenshot /tmp/out.txt"),
+        ("sec.invalid_color", 'set {"bg":"#zzzzzz"}'),
+        ("sec.invalid_font_range", 'set {"font_pt":99}'),
+    ):
+        resp = send(cmd)
+        if resp.startswith("err"):
+            ok(label, resp)
+        else:
+            fail(label, f"expected err reply, got {resp!r}")
+
 snap = None if suite == "skill" else run_inspect()
 if suite == "all":
     run_trace(snap)
     run_scroll(snap)
     run_palette()
     run_theme(snap)
+    run_security()
 elif suite == "wave2":
     run_mission(snap)
     run_logs(snap)
     run_coord(snap)
     run_skill()
+elif suite == "security":
+    run_security()
 elif suite == "inspect":
     pass
 elif suite == "trace":
@@ -515,7 +547,8 @@ PY
         ;;
 esac
 
-mkdir -p "$RUNTIME_DIR"
+mkdir -m 0700 -p "$RUNTIME_DIR"
+chmod 0700 "$RUNTIME_DIR"
 
 if [ ! -x "$ROOT/vein" ]; then
     echo "[dev] No $ROOT/vein binary yet — building dev binary..."

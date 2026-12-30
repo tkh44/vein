@@ -1481,22 +1481,34 @@ test "PaneState strips trailing newlines on unbracketed paste while keeping Safe
     assert set_collect_sent(actions) == "ls -la"
     actions.clear()
 
-    // Multiline paste with trailing newline still prompts SafePaste, and confirming strips trailing newline.
+    // Multiline paste with trailing newline still prompts SafePaste, and confirming preserves trailing newline.
     s.handle_input(PaneInput.Paste("echo a\necho b\n"), 20u64, mut actions)
     assert s.overlay is Overlay.SafePaste(_)
     assert actions.len() == 0u64
     s.confirm_paste(mut actions)
     assert s.overlay is Overlay.None
-    assert set_collect_sent(actions) == "echo a\recho b"
+    assert set_collect_sent(actions) == "echo a\recho b\r"
     actions.clear()
 
-    // With bracketed paste enabled, trailing newline is preserved and still triggers SafePaste.
+    // With bracketed paste enabled, trailing newline is preserved and still triggers SafePaste by default.
     set_feed_str(mut s, "\x1b[?2004h", 30u64, mut actions)
     actions.clear()
     s.handle_input(PaneInput.Paste("echo hi\n"), 35u64, mut actions)
     assert s.overlay is Overlay.SafePaste(_)
     s.confirm_paste(mut actions)
     assert set_collect_sent(actions) == "\x1b[200~echo hi\n\x1b[201~"
+    actions.clear()
+
+    // Opt-in `safepaste_ignore_bracketed_newlines` skips SafePaste for bracketed multiline pastes
+    // without embedded control bytes or bracket-end, while still guarding unsafe payloads.
+    s.safepaste_ignore_bracketed_newlines = true
+    s.handle_input(PaneInput.Paste("line1\nline2\n"), 40u64, mut actions)
+    assert s.overlay is Overlay.None
+    assert set_collect_sent(actions) == "\x1b[200~line1\nline2\n\x1b[201~"
+    actions.clear()
+    s.handle_input(PaneInput.Paste("x\x1b[201~y"), 45u64, mut actions)
+    assert s.overlay is Overlay.SafePaste(_)
+    s.cancel_overlay()
 }
 
 test "PaneState.selected_html emits sanitized bold/color spans without javascript URIs and respects DEC 2026 hold" {

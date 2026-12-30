@@ -9,7 +9,10 @@ priv const in_HOST_MOD_CMD: u32 = 1u32
 priv const in_HOST_MOD_SHIFT: u32 = 2u32
 priv const in_HOST_MOD_OPT: u32 = 4u32
 priv const in_HOST_MOD_CTRL: u32 = 8u32
-priv const in_HOST_MOD_MASK: u32 = in_HOST_MOD_CMD | in_HOST_MOD_SHIFT | in_HOST_MOD_OPT | in_HOST_MOD_CTRL
+/// Optional lock-key modifier bits in `HostEvent.mods` (disjoint from bits 0..4 and bits 16..22).
+pub const HOST_MOD_CAPS_LOCK: u32 = 32u32
+pub const HOST_MOD_NUM_LOCK: u32 = 64u32
+priv const in_HOST_MOD_MASK: u32 = in_HOST_MOD_CMD | in_HOST_MOD_SHIFT | in_HOST_MOD_OPT | in_HOST_MOD_CTRL | HOST_MOD_CAPS_LOCK | HOST_MOD_NUM_LOCK
 priv const in_DISCRETE_WHEEL_PT: f32 = 40.0
 priv const in_DISCRETE_LINES_PER_STEP: f32 = 3.0
 priv const in_DEFAULT_CELL_W: f32 = 8.4
@@ -389,8 +392,8 @@ pub fn mods_from_host_for(bits: u32, platform: HostPlatform) -> vt.KeyMods {
         alt: (bits & in_HOST_MOD_OPT) != 0u32,
         ctrl,
         super_key,
-        caps_lock: false,
-        num_lock: false,
+        caps_lock: (bits & HOST_MOD_CAPS_LOCK) != 0u32,
+        num_lock: (bits & HOST_MOD_NUM_LOCK) != 0u32,
         alt_side: .Either,
     }
 }

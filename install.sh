@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and install Vein (release binary, ~/.local/bin/vein symlink, desktop entry).
+# Build and install Vein (standalone release binary in ~/.local/bin/vein + desktop entry).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -7,7 +7,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 
 BIN_DIR="$HOME/.local/bin"
 APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-WGPU_PREFIX="$HOME/.local/wgpu-native"
+WGPU_DIR="${WGPU_PREFIX:-${WGPU_HOME:-$HOME/.local/wgpu-native}}"
 REX_SOCK="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/rex/server.sock"
 
 echo "[vein] Checking build prerequisites..."
@@ -16,24 +16,71 @@ if ! command -v blood >/dev/null 2>&1; then
     echo "       Install Blood from https://github.com/anomalyco/blood/tree/dev" >&2
     exit 1
 fi
+echo "[vein]   blood: $(blood --version 2>/dev/null | head -n1 || echo 'found')"
+
 if ! command -v clang >/dev/null 2>&1; then
     echo "error: 'clang' not found in PATH (Clang 19+ required)" >&2
     exit 1
 fi
-if [ ! -f "$WGPU_PREFIX/lib/libwgpu_native.so" ] && [ ! -f "$WGPU_PREFIX/lib/libwgpu_native.a" ]; then
-    echo "error: wgpu-native v29 not found under $WGPU_PREFIX" >&2
-    echo "       Download wgpu-linux-x86_64-release.zip (v29.0.1.1) from:" >&2
-    echo "       https://github.com/gfx-rs/wgpu-native/releases" >&2
-    echo "       and extract into $WGPU_PREFIX" >&2
-    exit 1
+CLANG_VER_LINE="$(clang --version 2>/dev/null | head -n1 || true)"
+CLANG_MAJOR="$(printf '%s\n' "$CLANG_VER_LINE" | sed -nE 's/.*clang version ([0-9]+).*/\1/p')"
+echo "[vein]   clang: ${CLANG_VER_LINE:-found}"
+if [ -n "$CLANG_MAJOR" ] && [ "$CLANG_MAJOR" -lt 19 ]; then
+    echo "[vein] Warning: Clang $CLANG_MAJOR detected; Clang 19+ is recommended." >&2
 fi
 
+if { [ ! -f "$WGPU_DIR/lib/libwgpu_native.so" ] && [ ! -f "$WGPU_DIR/lib/libwgpu_native.a" ]; } \
+    || [ ! -f "$WGPU_DIR/include/webgpu/webgpu.h" ]; then
+    echo "error: wgpu-native v29 not found under $WGPU_DIR" >&2
+    echo "       Download wgpu-linux-x86_64-release.zip (v29.0.1.1) from:" >&2
+    echo "       https://github.com/gfx-rs/wgpu-native/releases" >&2
+    echo "       and extract into $WGPU_DIR (or set WGPU_PREFIX / WGPU_HOME)" >&2
+    exit 1
+fi
+echo "[vein]   wgpu-native: $WGPU_DIR"
+
+if command -v pkg-config >/dev/null 2>&1; then
+    MISSING_PKGS=""
+    for pkg in wayland-client xkbcommon harfbuzz freetype2 fontconfig; do
+        if ! pkg-config --exists "$pkg" 2>/dev/null; then
+            MISSING_PKGS="${MISSING_PKGS:+$MISSING_PKGS }$pkg"
+        fi
+    done
+    if [ -n "$MISSING_PKGS" ]; then
+        echo "[vein] Warning: missing pkg-config dev libraries: $MISSING_PKGS" >&2
+        echo "       Build may fail without Wayland/xkbcommon/HarfBuzz/FreeType/Fontconfig headers." >&2
+    fi
+fi
+
+echo "[vein] Checking runtime helpers..."
+for helper in setsid xdg-open wl-copy wl-paste; do
+    if ! command -v "$helper" >/dev/null 2>&1; then
+        case "$helper" in
+            wl-copy|wl-paste)
+                echo "[vein] Note: '$helper' not found (install 'wl-clipboard' for unfocused clipboard fallback)."
+                ;;
+            xdg-open)
+                echo "[vein] Note: 'xdg-open' not found (install 'xdg-utils' for Ctrl+Click link/file opening)."
+                ;;
+            setsid)
+                echo "[vein] Note: 'setsid' not found (install 'util-linux' for detached link launching)."
+                ;;
+        esac
+    fi
+done
+
 echo "[vein] Building release binary..."
-"$ROOT/build.sh" release
+WGPU_PREFIX="$WGPU_DIR" "$ROOT/build.sh" release
 
 mkdir -p "$BIN_DIR" "$APPS_DIR"
-ln -sfn "$ROOT/vein" "$BIN_DIR/vein"
-echo "[vein] Installed symlink: $BIN_DIR/vein -> $ROOT/vein"
+# Atomic install of a standalone binary copy (replaces any legacy symlink or running binary cleanly,
+# and prevents ./build.sh dev or ./test.sh from ever overwriting ~/.local/bin/vein).
+STAGE_BIN="$BIN_DIR/.vein.install.$$"
+trap 'rm -f "$STAGE_BIN"' EXIT
+install -Dm755 "$ROOT/vein" "$STAGE_BIN"
+mv -f "$STAGE_BIN" "$BIN_DIR/vein"
+trap - EXIT
+echo "[vein] Installed binary: $BIN_DIR/vein"
 
 cat > "$APPS_DIR/vein.desktop" <<EOF
 [Desktop Entry]

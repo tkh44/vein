@@ -37,7 +37,10 @@ _Static_assert(EV_SCROLL == UI_INBOX_EV_SCROLL, "EV_SCROLL must match UI_INBOX_E
 _Static_assert(EV_KEY == UI_INBOX_EV_KEY, "EV_KEY must match UI_INBOX_EV_KEY");
 _Static_assert(EV_TEXT == UI_INBOX_EV_TEXT, "EV_TEXT must match UI_INBOX_EV_TEXT");
 _Static_assert(EV_QUIT == UI_INBOX_EV_QUIT, "EV_QUIT must match UI_INBOX_EV_QUIT");
-_Static_assert((UI_BUTTON_MASK & (MOD_PRIMARY | MOD_SHIFT | MOD_ALT | MOD_SUPER | MOD_REPEAT)) == 0u, "UI_BUTTON_MASK/MOD_* overlap");
+#define MOD_CAPS_LOCK 32u
+#define MOD_NUM_LOCK  64u
+_Static_assert((UI_BUTTON_MASK & (MOD_PRIMARY | MOD_SHIFT | MOD_ALT | MOD_SUPER | MOD_REPEAT | MOD_CAPS_LOCK | MOD_NUM_LOCK)) == 0u, "UI_BUTTON_MASK/MOD_* overlap");
+_Static_assert(((UI_WHEEL_PHASE_MASK | UI_WHEEL_MOMENTUM_MASK | UI_WHEEL_PRECISE) & (MOD_PRIMARY | MOD_SHIFT | MOD_ALT | MOD_SUPER | MOD_REPEAT | MOD_CAPS_LOCK | MOD_NUM_LOCK)) == 0u, "UI_WHEEL_*/MOD_* overlap");
 
 static UiHostTable g_shells = UI_HOST_TABLE_INIT;
 
@@ -621,6 +624,8 @@ UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st) {
     if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0) m |= MOD_SHIFT;
     if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0) m |= MOD_ALT;
     if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE) > 0) m |= MOD_SUPER;
+    if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_CAPS, XKB_STATE_MODS_EFFECTIVE) > 0) m |= MOD_CAPS_LOCK;
+    if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_NUM, XKB_STATE_MODS_EFFECTIVE) > 0) m |= MOD_NUM_LOCK;
     return m;
 }
 
@@ -761,16 +766,16 @@ static xkb_keysym_t linux_evdev_us_sym(uint32_t key) {
     return (xkb_keysym_t)(unsigned char)map[ev];
 }
 
-// Resolves Ctrl/Super chords (including Ctrl+Shift and Ctrl+Alt at level < 2): unshifts
-// Shift-consumed level-1 keys to the active layout's level 0 (matching macOS; Windows differs
-// on AZERTY VK 0..9, yielding '1' vs '&' here), then maps non-Latin active layouts to level 0
-// of the keymap's first Latin layout (preserving AZERTY/QWERTZ/Dvorak), or US QWERTY when none
-// is loaded. Plain typing, bare Shift/Alt, level >= 2 (AltGr), and Latin layouts stay untouched;
+// Resolves Ctrl/Alt/Super chords (including Ctrl+Shift, Alt+Shift, and Ctrl+Alt at level < 2):
+// unshifts Shift-consumed level-1 keys to the active layout's level 0 (matching macOS; Windows
+// differs on AZERTY VK 0..9, yielding '1' vs '&' here), then maps non-Latin active layouts to
+// level 0 of the keymap's first Latin layout (preserving AZERTY/QWERTZ/Dvorak), or US QWERTY when
+// none is loaded. Plain typing, bare Shift, level >= 2 (AltGr), and Latin layouts stay untouched;
 // x11_linux.c's core_override (xmodmap) path calls key_down_sym_repeat directly and skips this.
 static xkb_keysym_t linux_chord_sym(struct xkb_state *st, uint32_t key, xkb_keysym_t sym) {
     if (!st) return sym;
     uint32_t mods = xkb_mods(st);
-    if ((mods & (MOD_PRIMARY | MOD_SUPER)) == 0u || named_key_code(sym) != 0) return sym;
+    if ((mods & (MOD_PRIMARY | MOD_ALT | MOD_SUPER)) == 0u || named_key_code(sym) != 0) return sym;
     struct xkb_keymap *map = xkb_state_get_keymap(st);
     if (!map) return sym;
     xkb_layout_index_t key_lay = xkb_state_key_get_layout(st, key);
@@ -834,20 +839,20 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
     uint64_t ts = mono_ns();
     if (compose_key(s, sym, mods, is_repeat, ts)) return;
     int32_t named = named_key_code(sym);
-    if ((sym == XKB_KEY_F11 && mods == 0u) || ((mods & (MOD_PRIMARY | MOD_SUPER)) == (MOD_PRIMARY | MOD_SUPER) && (sym == XKB_KEY_f || sym == XKB_KEY_F))) {
+    if ((mods & (MOD_PRIMARY | MOD_SUPER)) == (MOD_PRIMARY | MOD_SUPER) && (sym == XKB_KEY_f || sym == XKB_KEY_F)) {
         if (!is_repeat) (void)toggle_fullscreen(s);
     } else if (named != 0) {
         push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = named, .t_ns = ts });
-    } else if ((mods & (MOD_PRIMARY | MOD_SUPER)) != 0) {
-        // Ctrl or Super chords emit the given keysym lowercased (key_down_repeat already resolves
-        // Shift-consumed level-1 keys and non-Latin layouts; X11 core_override skips both).
+    } else if ((mods & (MOD_PRIMARY | MOD_ALT | MOD_SUPER)) != 0) {
+        // Ctrl, Alt, or Super chords emit the given keysym lowercased (key_down_repeat already
+        // resolves Shift-consumed level-1 keys and non-Latin layouts; X11 core_override skips both).
         uint32_t ch = xkb_keysym_to_utf32(sym);
         if (ch >= 'A' && ch <= 'Z') ch += 32u;
         if (linux_is_chord_scalar(ch)) {
             push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = (int32_t)ch, .t_ns = ts });
         }
     } else {
-        // The character with Shift and Alt applied; a key that types nothing is not text.
+        // Plain or Shift-modified text; a key that types nothing is not text.
         push_text(s, text_ch, ev_mods, ts);
     }
 }
@@ -2561,6 +2566,14 @@ uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
     sync_x11_min_size(s);
     configure_x11_window_size(s);
     resize_gpu_for_shell(s);
+    if (s->w_pt > 0u && s->h_pt > 0u) {
+        push(s, (HostEvent){
+            .kind = EV_RESIZE,
+            .a = (int32_t)(s->w_pt * 16u),
+            .b = (int32_t)(s->h_pt * 16u),
+            .t_ns = mono_ns(),
+        });
+    }
     return 1u;
 }
 

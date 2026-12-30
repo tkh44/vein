@@ -676,3 +676,139 @@ test "resolve_block_display_title formats agent app + cwd basename instead of ge
         "/home/tkh/Work/vein",
     ) == "tkh@tkh-asus-roggm700tz:~/Work/vein"
 }
+
+test "Wave 1 audit fixes: nonce==0, omitted total, ECMA-48 prefix, tail-jump, floating layers, int error code, OSC 7501 sanitize, theme polarity, layout argv" {
+    // 1. Reject channel_nonce == 0 in WELCOME
+    let wel0: Vec<u8> = Vec.filled<u8>(32u64, 0u8)
+    wel0[0u64] = 0x81u8
+    assert parse_data_welcome_nonce(wel0.view_of()) is .None
+
+    // 2. Omitted "total" when eof == false must NOT default to content.len()
+    let fc_opt = parse_format_chunk("{\"id\":7,\"content\":\"abc\",\"eof\":false}")
+    assert fc_opt is .Some(_)
+    if fc_opt is .Some(fc) {
+        assert !fc.eof
+        assert fc.total == 0u64
+        assert fc.blob_id == .Some(7u64)
+    }
+    let bc_opt = parse_blob_read_chunk("{\"id\":7,\"data\":\"xyz\",\"eof\":false}")
+    assert bc_opt is .Some(_)
+    if bc_opt is .Some(bc) {
+        assert !bc.eof
+        assert bc.total == 0u64
+    }
+
+    // 3. ECMA-48 0x20..=0x2F intermediates in extract_leading_vt_setup_prefix (ESC % G, ESC SP F, ESC ( B)
+    let ecma: str = "\x1b%G\x1b F\x1b(B\x1b[?2004hvisible line\n"
+    let pref: Vec<u8> = extract_leading_vt_setup_prefix(ecma)
+    let pstr: str = std.text.from_utf8_slice(pref.view_of()) catch { _ => "" }
+    assert pstr == "\x1b%G\x1b F\x1b(B\x1b[?2004h"
+
+    // 4. sanitize_tail_jump_chunk skips partial first line + prepends SGR reset
+    let tj: Vec<u8> = sanitize_tail_jump_chunk("partial mid-line fragment\nclean next line\n")
+    let tjs: str = std.text.from_utf8_slice(tj.view_of()) catch { _ => "" }
+    assert tjs == "\x1b[0mclean next line\n"
+
+    // 5. Floating layers skipped from w.blocks and focused_block_id/zoomed_block_id clamped to tiled blocks
+    let float_view_json = """
+    {
+      "view": {
+        "revision": 4,
+        "session_id": "session:fl",
+        "label": "float-test",
+        "active_window_id": "window:1",
+        "windows": [
+          {
+            "window_id": "window:1",
+            "label": "main",
+            "focused_block_id": "block:float1",
+            "zoomed_block_id": "block:float1",
+            "layers": [
+              {
+                "kind": "tiled",
+                "layout": { "rect": [0, 0, 1, 1], "block_id": "block:tiled1" },
+                "blocks": [
+                  { "block_id": "block:tiled1", "label": "shell", "creator_name": "com.superlogical.terminal", "flavor": "com.superlogical.terminal.shell" }
+                ]
+              },
+              {
+                "kind": "floating",
+                "layout": { "rect": [0.2, 0.2, 0.5, 0.5], "block_id": "block:float1" },
+                "blocks": [
+                  { "block_id": "block:float1", "label": "popup", "creator_name": "com.superlogical.terminal", "flavor": "com.superlogical.terminal.shell" }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+    """
+    let fv_opt = parse_session_view_payload(float_view_json)
+    assert fv_opt is .Some(_)
+    if fv_opt is .Some(fv) {
+        assert fv.windows.len() == 1u64
+        assert fv.windows[0u64].blocks.len() == 1u64
+        assert fv.windows[0u64].blocks[0u64].block_id == "block:tiled1"
+        assert fv.windows[0u64].focused_block_id == .Some("block:tiled1")
+        assert fv.windows[0u64].zoomed_block_id is .None
+    }
+
+    // 6. Integer RPC error code does not get misclassified as Ok
+    let int_err = "{\"type\":\"response\",\"id\":\"42\",\"error\":{\"code\":413,\"message\":\"payload too large\"}}"
+    match parse_control_msg(int_err) {
+        .Response { id, error_msg, .. } => {
+            assert id == "42"
+            assert error_msg == .Some("413: payload too large")
+        }
+        _ => { assert false }
+    }
+
+    // 7. OSC 7501 untrusted string sanitization (control stripping + length cap)
+    let dirty_ps = parse_program_status_payload("{\"records\":[{\"state\":\"working\",\"app\":\"codex\\u001b[31m\",\"title\":\"Hi\\nThere\\u0007\",\"msg\":\"ok\\u001b]52;c;abc\\u0007done\"}]}")
+    assert dirty_ps.app == "codex[31m"
+    assert dirty_ps.title == "Hi There"
+    assert !dirty_ps.msg.contains("\x1b")
+    assert !dirty_ps.msg.contains("\x07")
+    assert sanitize_untrusted_meta_str("abcdefghij", 4u64) == "abcd"
+
+    // 8. Theme scheme polarity detection
+    assert infer_theme_scheme("#f8fafc") == "light"
+    assert infer_theme_scheme("#111118") == "dark"
+    assert build_terminal_set_theme_payload("s", "b", "#f8fafc", "#111118", "").contains("\"scheme\":\"light\"")
+    assert build_terminal_set_theme_payload("s", "b", "#111118", "#eceef4", "").contains("\"scheme\":\"dark\"")
+
+    // 9. Layout argv array support, shell-string guard, validation, and empty-session export
+    let argv_spec = """
+    {"session":"safe","windows":[{"label":"ed","layout":{"type":"pane","label":"vim","command":["nvim","main.blood"]}}]}
+    """
+    match parse_layout_spec_to_rex_create_opts(argv_spec, false) {
+        .Ok(p) => {
+            assert p.contains("\"command\":[\"nvim\",\"main.blood\"]")
+            assert !p.contains("/bin/sh")
+        }
+        .Err(_) => { assert false }
+    }
+
+    let sh_spec = """
+    {"session":"sh","windows":[{"label":"w","layout":{"type":"pane","command":"echo hi"}}]}
+    """
+    assert parse_layout_spec_to_rex_create_opts(sh_spec, false) is .Err(_)
+    assert parse_layout_spec_to_rex_create_opts(sh_spec, true) is .Ok(_)
+
+    // Malformed direction / command / layout rejected
+    assert parse_layout_spec_to_rex_create_opts("{\"windows\":[{\"layout\":{\"type\":\"split\",\"direction\":\"diagonal\",\"before\":{\"type\":\"pane\"},\"after\":{\"type\":\"pane\"}}}]}", false) is .Err(_)
+    assert parse_layout_spec_to_rex_create_opts("{\"windows\":[{\"layout\":{\"type\":\"pane\",\"command\":[]}}]}", false) is .Err(_)
+    assert parse_layout_spec_to_rex_create_opts("{\"windows\":[{\"layout\":\"bad\"}]}", false) is .Err(_)
+
+    // Export of empty session produces valid round-trippable layout
+    let empty_view = RexSessionView {
+        revision: 1u64,
+        session_id: "session:empty",
+        label: "empty-sess",
+        active_window_id: .None,
+        windows: [],
+    }
+    let exported_empty = export_session_layout_json(empty_view, [])
+    assert parse_layout_spec_to_rex_create_opts(exported_empty, false) is .Ok(_)
+}
