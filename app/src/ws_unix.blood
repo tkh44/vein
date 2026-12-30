@@ -6,14 +6,76 @@ priv const WS_RX_BUF_CAP: u64 = 65_536u64
 priv const WS_MAX_READ_ITERS: u64 = 32u64
 priv const WS_MAX_TX_QUEUE_BYTES: u64 = 8_388_608u64
 
-/// Resolve the local Rex server socket path (`$XDG_RUNTIME_DIR/rex/server.sock`,
-/// falling back to `/run/user/<uid>/rex/server.sock`).
-pub fn default_rex_socket_path() -> str needs { std.sys.Env, std.os.Libc } {
-    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(dir) && !dir.is_empty() {
-        return "${dir}/rex/server.sock"
+/// Strips a leading `unix://` or `unix:` prefix and trims surrounding whitespace from `$REX_SERVER`.
+pub fn normalize_rex_server_path(raw: str) -> str {
+    let trimmed: str = std.text.trim(raw)
+    if trimmed.is_empty() {
+        return ""
     }
-    let uid: u32 = std.os.current_euid() ?? 0u32
-    "/run/user/${uid}/rex/server.sock"
+    let bytes: Vec<u8> = std.bytes.of_str(trimmed)
+    if std.text.starts_with(trimmed, "unix://") && bytes.len() > 7u64 {
+        return std.text.from_utf8_slice(bytes.view_of()[7u64..bytes.len()]) catch { _ => "" }
+    }
+    if std.text.starts_with(trimmed, "unix:") && bytes.len() > 5u64 {
+        return std.text.from_utf8_slice(bytes.view_of()[5u64..bytes.len()]) catch { _ => "" }
+    }
+    trimmed
+}
+
+/// Resolve the local Rex server socket path across Linux, macOS, and Windows:
+/// - Always honors `$REX_SERVER` (stripping leading `unix://` / `unix:`).
+/// - macOS: checks `$HOME/Library/Application Support/rex/server.sock`, `$TMPDIR/rex/server.sock`,
+///   then `$XDG_RUNTIME_DIR/rex/server.sock`.
+/// - Windows: returns `$REX_SERVER` (or `""` until Named Pipe transport is wired).
+/// - Linux: `$XDG_RUNTIME_DIR/rex/server.sock`, falling back to `/run/user/<uid>/rex/server.sock`.
+pub fn default_rex_socket_path() -> str needs { std.sys.Env, std.os.Libc } {
+    if std.sys.Env.var("REX_SERVER") is .Some(env_srv) {
+        let norm: str = normalize_rex_server_path(env_srv)
+        if !norm.is_empty() {
+            return norm
+        }
+    }
+    match std.os.target() {
+        .Windows => {
+            return ""
+        }
+        .MacOs => {
+            let home_sock: str = ""
+            if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+                home_sock = "${home}/Library/Application Support/rex/server.sock"
+                if (std.os.exists(home_sock) catch { _ => false }) {
+                    return home_sock
+                }
+            }
+            if std.sys.Env.var("TMPDIR") is .Some(tmpd) && !tmpd.is_empty() {
+                let raw: Vec<u8> = std.bytes.of_str(tmpd)
+                let end: u64 = raw.len()
+                while end > 1u64 && raw[end - 1u64] == '/' {
+                    end -= 1u64
+                }
+                let clean_tmp: str = std.text.from_utf8_slice(raw.view_of()[0u64..end]) catch { _ => tmpd }
+                let tmp_sock: str = "${clean_tmp}/rex/server.sock"
+                if (std.os.exists(tmp_sock) catch { _ => false }) {
+                    return tmp_sock
+                }
+            }
+            if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(dir) && !dir.is_empty() {
+                return "${dir}/rex/server.sock"
+            }
+            if !home_sock.is_empty() {
+                return home_sock
+            }
+            let uid: u32 = std.os.current_euid() ?? 0u32
+            return "/tmp/rex-${uid}/server.sock"
+        }
+        _ => {
+            if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(dir) && !dir.is_empty() {
+                return "${dir}/rex/server.sock"
+            }
+            let uid: u32 = std.os.current_euid() ?? 0u32
+            return "/run/user/${uid}/rex/server.sock"
+        }
+    }
 }
 
 priv fn random_nonce16() -> [u8; 16] needs { std.sys.Random } {

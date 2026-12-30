@@ -558,15 +558,6 @@ priv fn lc_apply_full_json(
     .Ok((out, out_preset, out_copy_on_select, out_smart_ctrl_c))
 }
 
-/// Applies a full or partial JSON config object onto `base` (clamping out-of-range numbers).
-/// Supports `"preset"`, `"#RRGGBB"` hex strings or numeric values for `*_rgb`, and layout floats.
-pub fn VeinThemeConfig.apply_json(base: VeinThemeConfig, json_text: str) -> Result<VeinThemeConfig, str> {
-    match lc_apply_full_json(base, "vein-obsidian", true, true, json_text, false) {
-        .Ok((cfg, _, _, _)) => .Ok(cfg),
-        .Err(e) => .Err(e),
-    }
-}
-
 priv fn lc_format_config_json(
     cfg: VeinThemeConfig,
     preset_name: str,
@@ -613,14 +604,35 @@ pub fn VeinThemeConfig.to_json(cfg: VeinThemeConfig, preset_name: str) -> str {
 // Private runtime/config path resolution & 0700/0600 directory/file helpers
 // ---------------------------------------------------------------------------
 
-/// Resolves Vein's private runtime directory (`$XDG_RUNTIME_DIR/vein`, falling back ONLY
-/// to `/run/user/<euid>/vein` — never world-writable `/tmp`). Returns `""` if unavailable.
+/// Resolves Vein's private runtime directory across Linux, macOS, and Windows:
+/// - Linux/POSIX: `$XDG_RUNTIME_DIR/vein`, falling back to `/run/user/<euid>/vein`.
+/// - macOS: `$XDG_RUNTIME_DIR/vein`, falling back to `$HOME/Library/Caches/vein`.
+/// - Windows: `%LOCALAPPDATA%\vein`.
+/// Never falls back to world-writable `/tmp`. Returns `""` if unavailable.
 pub fn vein_runtime_dir() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows {
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(dir) {
+            let clean: str = std.text.trim(dir)
+            if !clean.is_empty() {
+                return "${clean}\\vein"
+            }
+        }
+        return ""
+    }
     if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(dir) {
         let clean: str = std.text.trim(dir)
         if !clean.is_empty() {
             return "${clean}/vein"
         }
+    }
+    if std.os.target() is .MacOs {
+        if std.sys.Env.var("HOME") is .Some(home) {
+            let clean: str = std.text.trim(home)
+            if !clean.is_empty() {
+                return "${clean}/Library/Caches/vein"
+            }
+        }
+        return ""
     }
     match std.os.current_euid() {
         .Some(uid) => "/run/user/${uid}/vein",
@@ -628,9 +640,22 @@ pub fn vein_runtime_dir() -> str needs { std.sys.Env } {
     }
 }
 
-/// Resolves `~/.config/vein/config.json` (honoring `$XDG_CONFIG_HOME` / `$HOME`).
-/// Never falls back to shared `/tmp`; returns `""` if neither env var is set.
-pub fn default_vein_config_path() -> str needs { std.sys.Env } {
+/// Resolves Vein's config file path across Linux, macOS, and Windows:
+/// - Windows: `%APPDATA%\vein\config.json`.
+/// - macOS: `$XDG_CONFIG_HOME/vein/config.json`, else `$HOME/.config/vein/config.json`
+///   (or `$HOME/Library/Application Support/vein/config.json` if present and `.config` is absent).
+/// - Linux/POSIX: `$XDG_CONFIG_HOME/vein/config.json` or `$HOME/.config/vein/config.json`.
+/// Never falls back to shared `/tmp`; returns `""` if unset.
+pub fn default_vein_config_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .Windows {
+        if std.sys.Env.var("APPDATA") is .Some(appdata) {
+            let clean: str = std.text.trim(appdata)
+            if !clean.is_empty() {
+                return "${clean}\\vein\\config.json"
+            }
+        }
+        return ""
+    }
     if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(cfg) {
         let clean: str = std.text.trim(cfg)
         if !clean.is_empty() {
@@ -640,23 +665,45 @@ pub fn default_vein_config_path() -> str needs { std.sys.Env } {
     if std.sys.Env.var("HOME") is .Some(home) {
         let clean: str = std.text.trim(home)
         if !clean.is_empty() {
-            return "${clean}/.config/vein/config.json"
+            let xdg_path: str = "${clean}/.config/vein/config.json"
+            if std.os.target() is .MacOs {
+                let xdg_exists: bool = std.sys.Fs.exists(xdg_path) catch { _ => false }
+                if !xdg_exists {
+                    let app_sup: str = "${clean}/Library/Application Support/vein/config.json"
+                    if std.sys.Fs.exists(app_sup) catch { _ => false } {
+                        return app_sup
+                    }
+                }
+            }
+            return xdg_path
         }
     }
     ""
 }
 
-/// Resolves `$XDG_RUNTIME_DIR/vein/state.json` (or `""` if no private runtime dir exists).
+/// Resolves Vein's private `state.json` path (or `""` if no private runtime dir exists).
 pub fn default_vein_state_path() -> str needs { std.sys.Env } {
     let dir: str = vein_runtime_dir()
     if dir.is_empty() { return "" }
+    if std.os.target() is .Windows {
+        return "${dir}\\state.json"
+    }
     "${dir}/state.json"
 }
 
-/// Ensures `dir` exists as a real non-symlink directory with exact `0700` permissions.
+/// Ensures `dir` exists as a real non-symlink directory (with exact `0700` permissions on POSIX;
+/// skips POSIX `fchmod` on Windows where user profile directories are ACL-protected).
 pub fn ensure_private_dir(dir: str) -> Result<(), str> needs { std.sys.Fs, std.os.Libc } {
     if dir.is_empty() {
         return .Err("empty private directory path")
+    }
+    if std.os.target() is .Windows {
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(dir)
+        match st_res {
+            .Ok(st) => if st.kind is .Dir { return .Ok(()) } else { return .Err("'${dir}' is not a directory") },
+            .Err(_) => return .Err("failed to create private dir '${dir}'"),
+        }
     }
     let mk_res: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(dir, LC_DIR_MODE_0700)
     if mk_res is .Err(_) {
@@ -705,19 +752,6 @@ pub fn write_default_vein_config(path: str) -> Result<(), str> needs { std.sys.F
         .Ok(_) => .Ok(()),
         .Err(_) => .Err("failed to write ${path}"),
     }
-}
-
-/// Ensures `~/.config/vein/config.json` exists, writing defaults if missing.
-pub fn ensure_default_vein_config() -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
-    let path: str = default_vein_config_path()
-    if path.is_empty() {
-        return .Err("cannot resolve config path (HOME and XDG_CONFIG_HOME unset)")
-    }
-    let ex: bool = std.sys.Fs.exists(path) catch { _ => false }
-    if !ex {
-        write_default_vein_config(path)?
-    }
-    .Ok(path)
 }
 
 // ---------------------------------------------------------------------------
@@ -886,20 +920,6 @@ pub fn VeinLiveConfig.apply_preset(mut lc: VeinLiveConfig, name: str) -> Result<
     .Ok(lc.theme != old_theme)
 }
 
-/// Writes the default config file to `lc.path` if it does not yet exist.
-/// Returns `.Ok(true)` if newly written, `.Ok(false)` if already present.
-pub fn VeinLiveConfig.write_default_if_missing(lc: VeinLiveConfig) -> Result<bool, str> needs { std.sys.Fs } {
-    if lc.path.is_empty() {
-        return .Err("empty config path")
-    }
-    let ex: bool = std.sys.Fs.exists(lc.path) catch { _ => false }
-    if ex {
-        return .Ok(false)
-    }
-    write_default_vein_config(lc.path)?
-    .Ok(true)
-}
-
 // ---------------------------------------------------------------------------
 // VeinSavedState — full UI & workspace persistence across restarts & normal quit
 // ---------------------------------------------------------------------------
@@ -1033,11 +1053,13 @@ pub fn VeinSavedState.save_to(st: VeinSavedState, path: str) -> Result<(), str> 
     let .Ok(fd) = move fd_res else {
         return .Err("failed to create temp state file ${tmp_path}")
     }
-    let chmod_res: Result<(), std.os.Errno> = try std.os.fchmod(fd.borrow().raw_fd(), LC_FILE_MODE_0600)
-    if chmod_res is .Err(_) {
-        let _ = try std.sys.Fs.close(move fd)
-        let _ = try std.sys.Fs.remove(tmp_path)
-        return .Err("failed to chmod 0600 ${tmp_path}")
+    if !(std.os.target() is .Windows) {
+        let chmod_res: Result<(), std.os.Errno> = try std.os.fchmod(fd.borrow().raw_fd(), LC_FILE_MODE_0600)
+        if chmod_res is .Err(_) {
+            let _ = try std.sys.Fs.close(move fd)
+            let _ = try std.sys.Fs.remove(tmp_path)
+            return .Err("failed to chmod 0600 ${tmp_path}")
+        }
     }
     let write_res: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, payload.view_of())
     let _ = try std.sys.Fs.close(move fd)

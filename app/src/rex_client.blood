@@ -191,7 +191,22 @@ pub struct RexClient {
     pub last_process_refresh_ns: u64,
 }
 
-priv fn read_local_hostname() -> str needs { std.os.Libc } {
+priv fn read_local_hostname() -> str needs { std.os.Libc, std.sys.Env } {
+    if std.sys.Env.var("HOSTNAME") is .Some(h) {
+        let trimmed: str = std.text.trim(h)
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    if std.sys.Env.var("COMPUTERNAME") is .Some(h) {
+        let trimmed: str = std.text.trim(h)
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    if std.os.target() is .Windows {
+        return "Local"
+    }
     let fd: i32 = try {
         std.os.Libc.open("/proc/sys/kernel/hostname", 0i32, 0u32)?
     } catch {
@@ -225,7 +240,7 @@ priv fn read_local_hostname() -> str needs { std.os.Libc } {
 }
 
 pub fn RexClient.connect(socket_path: str, move preferred_session: Option<str>) -> RexClient
-    needs { std.os.Libc, std.sys.Random }
+    needs { std.os.Libc, std.sys.Random, std.sys.Env }
 {
     let host_label: str = read_local_hostname()
     let ws_res: Result<RexWs, str> = RexWs.connect(socket_path, "/api/control", REX_CONTROL_PROTOCOL)
@@ -713,16 +728,14 @@ pub fn RexClient.pane_tail_lines(rc: RexClient, block_id: str, max_lines: u64) -
     out
 }
 
-/// Returns Vein's per-user private runtime directory (`$XDG_RUNTIME_DIR/vein` or `/run/user/<euid>/vein`).
+/// Returns Vein's per-user private runtime directory using `live_config`'s cross-platform `vein_runtime_dir()`.
 /// Never falls back to world-writable `/tmp`.
 pub fn vein_protocol_runtime_dir() -> Result<str, str> needs { std.sys.Env, std.os.Libc } {
-    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(dir) && !dir.is_empty() {
-        return .Ok("${dir}/vein")
+    let dir: str = vein_runtime_dir()
+    if !dir.is_empty() {
+        return .Ok(dir)
     }
-    if std.os.current_euid() is .Some(uid) {
-        return .Ok("/run/user/${uid}/vein")
-    }
-    .Err("XDG_RUNTIME_DIR is unset and effective UID is unavailable")
+    .Err("Vein runtime directory is unavailable")
 }
 
 pub fn default_vein_coord_path() -> str needs { std.sys.Env, std.os.Libc } {
@@ -763,7 +776,9 @@ pub fn atomic_write_private_file(dir: str, path: str, content: [u8]) -> Result<(
     if raw_fd < 0i32 {
         return .Err("could not create unique temp file for ${path}")
     }
-    let _ = try std.os.fchmod(raw_fd, 0o600u32)
+    if !(std.os.target() is .Windows) {
+        let _ = try std.os.fchmod(raw_fd, 0o600u32)
+    }
     let written: u64 = 0u64
     let write_err: Option<str> = .None
     while written < content.len() {
@@ -955,15 +970,6 @@ pub fn RexClient.add_remote_host(mut rc: RexClient, label: str, endpoint: str)
     let _ = rc.send_req("hosts.put", build_hosts_put_payload(label, endpoint), .Ignore)
 }
 
-pub fn RexClient.remove_remote_host(mut rc: RexClient, id: str)
-    needs { std.os.Libc, std.sys.Random }
-{
-    if !rc.connected || id.is_empty() {
-        return
-    }
-    let _ = rc.send_req("hosts.remove", build_hosts_remove_payload(id), .Ignore)
-}
-
 pub fn RexClient.sync_terminal_theme_with_cursor(mut rc: RexClient, bg_hex: str, fg_hex: str, cursor_hex: str)
     needs { std.os.Libc, std.sys.Random }
 {
@@ -982,12 +988,6 @@ pub fn RexClient.sync_terminal_theme_with_cursor(mut rc: RexClient, bg_hex: str,
             .Ignore,
         )
     }
-}
-
-pub fn RexClient.sync_terminal_theme(mut rc: RexClient, bg_hex: str, fg_hex: str)
-    needs { std.os.Libc, std.sys.Random }
-{
-    rc.sync_terminal_theme_with_cursor(bg_hex, fg_hex, "")
 }
 
 pub fn RexClient.move_window(mut rc: RexClient, session_id: str, window_id: str, index: u64)
@@ -1203,32 +1203,12 @@ pub fn RexClient.block_agent_msg(rc: RexClient, block_id: str) -> str {
     ""
 }
 
-pub fn RexClient.block_agent_kind(rc: RexClient, block_id: str) -> str {
-    if rc.find_pane_idx(block_id) is .Some(pi) && !rc.panes[pi].agent_kind.is_empty() {
-        return rc.panes[pi].agent_kind.clone()
-    }
-    if rc.find_block_meta_idx(block_id) is .Some(mi) {
-        return rc.block_meta[mi].agent_kind.clone()
-    }
-    ""
-}
-
 pub fn RexClient.block_agent_progress(rc: RexClient, block_id: str) -> Option<u8> {
     if rc.find_pane_idx(block_id) is .Some(pi) && rc.panes[pi].agent_progress is .Some(p) {
         return .Some(p)
     }
     if rc.find_block_meta_idx(block_id) is .Some(mi) {
         return rc.block_meta[mi].agent_progress
-    }
-    .None
-}
-
-pub fn RexClient.block_agent_updated_at(rc: RexClient, block_id: str) -> Option<u64> {
-    if rc.find_pane_idx(block_id) is .Some(pi) && rc.panes[pi].agent_updated_at is .Some(ts) {
-        return .Some(ts)
-    }
-    if rc.find_block_meta_idx(block_id) is .Some(mi) {
-        return rc.block_meta[mi].agent_updated_at
     }
     .None
 }

@@ -812,3 +812,46 @@ test "Wave 1 audit fixes: nonce==0, omitted total, ECMA-48 prefix, tail-jump, fl
     let exported_empty = export_session_layout_json(empty_view, [])
     assert parse_layout_spec_to_rex_create_opts(exported_empty, false) is .Ok(_)
 }
+
+test "Cross-platform hello platform, REX_SERVER URI normalization, coord trailing-line/cap, and RexWs non-blocking error/close state" {
+    // 1. Dynamic hello platform tag
+    let plat: str = rex_hello_platform()
+    assert plat == "linux" || plat == "macos" || plat == "windows"
+    let hello: str = build_hello_json("0.1.0")
+    assert hello.contains("\"platform\":\"${plat}\"")
+
+    // 2. $REX_SERVER URI prefix stripping
+    assert normalize_rex_server_path("unix:///run/user/1000/rex/server.sock") == "/run/user/1000/rex/server.sock"
+    assert normalize_rex_server_path("unix:/tmp/rex/server.sock") == "/tmp/rex/server.sock"
+    assert normalize_rex_server_path("  /Users/me/Library/Application Support/rex/server.sock  ") == "/Users/me/Library/Application Support/rex/server.sock"
+    assert normalize_rex_server_path("   ") == ""
+
+    // 3. `vein coord` trailing-line without '\n' parsing
+    let coord_raw: str = "{\"id\":1,\"ts\":100,\"kind\":\"claim\",\"lane\":\"in_flight\",\"agent\":\"a1\",\"target\":\"\",\"block_id\":\"b1\",\"text\":\"first\"}\n{\"id\":2,\"ts\":101,\"kind\":\"done\",\"lane\":\"done\",\"agent\":\"a2\",\"target\":\"\",\"block_id\":\"b2\",\"text\":\"trailing without newline\"}"
+    let parsed_items: Vec<RexCoordItem> = parse_coord_jsonl_items(coord_raw)
+    assert parsed_items.len() == 2u64
+    assert parsed_items[0u64].id == 1u64
+    assert parsed_items[1u64].id == 2u64
+    assert parsed_items[1u64].text == "trailing without newline"
+    assert parsed_items[1u64].block_id == "b2"
+
+    // 4. RexWs non-blocking connect error + closed state hygiene
+    provide { std.sys.Host, std.os.Libc } {
+        let missing: Result<RexWs, str> = RexWs.connect(
+            "/nonexistent/vein-unit-test-socket.sock",
+            "/api/control",
+            REX_CONTROL_PROTOCOL,
+        )
+        assert missing is .Err(_)
+    }
+
+    // 5. OSC 7501 UTF-8 boundary cap & control char sanitization (C0/C1/ESC/DEL)
+    let multi_utf8: str = "hello\u{0085}world\x1b[31m🚀🔥"
+    let clean_full: str = sanitize_untrusted_meta_str(multi_utf8, 64u64)
+    assert !clean_full.contains("\x1b")
+    assert clean_full.contains("hello")
+    assert clean_full.contains("🚀🔥")
+    // Capping mid-4-byte emoji keeps valid UTF-8 without slicing the rocket
+    let capped: str = sanitize_untrusted_meta_str("ab🚀cd", 4u64)
+    assert capped == "ab"
+}

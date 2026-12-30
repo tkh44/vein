@@ -22,8 +22,11 @@ priv const CTRL_CONN_TIMEOUT_NS: u64 = 2_000_000_000u64
 priv const CTRL_SOCK_MODE_0600: u32 = 384u32
 
 /// Resolves the control socket path: honors `VEIN_CONTROL_SOCK` if set, otherwise
-/// `${vein_runtime_dir()}/control.sock` (returning `""` if no private runtime dir exists).
+/// `${vein_runtime_dir()}/control.sock` (returning `""` on Windows or if no private runtime dir exists).
 pub fn default_vein_control_socket_path() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows {
+        return ""
+    }
     if std.sys.Env.var("VEIN_CONTROL_SOCK") is .Some(env_p) {
         let clean: str = std.text.trim(env_p)
         if !clean.is_empty() {
@@ -799,10 +802,11 @@ pub fn LiveCtrl.open() -> LiveCtrl needs { std.sys.Env, std.sys.Fs, std.os.Libc 
 }
 
 /// Opens a non-blocking, owner-only (`0700` dir / `0600` socket) Unix control socket at `path`.
+/// On Windows, returns a disabled no-op `LiveCtrl` cleanly (zero `ENOSYS` error).
 /// Probes for a live listener first so a second Vein instance never unlinks a running
 /// instance's socket; unlinks stale sockets (`ECONNREFUSED`) automatically.
 pub fn LiveCtrl.open_path(path: str) -> LiveCtrl needs { std.sys.Fs, std.os.Libc } {
-    if path.is_empty() {
+    if std.os.target() is .Windows || path.is_empty() {
         return LiveCtrl.disabled()
     }
     let parent_res: Result<str, std.NotFound> = try std.path.parent(path)
@@ -935,11 +939,6 @@ pub fn LiveCtrl.reply(mut ctrl: LiveCtrl, conn_fd: i32, response: str) needs { s
         closing: true,
         opened_ns: ctrl.last_poll_ns,
     })
-}
-
-/// Top-level convenience alias for `LiveCtrl.reply`.
-pub fn live_ctrl_reply(mut ctrl: LiveCtrl, conn_fd: i32, response: str) needs { std.os.Libc } {
-    ctrl.reply(conn_fd, response)
 }
 
 /// Drains queued non-blocking outbound reply buffers and closes finished/timed-out fds.

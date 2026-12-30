@@ -213,6 +213,8 @@ pub struct VeinModel {
     pub toast_text: str,
     pub toast_level: u8,
     pub config_error: str,
+    pub tooltip_target_id: ui.Id,
+    pub tooltip_anchor: Option<ui.Rect>,
     pub home_dir: str,
     pub now_epoch_secs: u64,
     pub ghost_phase: u64,
@@ -240,6 +242,18 @@ priv struct ProgramBadge {
     fg_rgb: u32,
     bg_rgb: u32,
     border_rgb: u32,
+}
+
+priv struct TooltipSlot {
+    label: str,
+    shortcut: str,
+}
+
+priv fn tip_match(m: VeinModel, id: ui.Id, label: str, shortcut: str, mut tip: TooltipSlot) {
+    if !m.tooltip_target_id.is_none() && id == m.tooltip_target_id {
+        tip.label = label.clone()
+        tip.shortcut = shortcut.clone()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1158,12 +1172,24 @@ priv fn draw_icon_split_v(ink: ui.Color, mut v: ui.View<VeinMsg>) {
 }
 
 priv fn draw_icon_eye(ink: ui.Color, mut v: ui.View<VeinMsg>) {
-    let st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: 1.25, ink, caps: ui.CAP_ROUND }
-    let pupil_st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: 1.6, ink, caps: ui.CAP_ROUND }
-    v.canvas_static("ic_eye", ui.Size.new(15.0, 11.0), |mut c| {
-        c.quad_bezier(ui.canvas.Pt.new(1.2, 5.5), ui.canvas.Pt.new(7.5, 0.4), ui.canvas.Pt.new(13.8, 5.5), st)
-        c.quad_bezier(ui.canvas.Pt.new(1.2, 5.5), ui.canvas.Pt.new(7.5, 10.6), ui.canvas.Pt.new(13.8, 5.5), st)
-        c.arc(ui.canvas.Pt.new(7.5, 5.5), 1.8, 0.0, 6.283185, pupil_st)
+    let lid_st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: 1.2, ink, caps: ui.CAP_ROUND }
+    let iris_st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: 1.2, ink, caps: ui.CAP_ROUND }
+    v.canvas_static("ic_eye", ui.Size.new(16.0, 12.0), |mut c| {
+        c.cubic_bezier(
+            ui.canvas.Pt.new(1.2, 6.0),
+            ui.canvas.Pt.new(4.2, 1.3),
+            ui.canvas.Pt.new(11.8, 1.3),
+            ui.canvas.Pt.new(14.8, 6.0),
+            lid_st,
+        )
+        c.cubic_bezier(
+            ui.canvas.Pt.new(1.2, 6.0),
+            ui.canvas.Pt.new(4.2, 10.7),
+            ui.canvas.Pt.new(11.8, 10.7),
+            ui.canvas.Pt.new(14.8, 6.0),
+            lid_st,
+        )
+        c.arc(ui.canvas.Pt.new(8.0, 6.0), 2.0, 0.0, 6.283185, iris_st)
     })
     v.decorative()
 }
@@ -1200,13 +1226,14 @@ priv fn draw_icon_close(ink: ui.Color, size_pt: f32, mut v: ui.View<VeinMsg>) {
 }
 
 priv fn draw_icon_pencil(ink: ui.Color, mut v: ui.View<VeinMsg>) {
-    let st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: 1.1, ink, caps: ui.CAP_ROUND }
-    v.canvas_static("ic_pen", ui.Size.new(10.0, 10.0), |mut c| {
-        c.line(ui.canvas.Pt.new(6.7, 1.8), ui.canvas.Pt.new(8.4, 3.5), st)
-        c.line(ui.canvas.Pt.new(8.4, 3.5), ui.canvas.Pt.new(3.8, 8.1), st)
-        c.line(ui.canvas.Pt.new(6.7, 1.8), ui.canvas.Pt.new(2.1, 6.4), st)
-        c.line(ui.canvas.Pt.new(2.1, 6.4), ui.canvas.Pt.new(1.6, 8.6), st)
-        c.line(ui.canvas.Pt.new(1.6, 8.6), ui.canvas.Pt.new(3.8, 8.1), st)
+    let st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: 1.15, ink, caps: ui.CAP_ROUND }
+    v.canvas_static("ic_pen", ui.Size.new(11.0, 11.0), |mut c| {
+        c.line(ui.canvas.Pt.new(7.3, 1.8), ui.canvas.Pt.new(9.2, 3.7), st)
+        c.line(ui.canvas.Pt.new(9.2, 3.7), ui.canvas.Pt.new(4.0, 8.9), st)
+        c.line(ui.canvas.Pt.new(7.3, 1.8), ui.canvas.Pt.new(2.1, 7.0), st)
+        c.line(ui.canvas.Pt.new(2.1, 7.0), ui.canvas.Pt.new(1.6, 9.4), st)
+        c.line(ui.canvas.Pt.new(1.6, 9.4), ui.canvas.Pt.new(4.0, 8.9), st)
+        c.line(ui.canvas.Pt.new(6.0, 3.1), ui.canvas.Pt.new(7.9, 5.0), st)
     })
     v.decorative()
 }
@@ -1270,31 +1297,58 @@ priv fn draw_icon_host(ink: ui.Color, mut v: ui.View<VeinMsg>) {
 }
 
 priv fn draw_icon_globe(ink: ui.Color, mut v: ui.View<VeinMsg>) {
-    let st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: 1.1, ink, caps: ui.CAP_ROUND }
-    v.canvas_static("ic_glb", ui.Size.new(13.0, 13.0), |mut c| {
-        c.arc(ui.canvas.Pt.new(6.5, 6.5), 4.7, 0.0, 6.283185, st)
-        c.line(ui.canvas.Pt.new(2.0, 6.5), ui.canvas.Pt.new(11.0, 6.5), st)
-        c.quad_bezier(ui.canvas.Pt.new(6.5, 1.9), ui.canvas.Pt.new(3.8, 6.5), ui.canvas.Pt.new(6.5, 11.1), st)
-        c.quad_bezier(ui.canvas.Pt.new(6.5, 1.9), ui.canvas.Pt.new(9.2, 6.5), ui.canvas.Pt.new(6.5, 11.1), st)
+    let st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: 1.15, ink, caps: ui.CAP_ROUND }
+    v.canvas_static("ic_glb", ui.Size.new(14.0, 14.0), |mut c| {
+        c.arc(ui.canvas.Pt.new(7.0, 7.0), 5.1, 0.0, 6.283185, st)
+        c.line(ui.canvas.Pt.new(2.0, 7.0), ui.canvas.Pt.new(12.0, 7.0), st)
+        c.cubic_bezier(
+            ui.canvas.Pt.new(7.0, 1.9),
+            ui.canvas.Pt.new(4.1, 4.2),
+            ui.canvas.Pt.new(4.1, 9.8),
+            ui.canvas.Pt.new(7.0, 12.1),
+            st,
+        )
+        c.cubic_bezier(
+            ui.canvas.Pt.new(7.0, 1.9),
+            ui.canvas.Pt.new(9.9, 4.2),
+            ui.canvas.Pt.new(9.9, 9.8),
+            ui.canvas.Pt.new(7.0, 12.1),
+            st,
+        )
     })
     v.decorative()
 }
 
+/// Stacked-layers workspace switcher glyph (used for Switch Workspace / Switcher).
 priv fn draw_icon_filter(ink: ui.Color, mut v: ui.View<VeinMsg>) {
-    let st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: 1.25, ink, caps: ui.CAP_ROUND }
-    v.canvas_static("ic_flt", ui.Size.new(13.0, 11.0), |mut c| {
-        c.line(ui.canvas.Pt.new(1.5, 2.5), ui.canvas.Pt.new(11.5, 2.5), st)
-        c.line(ui.canvas.Pt.new(3.2, 5.5), ui.canvas.Pt.new(9.8, 5.5), st)
-        c.line(ui.canvas.Pt.new(5.0, 8.5), ui.canvas.Pt.new(8.0, 8.5), st)
+    let st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: 1.2, ink, caps: ui.CAP_ROUND }
+    v.canvas_static("ic_flt", ui.Size.new(14.0, 12.0), |mut c| {
+        c.line(ui.canvas.Pt.new(7.0, 1.6), ui.canvas.Pt.new(12.2, 4.2), st)
+        c.line(ui.canvas.Pt.new(12.2, 4.2), ui.canvas.Pt.new(7.0, 6.8), st)
+        c.line(ui.canvas.Pt.new(7.0, 6.8), ui.canvas.Pt.new(1.8, 4.2), st)
+        c.line(ui.canvas.Pt.new(1.8, 4.2), ui.canvas.Pt.new(7.0, 1.6), st)
+        c.line(ui.canvas.Pt.new(2.0, 7.3), ui.canvas.Pt.new(7.0, 9.9), st)
+        c.line(ui.canvas.Pt.new(7.0, 9.9), ui.canvas.Pt.new(12.0, 7.3), st)
     })
     v.decorative()
 }
 
 priv fn draw_icon_gear(ink: ui.Color, mut v: ui.View<VeinMsg>) {
-    let st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: 1.2, ink, caps: ui.CAP_ROUND }
-    v.canvas_static("ic_gear", ui.Size.new(13.0, 13.0), |mut c| {
-        c.arc(ui.canvas.Pt.new(6.5, 6.5), 2.1, 0.0, 6.283185, st)
-        c.arc(ui.canvas.Pt.new(6.5, 6.5), 4.6, 0.0, 6.283185, st)
+    let hub_st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: 1.15, ink, caps: ui.CAP_ROUND }
+    let ring_st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: 1.2, ink, caps: ui.CAP_ROUND }
+    let tooth_st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: 1.45, ink, caps: ui.CAP_ROUND }
+    v.canvas_static("ic_gear", ui.Size.new(14.0, 14.0), |mut c| {
+        c.arc(ui.canvas.Pt.new(7.0, 7.0), 1.9, 0.0, 6.283185, hub_st)
+        c.arc(ui.canvas.Pt.new(7.0, 7.0), 3.85, 0.0, 6.283185, ring_st)
+        // 8 radial gear teeth at 0°, 45°, 90°, 135°, 180°, 225°, 270°, 315°
+        c.line(ui.canvas.Pt.new(7.0, 2.9), ui.canvas.Pt.new(7.0, 1.35), tooth_st)
+        c.line(ui.canvas.Pt.new(7.0, 11.1), ui.canvas.Pt.new(7.0, 12.65), tooth_st)
+        c.line(ui.canvas.Pt.new(2.9, 7.0), ui.canvas.Pt.new(1.35, 7.0), tooth_st)
+        c.line(ui.canvas.Pt.new(11.1, 7.0), ui.canvas.Pt.new(12.65, 7.0), tooth_st)
+        c.line(ui.canvas.Pt.new(9.9, 4.1), ui.canvas.Pt.new(11.0, 3.0), tooth_st)
+        c.line(ui.canvas.Pt.new(9.9, 9.9), ui.canvas.Pt.new(11.0, 11.0), tooth_st)
+        c.line(ui.canvas.Pt.new(4.1, 9.9), ui.canvas.Pt.new(3.0, 11.0), tooth_st)
+        c.line(ui.canvas.Pt.new(4.1, 4.1), ui.canvas.Pt.new(3.0, 3.0), tooth_st)
     })
     v.decorative()
 }
@@ -1823,6 +1877,7 @@ priv fn draw_session_mode_switcher(
     si: u64,
     session_id: str,
     is_active_session: bool,
+    mut tip: TooltipSlot,
     mut v: ui.View<VeinMsg>,
 ) {
     let t: VeinThemeConfig = m.theme
@@ -1887,6 +1942,7 @@ priv fn draw_session_mode_switcher(
             if is_active_session && (m.workspace_mode is .Terminals) { on_st } else { off_st },
             VeinMsg.SetSessionWorkspaceMode(si, .Terminals),
         )
+        tip_match(m, v.last_id(), "Terminals View", "Alt+1", mut tip)
         v.button_box(
             "m_miss_${si}",
             mission_lbl,
@@ -1895,6 +1951,7 @@ priv fn draw_session_mode_switcher(
             miss_st,
             VeinMsg.SetSessionWorkspaceMode(si, .Mission),
         )
+        tip_match(m, v.last_id(), "Mission Control", "Alt+2", mut tip)
         v.button_box(
             "m_logs_${si}",
             "Logs",
@@ -1903,11 +1960,12 @@ priv fn draw_session_mode_switcher(
             if is_active_session && (m.workspace_mode is .Logs) { on_st } else { off_st },
             VeinMsg.SetSessionWorkspaceMode(si, .Logs),
         )
+        tip_match(m, v.last_id(), "Live Logs", "Alt+3", mut tip)
     }
 }
 
 /// Sleek 3-mode Workspace Switcher (`Terminals | Mission | Logs`) for the collapsed topbar.
-priv fn draw_mode_switcher(m: VeinModel, compact: bool, mut v: ui.View<VeinMsg>) {
+priv fn draw_mode_switcher(m: VeinModel, compact: bool, mut tip: TooltipSlot, mut v: ui.View<VeinMsg>) {
     let t: VeinThemeConfig = m.theme
     let active_sid: str = m.rex.active_session_id() ?? ""
     let has_att: bool = session_needs_attention(m.rex, active_sid)
@@ -1957,6 +2015,7 @@ priv fn draw_mode_switcher(m: VeinModel, compact: bool, mut v: ui.View<VeinMsg>)
             if m.workspace_mode is .Terminals { on_st } else { off_st },
             VeinMsg.SetWorkspaceMode(.Terminals),
         )
+        tip_match(m, v.last_id(), "Terminals View", "Alt+1", mut tip)
         v.button_box(
             "ms_miss",
             mission_lbl,
@@ -1965,6 +2024,7 @@ priv fn draw_mode_switcher(m: VeinModel, compact: bool, mut v: ui.View<VeinMsg>)
             if has_att { att_st } else if m.workspace_mode is .Mission { on_st } else { off_st },
             VeinMsg.SetWorkspaceMode(.Mission),
         )
+        tip_match(m, v.last_id(), "Mission Control", "Alt+2", mut tip)
         v.button_box(
             "ms_logs",
             "Logs",
@@ -1973,6 +2033,7 @@ priv fn draw_mode_switcher(m: VeinModel, compact: bool, mut v: ui.View<VeinMsg>)
             if m.workspace_mode is .Logs { on_st } else { off_st },
             VeinMsg.SetWorkspaceMode(.Logs),
         )
+        tip_match(m, v.last_id(), "Live Logs", "Alt+3", mut tip)
     }
 }
 
@@ -1980,7 +2041,7 @@ priv fn draw_mode_switcher(m: VeinModel, compact: bool, mut v: ui.View<VeinMsg>)
 // Left Sidebar (Host -> Collapsible Sessions Tree & Activity/Watch Mode)
 // ---------------------------------------------------------------------------
 
-priv fn draw_sidebar_header(m: VeinModel, mut v: ui.View<VeinMsg>) {
+priv fn draw_sidebar_header(m: VeinModel, mut tip: TooltipSlot, mut v: ui.View<VeinMsg>) {
     let t: VeinThemeConfig = m.theme
     let icon_btn_st: ui.StyleId = v.style(ui.Style {
         bg: .Some(ui.Color.clear()),
@@ -2013,6 +2074,7 @@ priv fn draw_sidebar_header(m: VeinModel, mut v: ui.View<VeinMsg>) {
         v.row("btn_hide_sb", ui.Box {
             w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: icon_btn_st,
         }) { mut v =>
+            tip_match(m, v.scope_id(), "Toggle Sidebar", "C-S-B", mut tip)
             draw_icon_sidebar(icon_ink, mut v)
         }
         v.on_click(VeinMsg.ToggleSidebar)
@@ -2026,6 +2088,7 @@ priv fn draw_sidebar_window_row(
     w: RexWindowView,
     is_active: bool,
     sb_w: f32,
+    mut tip: TooltipSlot,
     mut v: ui.View<VeinMsg>,
 ) {
     let t: VeinThemeConfig = m.theme
@@ -2181,6 +2244,7 @@ priv fn draw_sidebar_window_row(
             v.row("wdel", ui.Box {
                 w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center, style: wdel_st,
             }) { mut v =>
+                tip_match(m, v.scope_id(), "Close Tab", "C-S-W", mut tip)
                 draw_icon_close(col(t.text_muted_rgb).with_alpha(0.70), 8.5, mut v)
             }
             v.on_click(VeinMsg.CloseSessionWindow(si, wi))
@@ -2188,7 +2252,7 @@ priv fn draw_sidebar_window_row(
     }
 }
 
-priv fn draw_sidebar_sessions_tree(m: VeinModel, sb_w: f32, mut v: ui.View<VeinMsg>) {
+priv fn draw_sidebar_sessions_tree(m: VeinModel, sb_w: f32, mut tip: TooltipSlot, mut v: ui.View<VeinMsg>) {
     let t: VeinThemeConfig = m.theme
     let active_sid: str = m.rex.active_session_id() ?? ""
     let active_wid: str = match m.rex.active_view {
@@ -2216,6 +2280,7 @@ priv fn draw_sidebar_sessions_tree(m: VeinModel, sb_w: f32, mut v: ui.View<VeinM
         pad: ui.Insets { left: 2.0, top: 2.0, right: 2.0, bottom: 4.0, specified: true },
     }) { mut v =>
         v.row("h_l", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center, style: host_btn_st }) { mut v =>
+            tip_match(m, v.scope_id(), "Switch Workspace", "C-S-K", mut tip)
             draw_icon_host(col(t.text_dim_rgb), mut v)
             v.text("hlbl", host_lbl, host_txt_st)
         }
@@ -2305,6 +2370,7 @@ priv fn draw_sidebar_sessions_tree(m: VeinModel, sb_w: f32, mut v: ui.View<VeinM
                             v.row("schev", ui.Box {
                                 w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: act_btn_st,
                             }) { mut v =>
+                                tip_match(m, v.scope_id(), if is_collapsed { "Expand Workspace" } else { "Collapse Workspace" }, "", mut tip)
                                 draw_icon_chevron(col(t.text_muted_rgb), is_collapsed, mut v)
                             }
                             v.on_click(VeinMsg.ToggleSessionCollapse(si))
@@ -2346,6 +2412,7 @@ priv fn draw_sidebar_sessions_tree(m: VeinModel, sb_w: f32, mut v: ui.View<VeinM
                                 v.row("sren", ui.Box {
                                     w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: act_btn_st,
                                 }) { mut v =>
+                                    tip_match(m, v.scope_id(), "Rename Workspace", "C-S-R", mut tip)
                                     draw_icon_pencil(col(t.text_muted_rgb), mut v)
                                 }
                                 v.on_click(VeinMsg.OpenRenameSessionAt(si))
@@ -2353,6 +2420,7 @@ priv fn draw_sidebar_sessions_tree(m: VeinModel, sb_w: f32, mut v: ui.View<VeinM
                                 v.row("sadd", ui.Box {
                                     w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: act_btn_st,
                                 }) { mut v =>
+                                    tip_match(m, v.scope_id(), "New Tab", "C-S-T", mut tip)
                                     draw_icon_plus(col(t.text_muted_rgb), 9.0, mut v)
                                 }
                                 v.on_click(VeinMsg.NewWindowInSession(si))
@@ -2360,6 +2428,7 @@ priv fn draw_sidebar_sessions_tree(m: VeinModel, sb_w: f32, mut v: ui.View<VeinM
                                 v.row("sdel", ui.Box {
                                     w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: del_btn_st,
                                 }) { mut v =>
+                                    tip_match(m, v.scope_id(), "Close Workspace", "", mut tip)
                                     draw_icon_close(col(t.text_muted_rgb), 9.0, mut v)
                                 }
                                 v.on_click(VeinMsg.DestroySession(si))
@@ -2373,7 +2442,7 @@ priv fn draw_sidebar_sessions_tree(m: VeinModel, sb_w: f32, mut v: ui.View<VeinM
                         w: .Fill, h: .Hug,
                         pad: ui.Insets { left: 10.0, top: 2.0, right: 2.0, bottom: 5.0, specified: true },
                     }) { mut v =>
-                        draw_session_mode_switcher(m, si, s.session_id, is_act_s, mut v)
+                        draw_session_mode_switcher(m, si, s.session_id, is_act_s, mut tip, mut v)
                     }
 
                     let drew_windows: bool = false
@@ -2382,7 +2451,7 @@ priv fn draw_sidebar_sessions_tree(m: VeinModel, sb_w: f32, mut v: ui.View<VeinM
                         for wi in 0u64..sv.windows.len() {
                             let w = sv.windows[wi]
                             let is_act_w: bool = is_act_s && w.window_id == active_wid
-                            draw_sidebar_window_row(m, si, wi, w, is_act_w, sb_w, mut v)
+                            draw_sidebar_window_row(m, si, wi, w, is_act_w, sb_w, mut tip, mut v)
                             drew_windows = true
                         }
                     } else if is_act_s {
@@ -2390,7 +2459,7 @@ priv fn draw_sidebar_sessions_tree(m: VeinModel, sb_w: f32, mut v: ui.View<VeinM
                             for wi in 0u64..av.windows.len() {
                                 let w = av.windows[wi]
                                 let is_act_w: bool = w.window_id == active_wid
-                                draw_sidebar_window_row(m, si, wi, w, is_act_w, sb_w, mut v)
+                                draw_sidebar_window_row(m, si, wi, w, is_act_w, sb_w, mut tip, mut v)
                                 drew_windows = true
                             }
                         }
@@ -2719,7 +2788,7 @@ priv fn draw_sidebar_watch_view(m: VeinModel, sb_w: f32, mut v: ui.View<VeinMsg>
     }
 }
 
-priv fn draw_sidebar_footer(m: VeinModel, mut v: ui.View<VeinMsg>) {
+priv fn draw_sidebar_footer(m: VeinModel, mut tip: TooltipSlot, mut v: ui.View<VeinMsg>) {
     let t: VeinThemeConfig = m.theme
     let line_st: ui.StyleId = v.style(ui.Style { bg: .Some(col(t.border_rgb).with_alpha(0.55)) })
     v.rect("sb_fline", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
@@ -2766,27 +2835,32 @@ priv fn draw_sidebar_footer(m: VeinModel, mut v: ui.View<VeinMsg>) {
         pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0, specified: true },
     }) { mut v =>
         v.row("dk_gear", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: dock_btn_st }) { mut v =>
+            tip_match(m, v.scope_id(), "Settings & Themes", "", mut tip)
             draw_icon_gear(ink, mut v)
         }
         v.on_click(VeinMsg.OpenThemePalette)
 
         v.row("dk_mid", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: 2.0, align: .Center, style: dock_pill_st }) { mut v =>
             v.row("dk_search", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: dock_btn_st }) { mut v =>
+                tip_match(m, v.scope_id(), "Command Palette", "C-S-P", mut tip)
                 draw_icon_search(ink, mut v)
             }
             v.on_click(VeinMsg.OpenPalette)
 
             v.row("dk_flt", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: dock_btn_st }) { mut v =>
+                tip_match(m, v.scope_id(), "Switch Workspace", "C-S-K", mut tip)
                 draw_icon_filter(ink, mut v)
             }
             v.on_click(VeinMsg.ToggleSwitcher)
 
             v.row("dk_new", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: dock_btn_st }) { mut v =>
+                tip_match(m, v.scope_id(), "New Workspace", "C-S-N", mut tip)
                 draw_icon_plus(ink, 11.0, mut v)
             }
             v.on_click(VeinMsg.OpenNewNamedSessionModal)
 
             v.row("dk_host", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: dock_btn_st }) { mut v =>
+                tip_match(m, v.scope_id(), "Add Remote Host", "", mut tip)
                 draw_icon_globe(ink, mut v)
             }
             v.on_click(VeinMsg.OpenAddRemoteHostModal)
@@ -2795,18 +2869,19 @@ priv fn draw_sidebar_footer(m: VeinModel, mut v: ui.View<VeinMsg>) {
         let w_st: ui.StyleId = if m.watch_mode { watch_on_st } else { dock_btn_st }
         let w_ink: ui.Color = if m.watch_mode { col(t.bg_rgb) } else { ink }
         v.row("dk_eye", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: w_st }) { mut v =>
+            tip_match(m, v.scope_id(), "Watch / Activity", "C-S-A", mut tip)
             draw_icon_eye(w_ink, mut v)
         }
         v.on_click(VeinMsg.ToggleWatchMode)
     }
 }
 
-priv fn draw_sidebar(m: VeinModel, sb_w: f32, mut v: ui.View<VeinMsg>) {
+priv fn draw_sidebar(m: VeinModel, sb_w: f32, mut tip: TooltipSlot, mut v: ui.View<VeinMsg>) {
     let t: VeinThemeConfig = m.theme
     let sb_st: ui.StyleId = v.style(ui.Style { bg: .Some(col(t.sidebar_rgb)), clip_children: true })
 
     v.col("vein_sidebar", ui.Box { w: .Fixed { pt: sb_w }, h: .Fill, style: sb_st }) { mut v =>
-        draw_sidebar_header(m, mut v)
+        draw_sidebar_header(m, mut tip, mut v)
 
         v.scroll("sb_body", ui.Box {
             w: .Fill, h: .Fill, gap: 2.0,
@@ -2815,11 +2890,11 @@ priv fn draw_sidebar(m: VeinModel, sb_w: f32, mut v: ui.View<VeinMsg>) {
             if m.watch_mode {
                 draw_sidebar_watch_view(m, sb_w, mut v)
             } else {
-                draw_sidebar_sessions_tree(m, sb_w, mut v)
+                draw_sidebar_sessions_tree(m, sb_w, mut tip, mut v)
             }
         }
 
-        draw_sidebar_footer(m, mut v)
+        draw_sidebar_footer(m, mut tip, mut v)
     }
 }
 
@@ -2827,7 +2902,7 @@ priv fn draw_sidebar(m: VeinModel, sb_w: f32, mut v: ui.View<VeinMsg>) {
 // Collapsed-Sidebar Horizontal Top Tab Bar
 // ---------------------------------------------------------------------------
 
-priv fn draw_topbar(m: VeinModel, top_h: f32, mut v: ui.View<VeinMsg>) {
+priv fn draw_topbar(m: VeinModel, top_h: f32, mut tip: TooltipSlot, mut v: ui.View<VeinMsg>) {
     let t: VeinThemeConfig = m.theme
     let bar_st: ui.StyleId = v.style(ui.Style { bg: .Some(col(t.bg_rgb)), clip_children: true })
     let icon_btn_st: ui.StyleId = v.style(ui.Style {
@@ -2855,6 +2930,7 @@ priv fn draw_topbar(m: VeinModel, top_h: f32, mut v: ui.View<VeinMsg>) {
                 v.row("tb_sb_btn", ui.Box {
                     w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: icon_btn_st,
                 }) { mut v =>
+                    tip_match(m, v.scope_id(), "Show Sidebar", "C-S-B", mut tip)
                     draw_icon_sidebar(icon_ink, mut v)
                 }
                 v.on_click(VeinMsg.ToggleSidebar)
@@ -2872,6 +2948,7 @@ priv fn draw_topbar(m: VeinModel, top_h: f32, mut v: ui.View<VeinMsg>) {
                 color: .Some(col(t.text_muted_rgb)), font: ui.Font.sized(9.5, ui.FACE_REGULAR), text_trim: .Cap,
             })
             v.row("tb_sess_btn", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, gap: 7.0, align: .Center, style: switcher_btn_st }) { mut v =>
+                tip_match(m, v.scope_id(), "Switch Workspace", "C-S-K", mut tip)
                 draw_icon_host(if m.rex.connected { col(t.text_dim_rgb) } else { col(t.text_muted_rgb) }, mut v)
                 v.col("tb_sess_col", ui.Box { w: .Hug, h: .Hug, gap: 1.0 }) { mut v =>
                     v.text("tb_sname", truncate_str(s_name, 14u64), s_st)
@@ -3005,6 +3082,7 @@ priv fn draw_topbar(m: VeinModel, top_h: f32, mut v: ui.View<VeinMsg>) {
                                 v.row("tx", ui.Box {
                                     w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center, style: close_x_st,
                                 }) { mut v =>
+                                    tip_match(m, v.scope_id(), "Close Tab", "C-S-W", mut tip)
                                     draw_icon_close(col(t.text_muted_rgb), 9.0, mut v)
                                 }
                                 v.on_click(VeinMsg.CloseWindow(wi))
@@ -3021,20 +3099,27 @@ priv fn draw_topbar(m: VeinModel, top_h: f32, mut v: ui.View<VeinMsg>) {
         // Right: Compact Mode Switcher (`Term | Mission | Logs`) + Watch + Palette + New
         v.row("tb_right", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
             if m.win_w >= 620.0 {
-                draw_mode_switcher(m, true, mut v)
+                draw_mode_switcher(m, true, mut tip, mut v)
             }
             v.row("tb_icons", ui.Box { w: .Hug, h: .Fill, gap: 2.0, align: .Center }) { mut v =>
                 v.row("tb_watch", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: icon_btn_st }) { mut v =>
+                    tip_match(m, v.scope_id(), "Watch / Activity", "C-S-A", mut tip)
                     draw_icon_eye(icon_ink, mut v)
                 }
                 v.on_click(VeinMsg.ToggleWatchMode)
 
                 v.row("tb_cmd", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: icon_btn_st }) { mut v =>
+                    tip_match(m, v.scope_id(), "Command Palette", "C-S-P", mut tip)
                     draw_icon_search(icon_ink, mut v)
                 }
                 v.on_click(VeinMsg.OpenPalette)
 
                 v.row("tb_new", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: icon_btn_st }) { mut v =>
+                    if m.rex.active_view is .Some(_) {
+                        tip_match(m, v.scope_id(), "New Tab", "C-S-T", mut tip)
+                    } else {
+                        tip_match(m, v.scope_id(), "New Workspace", "C-S-N", mut tip)
+                    }
                     draw_icon_plus(icon_ink, 12.0, mut v)
                 }
                 v.on_click(if m.rex.active_view is .Some(_) { VeinMsg.NewWindow } else { VeinMsg.NewShellSession })
@@ -3055,6 +3140,7 @@ priv fn draw_pane_header(
     is_zoomed: bool,
     card_w: f32,
     hdr_h: f32,
+    mut tip: TooltipSlot,
     mut v: ui.View<VeinMsg>,
 ) {
     if hdr_h <= 0.0 {
@@ -3204,11 +3290,13 @@ priv fn draw_pane_header(
 
             if bi_opt is .Some(bi) {
                 v.row("p_sh", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: pbtn_st }) { mut v =>
+                    tip_match(m, v.scope_id(), "Split Right", "C-S-D", mut tip)
                     draw_icon_split_h(ctrl_ink, mut v)
                 }
                 v.on_click(VeinMsg.SplitPaneRight(bi))
 
                 v.row("p_sv", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: pbtn_st }) { mut v =>
+                    tip_match(m, v.scope_id(), "Split Down", "C-S-E", mut tip)
                     draw_icon_split_v(ctrl_ink, mut v)
                 }
                 v.on_click(VeinMsg.SplitPaneDown(bi))
@@ -3217,11 +3305,13 @@ priv fn draw_pane_header(
                     w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center,
                     style: if is_zoomed { zoom_act_st } else { pbtn_st },
                 }) { mut v =>
+                    tip_match(m, v.scope_id(), if is_zoomed { "Unzoom Pane" } else { "Zoom Pane" }, "C-S-Z", mut tip)
                     draw_icon_zoom(if is_zoomed { col(t.text_rgb) } else { ctrl_ink }, is_zoomed, mut v)
                 }
                 v.on_click(VeinMsg.ToggleZoomPane(bi))
 
                 v.row("p_cl", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: close_btn_st }) { mut v =>
+                    tip_match(m, v.scope_id(), "Close Pane", "C-S-W", mut tip)
                     draw_icon_close(ctrl_ink, 10.0, mut v)
                 }
                 v.on_click(VeinMsg.ClosePane(bi))
@@ -3240,6 +3330,7 @@ priv fn draw_pane_card(
     is_zoomed: bool,
     w_pt: f32,
     h_pt: f32,
+    mut tip: TooltipSlot,
     mut v: ui.View<VeinMsg>,
 ) {
     let t: VeinThemeConfig = m.theme
@@ -3266,7 +3357,7 @@ priv fn draw_pane_card(
     v.col_ix(key_ix, ui.Box {
         w: .Fixed { pt: w_pt }, h: .Fixed { pt: h_pt }, pad: ui.Insets.all(PANE_CARD_BORDER_PT), style: card_st,
     }) { mut v =>
-        draw_pane_header(m, win_v, block_id, is_focused_pane || !multi_pane, is_zoomed, w_pt, hdr_h, mut v)
+        draw_pane_header(m, win_v, block_id, is_focused_pane || !multi_pane, is_zoomed, w_pt, hdr_h, mut tip, mut v)
 
         v.stack("pterm", ui.Box {
             w: .Fill, h: .Fixed { pt: inner_h },
@@ -3330,6 +3421,7 @@ priv fn draw_split_node(
     w_pt: f32,
     h_pt: f32,
     depth: u64,
+    mut tip: TooltipSlot,
     mut v: ui.View<VeinMsg>,
 ) {
     let w_sz: ui.Sizing = .Fixed { pt: w_pt }
@@ -3344,23 +3436,23 @@ priv fn draw_split_node(
     match nodes[node_idx] {
         .Leaf { block_id } => {
             let is_foc: bool = block_id == focused_bid
-            draw_pane_card(m, win_v, block_id, node_idx + 2000u64, is_foc, multi_pane, false, w_pt, h_pt, mut v)
+            draw_pane_card(m, win_v, block_id, node_idx + 2000u64, is_foc, multi_pane, false, w_pt, h_pt, mut tip, mut v)
         }
         .Split { split_id: _, horizontal, ratio, before_idx, after_idx } => {
             let skey: u64 = node_idx + 10_000u64
             if horizontal {
                 let (w1, d, w2) = split_span_px(w_pt, ratio, gap_pt)
                 v.row_ix(skey, ui.Box { w: w_sz, h: h_sz, style: clip_st }) { mut v =>
-                    draw_split_node(m, win_v, nodes, before_idx, focused_bid, multi_pane, gap_pt, w1, h_pt, depth + 1u64, mut v)
+                    draw_split_node(m, win_v, nodes, before_idx, focused_bid, multi_pane, gap_pt, w1, h_pt, depth + 1u64, mut tip, mut v)
                     if d > 0.0 { v.spacer("gap_h", .Fixed { pt: d }, .Fill) }
-                    draw_split_node(m, win_v, nodes, after_idx, focused_bid, multi_pane, gap_pt, w2, h_pt, depth + 1u64, mut v)
+                    draw_split_node(m, win_v, nodes, after_idx, focused_bid, multi_pane, gap_pt, w2, h_pt, depth + 1u64, mut tip, mut v)
                 }
             } else {
                 let (h1, d, h2) = split_span_px(h_pt, ratio, gap_pt)
                 v.col_ix(skey, ui.Box { w: w_sz, h: h_sz, style: clip_st }) { mut v =>
-                    draw_split_node(m, win_v, nodes, before_idx, focused_bid, multi_pane, gap_pt, w_pt, h1, depth + 1u64, mut v)
+                    draw_split_node(m, win_v, nodes, before_idx, focused_bid, multi_pane, gap_pt, w_pt, h1, depth + 1u64, mut tip, mut v)
                     if d > 0.0 { v.spacer("gap_v", .Fill, .Fixed { pt: d }) }
-                    draw_split_node(m, win_v, nodes, after_idx, focused_bid, multi_pane, gap_pt, w_pt, h2, depth + 1u64, mut v)
+                    draw_split_node(m, win_v, nodes, after_idx, focused_bid, multi_pane, gap_pt, w_pt, h2, depth + 1u64, mut tip, mut v)
                 }
             }
         }
@@ -3410,6 +3502,7 @@ priv fn draw_mission_worker_card(
     is_selected: bool,
     is_kb_focused: bool,
     card_w_hint: f32,
+    mut tip: TooltipSlot,
     mut v: ui.View<VeinMsg>,
 ) {
     let t: VeinThemeConfig = m.theme
@@ -3557,8 +3650,10 @@ priv fn draw_mission_worker_card(
                         )
                     }
                     v.button_styled("mc_pin", "Pin", focus_btn_st, VeinMsg.PinMissionCoordinator(meta_idx))
+                    tip_match(m, v.last_id(), "Pin as Primary", "", mut tip)
                 }
                 v.button_styled("mc_go", "Focus", focus_btn_st, VeinMsg.JumpToMetaTerminal(meta_idx))
+                tip_match(m, v.last_id(), "Focus Terminal", "", mut tip)
             }
         }
 
@@ -3618,7 +3713,7 @@ priv fn mission_inspector_width(ws_w: f32) -> f32 {
     if clamped < 240.0 { 240.0 } else { clamped }
 }
 
-priv fn draw_mission_inspector(m: VeinModel, sel_bid: str, ws_w: f32, mut v: ui.View<VeinMsg>) {
+priv fn draw_mission_inspector(m: VeinModel, sel_bid: str, ws_w: f32, mut tip: TooltipSlot, mut v: ui.View<VeinMsg>) {
     let t: VeinThemeConfig = m.theme
     let .Some(mi) = m.rex.find_block_meta_idx(sel_bid) else { return }
     let bm = m.rex.block_meta[mi]
@@ -3702,6 +3797,7 @@ priv fn draw_mission_inspector(m: VeinModel, sel_bid: str, ws_w: f32, mut v: ui.
                 v.text("mi_t", truncate_str(raw_title, if title_chars >= 14u64 { title_chars } else { 14u64 }), ttl_st)
             }
             v.row("mi_x", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: close_st }) { mut v =>
+                tip_match(m, v.scope_id(), "Close Inspector", "Esc", mut tip)
                 draw_icon_close(col(t.text_dim_rgb), 10.0, mut v)
             }
             v.on_click(VeinMsg.CloseMissionInspector)
@@ -3761,6 +3857,7 @@ priv fn draw_mission_inspector(m: VeinModel, sel_bid: str, ws_w: f32, mut v: ui.
                 v.row("tl_hdr", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
                     v.text("tl", "LIVE OUTPUT TAIL", lbl_st)
                     v.button_styled("a_ctail", "Copy Tail", copy_tail_st, VeinMsg.CopyMissionTail)
+                    tip_match(m, v.last_id(), "Copy Output Tail", "", mut tip)
                 }
                 v.col("tbox", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: term_box_st }) { mut v =>
                     if tail_lines.is_empty() {
@@ -3777,19 +3874,23 @@ priv fn draw_mission_inspector(m: VeinModel, sel_bid: str, ws_w: f32, mut v: ui.
         // Quick Action Controls (with two-click Close confirmation)
         v.row("mi_acts", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
             v.button_styled("a_foc", "Focus", pri_btn_st, VeinMsg.JumpToMetaTerminal(mi))
+            tip_match(m, v.last_id(), "Focus Terminal", "", mut tip)
             v.button_styled("a_zm", "Zoom", sec_btn_st, VeinMsg.ZoomMissionMeta(mi))
+            tip_match(m, v.last_id(), "Zoom Pane", "C-S-Z", mut tip)
             v.button_styled("a_sp", "Split", sec_btn_st, VeinMsg.SplitMissionMeta(mi))
+            tip_match(m, v.last_id(), "Split Pane", "", mut tip)
             if is_confirming_close {
                 v.button_styled("a_cl_ok", "Close?", danger_btn_st, VeinMsg.CloseMissionMeta(mi))
                 v.button_styled("a_cl_no", "No", sec_btn_st, VeinMsg.CancelCloseMissionBlock)
             } else {
                 v.button_styled("a_cl", "Close", sec_btn_st, VeinMsg.CloseMissionMeta(mi))
+                tip_match(m, v.last_id(), "Close Pane", "C-S-W", mut tip)
             }
         }
     }
 }
 
-priv fn draw_mission_topology(m: VeinModel, meta_indices: [u64], ws_w: f32, _ws_h: f32, mut v: ui.View<VeinMsg>) {
+priv fn draw_mission_topology(m: VeinModel, meta_indices: [u64], ws_w: f32, _ws_h: f32, mut tip: TooltipSlot, mut v: ui.View<VeinMsg>) {
     let t: VeinThemeConfig = m.theme
     let sec_lbl_st: ui.StyleId = v.style(ui.Style {
         color: .Some(muted_readable_col(t)), font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), text_trim: .Cap,
@@ -3895,7 +3996,7 @@ priv fn draw_mission_topology(m: VeinModel, meta_indices: [u64], ws_w: f32, _ws_
                     v.text("c_hdr", if is_pinned_coord { "COORDINATOR (PINNED)" } else { "PRIMARY" }, sec_lbl_st)
                     let c_sel: bool = m.mission_selected_block == .Some(m.rex.block_meta[coord_mi].block_id.clone())
                     let c_kb: bool = m.mission_focus_idx == 0u64
-                    draw_mission_worker_card(m, coord_mi, true, c_sel, c_kb, coord_w, mut v)
+                    draw_mission_worker_card(m, coord_mi, true, c_sel, c_kb, coord_w, mut tip, mut v)
                 }
 
                 // Center: Scroll-Synced GPU Bezier Connector Gutter with exact per-card Y midpoints
@@ -3937,7 +4038,7 @@ priv fn draw_mission_topology(m: VeinModel, meta_indices: [u64], ws_w: f32, _ws_
                             let wmi: u64 = workers[wi]
                             let w_sel: bool = m.mission_selected_block == .Some(m.rex.block_meta[wmi].block_id.clone())
                             let w_kb: bool = m.mission_focus_idx == (wi + 1u64)
-                            draw_mission_worker_card(m, wmi, false, w_sel, w_kb, worker_w, mut v)
+                            draw_mission_worker_card(m, wmi, false, w_sel, w_kb, worker_w, mut tip, mut v)
                         }
                     }
                 }
@@ -3947,7 +4048,7 @@ priv fn draw_mission_topology(m: VeinModel, meta_indices: [u64], ws_w: f32, _ws_
         // Slide-over Right Inspector Drawer
         if m.mission_selected_block is .Some(sel_bid) {
             v.spacer("m_insp_gap", .Fixed { pt: 8.0 }, .Fill)
-            draw_mission_inspector(m, sel_bid, ws_w, mut v)
+            draw_mission_inspector(m, sel_bid, ws_w, mut tip, mut v)
         }
     }
 }
@@ -4128,7 +4229,7 @@ priv fn draw_board_lane(
     }
 }
 
-priv fn draw_mission_board(m: VeinModel, meta_indices: [u64], ws_w: f32, mut v: ui.View<VeinMsg>) {
+priv fn draw_mission_board(m: VeinModel, meta_indices: [u64], ws_w: f32, mut tip: TooltipSlot, mut v: ui.View<VeinMsg>) {
     let att_ix: Vec<u64> = []
     let wrk_ix: Vec<u64> = []
     let don_ix: Vec<u64> = []
@@ -4160,7 +4261,7 @@ priv fn draw_mission_board(m: VeinModel, meta_indices: [u64], ws_w: f32, mut v: 
         }
         if m.mission_selected_block is .Some(sel_bid) {
             v.spacer("mb_insp_gap", .Fixed { pt: 8.0 }, .Fill)
-            draw_mission_inspector(m, sel_bid, ws_w, mut v)
+            draw_mission_inspector(m, sel_bid, ws_w, mut tip, mut v)
         }
     }
 }
@@ -4267,7 +4368,7 @@ priv fn draw_mission_filter_chips(
     }
 }
 
-priv fn draw_mission_view(m: VeinModel, ws_w: f32, ws_h: f32, mut v: ui.View<VeinMsg>) {
+priv fn draw_mission_view(m: VeinModel, ws_w: f32, ws_h: f32, mut tip: TooltipSlot, mut v: ui.View<VeinMsg>) {
     let t: VeinThemeConfig = m.theme
     let active_sid: str = m.rex.active_session_id() ?? ""
 
@@ -4360,9 +4461,12 @@ priv fn draw_mission_view(m: VeinModel, ws_w: f32, ws_h: f32, mut v: ui.View<Vei
             v.row("mb_l", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 v.row("m_subtab", ui.Box { w: .Hug, h: .Hug, gap: 2.0, style: seg_wrap_st }) { mut v =>
                     v.button_styled("mt_topo", "Topology", if m.mission_tab is .Topology { seg_on_st } else { seg_off_st }, VeinMsg.SetMissionTab(.Topology))
+                    tip_match(m, v.last_id(), "Topology View", "T", mut tip)
                     v.button_styled("mt_brd", "Board", if m.mission_tab is .Board { seg_on_st } else { seg_off_st }, VeinMsg.SetMissionTab(.Board))
+                    tip_match(m, v.last_id(), "Kanban Board", "B", mut tip)
                 }
                 v.button_styled("mt_scp", if m.mission_all_sessions { "All Workspaces" } else { active_ws_lbl }, act_st, VeinMsg.ToggleMissionScope)
+                tip_match(m, v.last_id(), "Toggle Workspace Scope", "", mut tip)
             }
 
             if inline_filters {
@@ -4371,7 +4475,9 @@ priv fn draw_mission_view(m: VeinModel, ws_w: f32, ws_h: f32, mut v: ui.View<Vei
 
             v.row("mb_r", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
                 v.button_styled("mb_reb", "Rebalance 38/62", act_st, VeinMsg.RebalanceCoordinatorGrid)
+                tip_match(m, v.last_id(), "Rebalance 38/62 Grid", "", mut tip)
                 v.button_styled("mb_wrk", "+ Worker", pri_act_st, VeinMsg.SmartWorkerSplit)
+                tip_match(m, v.last_id(), "Smart Worker Split", "", mut tip)
             }
         }
 
@@ -4385,8 +4491,8 @@ priv fn draw_mission_view(m: VeinModel, ws_w: f32, ws_h: f32, mut v: ui.View<Vei
         // Main Mission Body
         v.col("m_body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             match m.mission_tab {
-                .Topology => draw_mission_topology(m, scoped.view_of(), ws_w, ws_h, mut v),
-                .Board => draw_mission_board(m, scoped.view_of(), ws_w, mut v),
+                .Topology => draw_mission_topology(m, scoped.view_of(), ws_w, ws_h, mut tip, mut v),
+                .Board => draw_mission_board(m, scoped.view_of(), ws_w, mut tip, mut v),
             }
         }
 
@@ -4442,7 +4548,7 @@ pub fn vein_log_matches_all(
     true
 }
 
-priv fn draw_logs_view(m: VeinModel, ws_w: f32, mut v: ui.View<VeinMsg>) {
+priv fn draw_logs_view(m: VeinModel, ws_w: f32, mut tip: TooltipSlot, mut v: ui.View<VeinMsg>) {
     let t: VeinThemeConfig = m.theme
     let active_sid: str = m.rex.active_session_id() ?? ""
     let active_ws_lbl: str = if !active_sid.is_empty() {
@@ -4602,6 +4708,7 @@ priv fn draw_logs_view(m: VeinModel, ws_w: f32, mut v: ui.View<VeinMsg>) {
         v.row("lg_bar", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, gap: 8.0, align: .Center, justify: .SpaceBetween, style: bar_st }) { mut v =>
             v.row("lg_flts", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
                 v.button_styled("lg_scp", scope_lbl, act_st, VeinMsg.ToggleLogsScope)
+                tip_match(m, v.last_id(), "Toggle Workspace Scope", "", mut tip)
                 v.button_styled("lf_all", "All", if m.log_filter is .All { chip_on_st } else { chip_off_st }, VeinMsg.SetLogFilter(.All))
                 v.button_styled("lf_att", "Attention", if m.log_filter is .Attention { chip_on_st } else { chip_off_st }, VeinMsg.SetLogFilter(.Attention))
                 v.button_styled("lf_sts", "Status", if m.log_filter is .Status { chip_on_st } else { chip_off_st }, VeinMsg.SetLogFilter(.Status))
@@ -4614,6 +4721,7 @@ priv fn draw_logs_view(m: VeinModel, ws_w: f32, mut v: ui.View<VeinMsg>) {
                 v.row("lg_srch", ui.Box {
                     w: .Fixed { pt: search_w }, h: .Fixed { pt: 26.0 }, gap: 5.0, align: .Center, style: search_pill_st,
                 }) { mut v =>
+                    tip_match(m, v.scope_id(), "Filter Logs", "/", mut tip)
                     draw_icon_search(if m.log_search_focused { col(t.text_dim_rgb) } else { muted_readable_col(t) }, mut v)
                     if m.log_query.is_empty() {
                         let ph_st: ui.StyleId = v.style(ui.Style {
@@ -4636,8 +4744,11 @@ priv fn draw_logs_view(m: VeinModel, ws_w: f32, mut v: ui.View<VeinMsg>) {
 
                 v.text("lg_cnt", cnt_lbl, ts_st)
                 v.button_styled("lg_fol", if m.log_follow { "Follow: On" } else { "Follow: Off" }, if m.log_follow { fol_on_st } else { act_st }, VeinMsg.ToggleLogFollow)
+                tip_match(m, v.last_id(), "Toggle Live Follow", "F", mut tip)
                 v.button_styled("lg_cpy", "Copy", act_st, VeinMsg.CopyLogsVisible)
+                tip_match(m, v.last_id(), "Copy Visible Logs", "C-S-C", mut tip)
                 v.button_styled("lg_clr", "Clear", act_st, VeinMsg.ClearLogs)
+                tip_match(m, v.last_id(), "Clear Logs", "", mut tip)
             }
         }
 
@@ -5675,6 +5786,95 @@ priv fn draw_toast_pill(m: VeinModel, mut v: ui.View<VeinMsg>) {
     v.decorative()
 }
 
+priv fn draw_tooltip_pill(m: VeinModel, tip: TooltipSlot, mut v: ui.View<VeinMsg>) {
+    if tip.label.is_empty() || vein_has_overlay(m) {
+        return
+    }
+    let .Some(anchor) = m.tooltip_anchor else { return }
+    if !std.f32.is_finite(anchor.x) || !std.f32.is_finite(anchor.y)
+        || !std.f32.is_finite(anchor.w) || !std.f32.is_finite(anchor.h)
+    {
+        return
+    }
+
+    let t: VeinThemeConfig = m.theme
+    let lbl_w: f32 = tip.label.len().to_f32() * 6.5
+    let sc_w: f32 = if tip.shortcut.is_empty() { 0.0 } else { tip.shortcut.len().to_f32() * 5.8 + 16.0 }
+    let raw_w: f32 = lbl_w + sc_w + 18.0
+    let est_w: f32 = if raw_w > 52.0 { raw_w } else { 52.0 }
+    let est_h: f32 = 26.0
+    let gap: f32 = 7.0
+    let margin: f32 = 8.0
+
+    let raw_x: f32 = anchor.x + (anchor.w - est_w) * 0.5
+    let max_x: f32 = if m.win_w > est_w + margin { m.win_w - est_w - margin } else { margin }
+    let x: f32 = if raw_x < margin { margin } else if raw_x > max_x { max_x } else { raw_x }
+
+    let below_y: f32 = anchor.y + anchor.h + gap
+    let above_y: f32 = anchor.y - gap - est_h
+    let y: f32 = if anchor.y < m.win_h * 0.72 && below_y + est_h <= m.win_h - margin {
+        below_y
+    } else if above_y >= margin {
+        above_y
+    } else {
+        margin
+    }
+
+    let wrap_st: ui.StyleId = v.style(ui.Style {
+        overlay: true,
+        blocks_input: false,
+    })
+    let pill_bg: u32 = VeinThemeConfig.tint_rgb(t.card_rgb, t.surface_rgb, 38u32)
+    let pill_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(col_a(pill_bg, 0.96)),
+        border: .Some(pill_active_border(t)),
+        border_w: 1.0,
+        radius: 6.5,
+        pad: ui.Insets { left: 8.0, top: 4.5, right: 8.0, bottom: 4.5, specified: true },
+        shadow_blur: 14.0,
+        shadow_dy: 5.0,
+        shadow_alpha: 0.42,
+        overlay: true,
+        blocks_input: false,
+    })
+    let lbl_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(col(t.text_rgb)),
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM),
+        text_trim: .Cap,
+        overlay: true,
+        blocks_input: false,
+    })
+    let kbd_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(col(t.surface_rgb)),
+        border: .Some(col(t.border_rgb)),
+        border_w: 0.75,
+        color: .Some(col(t.text_muted_rgb)),
+        radius: 4.0,
+        pad: ui.Insets { left: 4.5, top: 1.5, right: 4.5, bottom: 1.5, specified: true },
+        font: ui.Font.sized(9.5, ui.FACE_MONO),
+        text_trim: .Cap,
+        overlay: true,
+        blocks_input: false,
+    })
+
+    v.col("vein_tip_wrap", ui.Box {
+        w: .Fill, h: .Fill, align: .Start, justify: .Start,
+        pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true },
+        style: wrap_st,
+    }) { mut v =>
+        v.row("vein_tip_pill", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: pill_st }) { mut v =>
+            v.text("vtip_l", tip.label, lbl_st)
+            v.decorative()
+            if !tip.shortcut.is_empty() {
+                v.text("vtip_k", tip.shortcut, kbd_st)
+                v.decorative()
+            }
+        }
+        v.decorative()
+    }
+    v.decorative()
+}
+
 // ---------------------------------------------------------------------------
 // Root View Entry Point
 // ---------------------------------------------------------------------------
@@ -5687,15 +5887,16 @@ pub fn vein_draw(m: VeinModel, mut v: ui.View<VeinMsg>) {
     let ban_h: f32 = vein_status_banner_height(m)
     let gap: f32 = vein_pane_gap(m)
     let (_, _, ws_w, ws_h) = vein_workspace_origin(m)
+    let tip: TooltipSlot = TooltipSlot { label: "", shortcut: "" }
 
     v.stack("vein_screen", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
         v.row("vein_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             if sb_w > 0.0 {
-                draw_sidebar(m, sb_w, mut v)
+                draw_sidebar(m, sb_w, mut tip, mut v)
             }
             v.col("vein_main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 if top_h > 0.0 {
-                    draw_topbar(m, top_h, mut v)
+                    draw_topbar(m, top_h, mut tip, mut v)
                 }
                 if ban_h > 0.0 {
                     draw_status_banner(m, mut v)
@@ -5711,10 +5912,10 @@ pub fn vein_draw(m: VeinModel, mut v: ui.View<VeinMsg>) {
                 v.col("vein_ws", ui.Box { w: .Fill, h: .Fill, pad: ws_pad }) { mut v =>
                     match m.workspace_mode {
                         .Mission => {
-                            draw_mission_view(m, ws_w, ws_h, mut v)
+                            draw_mission_view(m, ws_w, ws_h, mut tip, mut v)
                         }
                         .Logs => {
-                            draw_logs_view(m, ws_w, mut v)
+                            draw_logs_view(m, ws_w, mut tip, mut v)
                         }
                         .Terminals => {
                             let drew_term: bool = false
@@ -5722,16 +5923,16 @@ pub fn vein_draw(m: VeinModel, mut v: ui.View<VeinMsg>) {
                                 if m.rex.active_window_idx() is .Some(wi) {
                                     let win_v = view.windows[wi]
                                     if window_zoomed_block_id(win_v) is .Some(zbid) {
-                                        draw_pane_card(m, win_v, zbid, 900_000u64, true, false, true, ws_w, ws_h, mut v)
+                                        draw_pane_card(m, win_v, zbid, 900_000u64, true, false, true, ws_w, ws_h, mut tip, mut v)
                                         drew_term = true
                                     } else if win_v.root_node is .Some(root_idx) {
                                         let fbid: str = win_v.focused_block_id ?? ""
                                         let multi: bool = win_v.slots.len() > 1u64
-                                        draw_split_node(m, win_v, win_v.nodes.view_of(), root_idx, fbid, multi, gap, ws_w, ws_h, 0u64, mut v)
+                                        draw_split_node(m, win_v, win_v.nodes.view_of(), root_idx, fbid, multi, gap, ws_w, ws_h, 0u64, mut tip, mut v)
                                         drew_term = true
                                     } else if !win_v.blocks.is_empty() {
                                         let bid0: str = win_v.blocks[0u64].block_id.clone()
-                                        draw_pane_card(m, win_v, bid0, 900_001u64, true, false, false, ws_w, ws_h, mut v)
+                                        draw_pane_card(m, win_v, bid0, 900_001u64, true, false, false, ws_w, ws_h, mut tip, mut v)
                                         drew_term = true
                                     }
                                 }
@@ -5759,6 +5960,10 @@ pub fn vein_draw(m: VeinModel, mut v: ui.View<VeinMsg>) {
 
         if !m.toast_text.is_empty() {
             draw_toast_pill(m, mut v)
+        }
+
+        if !tip.label.is_empty() && (m.tooltip_anchor is .Some(_)) && !vein_has_overlay(m) {
+            draw_tooltip_pill(m, tip, mut v)
         }
     }
 }

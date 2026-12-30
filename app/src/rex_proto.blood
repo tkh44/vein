@@ -738,9 +738,20 @@ priv fn push_ratio_json(mut b: std.bytes.Bytes, ratio: f32) {
     b.push_u64(v)
 }
 
+/// Returns the Rex `hello` client platform string (`"linux"`, `"macos"`, or `"windows"`).
+pub fn rex_hello_platform() -> str {
+    match std.os.target() {
+        .MacOs => "macos",
+        .Windows => "windows",
+        _ => "linux",
+    }
+}
+
 pub fn build_hello_json(version: str) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200u64)
-    b.push_str("{\"type\":\"hello\",\"api_revision\":31,\"api_min_revision\":1,\"client\":{\"kind\":\"app\",\"platform\":\"linux\",\"name\":\"vein\",\"version\":")
+    b.push_str("{\"type\":\"hello\",\"api_revision\":31,\"api_min_revision\":1,\"client\":{\"kind\":\"app\",\"platform\":")
+    push_json_str(mut b, rex_hello_platform())
+    b.push_str(",\"name\":\"vein\",\"version\":")
     push_json_str(mut b, version)
     b.push_str("}}")
     b.to_str() catch { _ => "" }
@@ -1608,12 +1619,6 @@ priv fn parse_client_prompt_cursor(p: std.json.Cursor) -> Option<RexClientPrompt
         allow_other,
         items: move items,
     })
-}
-
-pub fn parse_client_prompt_json(raw: str) -> Option<RexClientPrompt> {
-    let bytes: Vec<u8> = std.bytes.of_str(raw)
-    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
-    parse_client_prompt_cursor(cur)
 }
 
 /// Extracts the leading CSI/OSC/ESC terminal setup prefix emitted at byte 0 of `com.superlogical.terminal.format`
@@ -3113,12 +3118,6 @@ pub fn parse_data_connect_ticket(payload_raw: str) -> Option<str> {
     let bytes: Vec<u8> = std.bytes.of_str(payload_raw)
     let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
     cur.opt_str("ticket") catch { _ => .None }
-}
-
-pub fn parse_format_content(payload_raw: str) -> Option<str> {
-    let bytes: Vec<u8> = std.bytes.of_str(payload_raw)
-    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
-    cur.opt_str("content") catch { _ => .None }
 }
 
 pub fn parse_format_chunk(payload_raw: str) -> Option<RexFormatChunk> {

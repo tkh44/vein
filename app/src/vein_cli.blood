@@ -168,6 +168,9 @@ vein log tail 40
 // ---------------------------------------------------------------------------
 
 priv fn ctl_poll_wait(raw_fd: i32, events: i16, timeout_ms: i32) -> Result<i16, str> needs { std.os.Libc } {
+    if std.os.target() is .Windows {
+        return .Err("control socket is not yet supported on Windows")
+    }
     while true {
         let fds: std.os.PollBatch = std.os.poll_batch(raw_fd, events)
         let rc: i32 = try {
@@ -190,6 +193,9 @@ priv fn ctl_poll_wait(raw_fd: i32, events: i16, timeout_ms: i32) -> Result<i16, 
 
 /// Sends one command line to `$VEIN_CONTROL_SOCK` (or `$XDG_RUNTIME_DIR/vein/control.sock`) with a 2s timeout.
 pub fn send_vein_ctl(cmd_line: str) -> Result<str, str> needs { std.os.Libc, std.sys.Env } {
+    if std.os.target() is .Windows {
+        return .Err("control socket is not yet supported on Windows")
+    }
     let sock_path: str = if std.sys.Env.var("VEIN_CONTROL_SOCK") is .Some(env_sock) && !env_sock.is_empty() {
         env_sock
     } else {
@@ -891,7 +897,7 @@ priv fn run_layout_cmd(args: [str]) -> i32
     1i32
 }
 
-priv fn parse_coord_jsonl_items(txt: str) -> Vec<RexCoordItem> {
+pub fn parse_coord_jsonl_items(txt: str) -> Vec<RexCoordItem> {
     let items: Vec<RexCoordItem> = []
     let raw: Vec<u8> = std.bytes.of_str(txt)
     let start: u64 = 0u64

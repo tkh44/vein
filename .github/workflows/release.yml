@@ -1,0 +1,171 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.25"
+  WGPU_NATIVE_VERSION: "v29.0.1.1"
+
+jobs:
+  build-linux:
+    name: Build Linux (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            pkg-config \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libharfbuzz-dev \
+            libfreetype-dev \
+            libfontconfig1-dev \
+            libdbus-1-dev \
+            libxcb1-dev \
+            libxcb-randr0-dev \
+            unzip \
+            curl
+
+      - name: Install wgpu-native (${{ env.WGPU_NATIVE_VERSION }})
+        run: |
+          mkdir -p "$HOME/.local/wgpu-native"
+          curl -fsSL -o /tmp/wgpu-native.zip \
+            "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_NATIVE_VERSION}/wgpu-linux-x86_64-release.zip"
+          unzip -q -o /tmp/wgpu-native.zip -d "$HOME/.local/wgpu-native"
+          rm -f /tmp/wgpu-native.zip
+
+      - name: Install Blood (v${{ env.BLOOD_VERSION }})
+        run: |
+          mkdir -p "$HOME/.blood/toolchains/v${BLOOD_VERSION}" "$HOME/.blood/bin"
+          curl -fsSL -o /tmp/blood.tar.gz \
+            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          rm -f /tmp/blood.tar.gz
+          BLOOD_BIN="$(find "$HOME/.blood/toolchains/v${BLOOD_VERSION}" -name blood -type f | head -n 1)"
+          ln -sfn "$BLOOD_BIN" "$HOME/.blood/bin/blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Test, build & package tarball
+        run: |
+          BLOOD_CC="$PWD/wgpu-clang" blood test app/src/
+          BLOOD_CC="$PWD/wgpu-clang" blood test pkg/ui/terminal/
+          ./build.sh release
+          ./vein --version
+          mkdir -p dist/vein-linux-x86_64
+          cp vein README.md LICENSE dist/vein-linux-x86_64/
+          tar -czf dist/vein-linux-x86_64.tar.gz -C dist vein-linux-x86_64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: dist/vein-linux-x86_64.tar.gz
+
+  build-macos:
+    name: Build macOS (Apple Silicon)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood (v${{ env.BLOOD_VERSION }})
+        run: |
+          mkdir -p "$HOME/.blood/toolchains/v${BLOOD_VERSION}" "$HOME/.blood/bin"
+          curl -fsSL -o /tmp/blood.tar.gz \
+            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          rm -f /tmp/blood.tar.gz
+          BLOOD_BIN="$(find "$HOME/.blood/toolchains/v${BLOOD_VERSION}" -name blood -type f | head -n 1)"
+          ln -sfn "$BLOOD_BIN" "$HOME/.blood/bin/blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Build & package tarball
+        run: |
+          ./build.sh release
+          ./vein --version
+          mkdir -p dist/vein-macos-arm64
+          cp vein README.md LICENSE dist/vein-macos-arm64/
+          tar -czf dist/vein-macos-arm64.tar.gz -C dist vein-macos-arm64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: dist/vein-macos-arm64.tar.gz
+
+  build-windows:
+    name: Build Windows (x86_64, experimental)
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood (v${{ env.BLOOD_VERSION }})
+        shell: pwsh
+        run: |
+          $dir = "$env:USERPROFILE\.blood\toolchains\v$env:BLOOD_VERSION"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $zip = "$env:TEMP\blood.zip"
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          Remove-Item $zip -Force
+          $bloodExe = Get-ChildItem -Path $dir -Filter "blood.exe" -Recurse | Select-Object -First 1
+          $bloodDir = Split-Path -Parent $bloodExe.FullName
+          Add-Content -Path $env:GITHUB_PATH -Value $bloodDir
+
+      - name: Build & package zip
+        shell: pwsh
+        run: |
+          blood build --release vein.main -o vein.exe
+          .\vein.exe --version
+          New-Item -ItemType Directory -Force -Path dist\vein-windows-x86_64 | Out-Null
+          Copy-Item vein.exe, README.md, LICENSE -Destination dist\vein-windows-x86_64\
+          Compress-Archive -Path dist\vein-windows-x86_64 -DestinationPath dist\vein-windows-x86_64.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: dist/vein-windows-x86_64.zip
+          if-no-files-found: warn
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-linux, build-macos, build-windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/* --clobber
+          else
+            gh release create "$TAG" artifacts/* \
+              --title "Vein $TAG" \
+              --generate-notes
+          fi

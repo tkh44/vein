@@ -13,6 +13,9 @@ priv const VEIN_INITIAL_RESIZE_OFFSET_NS: u64 = 60_000_000u64
 priv const VEIN_CLOCK_TICK_NS: u64 = 1_000_000_000u64
 priv const VEIN_GHOST_TICK_NS: u64 = 33_000_000u64
 priv const VEIN_TOAST_DURATION_NS: u64 = 1_400_000_000u64
+priv const VEIN_TIP_OPEN_DELAY_MS: u32 = 350u32
+priv const VEIN_TIP_COOLDOWN_MS: u32 = 250u32
+priv const VEIN_DEGRADED_FD_WAIT_MS: u64 = 16u64
 
 priv struct CliArgs {
     socket_path: Option<str>,
@@ -67,6 +70,70 @@ priv struct SessionModeEntry {
     mode: VeinWorkspaceMode,
 }
 
+@derive(Copy, Eq)
+priv enum VeinTooltipPhase {
+    Hidden,
+    HoverDelay { elapsed_ms: u32 },
+    Visible,
+    Cooldown { elapsed_ms: u32 },
+}
+
+priv fn tip_on_enter(mut s: VeinTooltipPhase) {
+    match s {
+        .Hidden => { s = .HoverDelay { elapsed_ms: 0u32 } }
+        .Cooldown { .. } => { s = .Visible }
+        .HoverDelay { .. } | .Visible => {}
+    }
+}
+
+priv fn tip_on_leave(mut s: VeinTooltipPhase) {
+    match s {
+        .Visible => { s = .Cooldown { elapsed_ms: 0u32 } }
+        .HoverDelay { .. } => { s = .Hidden }
+        .Hidden | .Cooldown { .. } => {}
+    }
+}
+
+priv fn tip_tick(mut s: VeinTooltipPhase, dt_ms: u32) -> bool {
+    match s {
+        .HoverDelay { elapsed_ms } => {
+            let next: u32 = std.u32.saturating_add(elapsed_ms, dt_ms)
+            if next >= VEIN_TIP_OPEN_DELAY_MS {
+                s = .Visible
+                true
+            } else {
+                s = .HoverDelay { elapsed_ms: next }
+                false
+            }
+        }
+        .Cooldown { elapsed_ms } => {
+            let next: u32 = std.u32.saturating_add(elapsed_ms, dt_ms)
+            if next >= VEIN_TIP_COOLDOWN_MS {
+                s = .Hidden
+                true
+            } else {
+                s = .Cooldown { elapsed_ms: next }
+                false
+            }
+        }
+        .Hidden | .Visible => false,
+    }
+}
+
+priv fn tip_remaining_ms(s: VeinTooltipPhase) -> Option<u64> {
+    match s {
+        .HoverDelay { elapsed_ms } => {
+            let rem: u32 = if VEIN_TIP_OPEN_DELAY_MS > elapsed_ms { VEIN_TIP_OPEN_DELAY_MS - elapsed_ms } else { 1u32 }
+            .Some(rem.to_u64())
+        }
+        .Cooldown { elapsed_ms } => {
+            let rem: u32 = if VEIN_TIP_COOLDOWN_MS > elapsed_ms { VEIN_TIP_COOLDOWN_MS - elapsed_ms } else { 1u32 }
+            .Some(rem.to_u64())
+        }
+        .Hidden | .Visible => .None,
+    }
+}
+
 priv struct WatchedFd {
     fd: i32,
     wake: ui.FdWake,
@@ -89,6 +156,9 @@ priv struct RuntimeState {
     header_press_block: Option<str>,
     last_cursor: ui.PointerCursor,
     last_ime_cursor: ui.ImeCursor,
+    tip_id: ui.Id,
+    tip_phase: VeinTooltipPhase,
+    tip_last_ns: u64,
     last_scale_factor: f32,
     prev_visible_blocks: Vec<str>,
     last_prompt_call_id: str,
@@ -102,27 +172,97 @@ priv struct RuntimeState {
     last_clock_update_ns: u64,
     last_ghost_tick_ns: u64,
     watched_fds: Vec<WatchedFd>,
+    watch_fd_degraded: bool,
     trace: EventTraceRing,
     running: bool,
     exit_code: u8,
 }
 
-priv fn read_local_hostname_main() -> str needs { std.os.Libc } {
-    let fd: i32 = std.os.Libc.open("/proc/sys/kernel/hostname", 0i32, 0u32) catch {
-        _ => std.os.Libc.open("/etc/hostname", 0i32, 0u32) catch { _ => -1i32 },
+priv fn read_local_hostname_main() -> str needs { std.os.Libc, std.sys.Env } {
+    if std.os.target_os() == 0u8 {
+        let fd: i32 = std.os.Libc.open("/proc/sys/kernel/hostname", 0i32, 0u32) catch {
+            _ => std.os.Libc.open("/etc/hostname", 0i32, 0u32) catch { _ => -1i32 },
+        }
+        if fd >= 0i32 {
+            let buf: [u8; 256] = [0u8; 256]
+            let n: i64 = std.os.Libc.read(fd, mut buf) catch { _ => 0i64 }
+            std.os.close_quiet(std.os.from_raw(fd))
+            if n > 0i64 {
+                let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n.to_u64())
+                out.push_bytes(buf[0u64..n.to_u64()])
+                let h: str = std.text.trim(out.to_str() catch { _ => "" })
+                if !h.is_empty() {
+                    return h
+                }
+            }
+        }
     }
-    if fd < 0i32 {
-        return ""
+    let env_h: str = std.text.trim(std.sys.Env.var("HOSTNAME") ?? "")
+    if !env_h.is_empty() {
+        return env_h
     }
-    let buf: [u8; 256] = [0u8; 256]
-    let n: i64 = std.os.Libc.read(fd, mut buf) catch { _ => 0i64 }
-    std.os.close_quiet(std.os.from_raw(fd))
-    if n <= 0i64 {
-        return ""
+    std.text.trim(std.sys.Env.var("COMPUTERNAME") ?? "")
+}
+
+priv fn dismiss_tooltip(mut m: VeinModel, mut rt: RuntimeState) {
+    rt.tip_phase = .Hidden
+    rt.tip_id = ui.Id.none()
+    if !m.tooltip_target_id.is_none() || (m.tooltip_anchor is .Some(_)) {
+        m.tooltip_target_id = ui.Id.none()
+        m.tooltip_anchor = .None
+        m.rex.view_dirty = true
     }
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n.to_u64())
-    out.push_bytes(buf[0u64..n.to_u64()])
-    std.text.trim(out.to_str() catch { _ => "" })
+}
+
+priv fn sync_tooltip_visibility(mut m: VeinModel, rt: RuntimeState, scene: ui.Scene<VeinMsg>) {
+    if vein_has_overlay(m) {
+        if !m.tooltip_target_id.is_none() || (m.tooltip_anchor is .Some(_)) {
+            m.tooltip_target_id = ui.Id.none()
+            m.tooltip_anchor = .None
+            m.rex.view_dirty = true
+        }
+        return
+    }
+    if (rt.tip_phase is .Visible) && !rt.tip_id.is_none() {
+        let anc: Option<ui.Rect> = scene.rect_of(rt.tip_id)
+        if anc is .Some(_) {
+            if m.tooltip_target_id != rt.tip_id || (m.tooltip_anchor is .None) {
+                m.tooltip_target_id = rt.tip_id
+                m.tooltip_anchor = anc
+                m.rex.view_dirty = true
+            }
+            return
+        }
+    }
+    if !m.tooltip_target_id.is_none() || (m.tooltip_anchor is .Some(_)) {
+        m.tooltip_target_id = ui.Id.none()
+        m.tooltip_anchor = .None
+        m.rex.view_dirty = true
+    }
+}
+
+priv fn sync_tooltip_hover(
+    mut m: VeinModel,
+    mut rt: RuntimeState,
+    scene: ui.Scene<VeinMsg>,
+    now_ns: u64,
+) {
+    if vein_has_overlay(m) {
+        dismiss_tooltip(mut m, mut rt)
+        return
+    }
+    let hid: ui.Id = scene.hovered()
+    if hid != rt.tip_id {
+        if !rt.tip_id.is_none() {
+            tip_on_leave(mut rt.tip_phase)
+        }
+        rt.tip_id = hid
+        if !hid.is_none() {
+            tip_on_enter(mut rt.tip_phase)
+        }
+        rt.tip_last_ns = now_ns
+    }
+    sync_tooltip_visibility(mut m, rt, scene)
 }
 
 priv fn ime_cursor_eq(a: ui.ImeCursor, b: ui.ImeCursor) -> bool {
@@ -184,8 +324,13 @@ priv fn sync_watched_fds(
         if !exists {
             if sh.watch_fd(fd, 0u32) is .Some(w) {
                 kept.push(WatchedFd { fd, wake: move w })
+            } else {
+                rt.watch_fd_degraded = true
             }
         }
+    }
+    if desired.is_empty() || kept.len() == desired.len() {
+        rt.watch_fd_degraded = false
     }
     rt.watched_fds = move kept
 }
@@ -327,22 +472,8 @@ priv fn rex_has_nonzero_spark(rc: RexClient) -> bool {
     false
 }
 
-priv fn rex_any_blocked(rc: RexClient) -> bool {
-    for i in 0u64..rc.panes.len() {
-        if rc.panes[i].agent_state == "blocked" {
-            return true
-        }
-    }
-    for i in 0u64..rc.block_meta.len() {
-        if rc.block_meta[i].agent_state == "blocked" {
-            return true
-        }
-    }
-    false
-}
-
 priv fn rex_has_ghost_activity(rc: RexClient) -> bool {
-    rex_any_working(rc) || rex_any_blocked(rc) || rex_has_nonzero_spark(rc)
+    rex_any_working(rc) || rex_has_nonzero_spark(rc)
 }
 
 priv fn is_liquid_animating(m: VeinModel) -> bool {
@@ -891,7 +1022,7 @@ priv fn open_link_target(
     local_hostname: str,
     mut trace: EventTraceRing,
 ) -> bool needs { ui.desktop.Host, std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    if std.os.target_os() == 1u8 {
+    if std.os.target_os() != 0u8 {
         match target {
             .Url(u) => { return (try ui.desktop.open_url(u)) is .Ok(_) }
             .File { path, .. } => {
@@ -1217,20 +1348,10 @@ priv fn sync_active_client_prompt(mut m: VeinModel, mut rt: RuntimeState) {
     }
 }
 
-priv fn has_nul_byte(s: str) -> bool {
-    let raw: Vec<u8> = std.bytes.of_str(s)
-    for i in 0u64..raw.len() {
-        if raw[i] == 0u8 {
-            return true
-        }
-    }
-    false
-}
-
-/// Reliable Wayland clipboard writer: tries native `sh.clipboard_write` when focused (zero
-/// subprocess, zero `/proc/<pid>/cmdline` exposure), and falls back on unfocused Linux via an
-/// atomic `0600` private temp file piped into `wl-copy` with bounded timeout (never passing
-/// clipboard contents in command-line argv!).
+/// Reliable clipboard writer: tries native `sh.clipboard_write` when focused (zero
+/// subprocess, zero `/proc/<pid>/cmdline` exposure) and on macOS/Windows, and falls back on
+/// unfocused Linux via an atomic `0600` private temp file piped into `wl-copy` with bounded
+/// timeout (never passing clipboard contents in command-line argv!).
 priv fn vein_clipboard_write(mut sh: ui.Window, is_focused: bool, text: str) -> bool
     needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process }
 {
@@ -1240,7 +1361,7 @@ priv fn vein_clipboard_write(mut sh: ui.Window, is_focused: bool, text: str) -> 
     if is_focused && sh.clipboard_write(text) {
         return true
     }
-    if std.os.target_os() == 1u8 {
+    if std.os.target_os() != 0u8 {
         return sh.clipboard_write(text)
     }
     let rdir: str = vein_runtime_dir()
@@ -1288,7 +1409,7 @@ priv fn vein_clipboard_write(mut sh: ui.Window, is_focused: bool, text: str) -> 
 priv fn vein_clipboard_read(sh: ui.Window, is_focused: bool, primary: bool) -> Option<str>
     needs { ui.WindowHost, std.sys.Process }
 {
-    if primary && std.os.target_os() != 1u8 {
+    if primary && std.os.target_os() == 0u8 {
         let pcmd: std.sys.Command = std.sys.Command {
             program: "wl-paste",
             args: ["--primary", "--no-newline"],
@@ -1306,7 +1427,7 @@ priv fn vein_clipboard_read(sh: ui.Window, is_focused: bool, primary: bool) -> O
     if sh.clipboard_read() is .Some(clip) && !clip.is_empty() {
         return .Some(clip)
     }
-    if !is_focused && std.os.target_os() != 1u8 {
+    if !is_focused && std.os.target_os() == 0u8 {
         let ccmd: std.sys.Command = std.sys.Command {
             program: "wl-paste",
             args: ["--no-newline"],
@@ -4018,6 +4139,75 @@ priv fn try_handle_shortcut(
         return true
     }
 
+    // macOS native Cmd shortcuts (alongside Ctrl+Shift+... on all platforms, #233).
+    if (rt.platform is .MacOs) && mods.super_key && !mods.ctrl && !mods.alt {
+        if key_opt is .Some(.Char(cp)) {
+            let lc: u32 = if cp >= 65u32 && cp <= 90u32 { cp + 32u32 } else { cp }
+            if mods.shift {
+                if lc == 112u32 { // Cmd+Shift+P: Command Palette
+                    m.pending_msgs.push(.OpenPalette)
+                    let _ = drain_ui_msgs(mut m, mut live_cfg, mut rt, mut sh, now_ns)
+                    return true
+                }
+                if lc == 114u32 { // Cmd+Shift+R: Rename Workspace
+                    open_rename_session_modal(mut m)
+                    return true
+                }
+                if lc == 100u32 { // Cmd+Shift+D: Split down
+                    m.rex.split_focused(false)
+                    return true
+                }
+                if lc == 97u32 { // Cmd+Shift+A: Toggle Watch sidebar
+                    m.pending_msgs.push(.ToggleWatchMode)
+                    let _ = drain_ui_msgs(mut m, mut live_cfg, mut rt, mut sh, now_ns)
+                    return true
+                }
+            } else {
+                if lc == 107u32 { // Cmd+K: Workspace Switcher
+                    m.pending_msgs.push(.ToggleSwitcher)
+                    let _ = drain_ui_msgs(mut m, mut live_cfg, mut rt, mut sh, now_ns)
+                    return true
+                }
+                if lc == 116u32 { m.rex.new_window(); return true } // Cmd+T
+                if lc == 119u32 { m.rex.close_focused_block(); return true } // Cmd+W
+                if lc == 100u32 { m.rex.split_focused(true); return true } // Cmd+D
+                if lc == 101u32 { m.rex.split_focused(false); return true } // Cmd+E
+                if lc == 122u32 { m.rex.toggle_zoom_focused(); return true } // Cmd+Z
+                if lc == 98u32 || lc == 115u32 { // Cmd+B / Cmd+S: Toggle Sidebar
+                    m.show_sidebar = !m.show_sidebar
+                    m.rex.view_dirty = true
+                    return true
+                }
+                if lc == 102u32 { // Cmd+F: Find
+                    m.pending_msgs.push(.OpenFind)
+                    let _ = drain_ui_msgs(mut m, mut live_cfg, mut rt, mut sh, now_ns)
+                    return true
+                }
+                if lc == 61u32 || lc == 43u32 {
+                    apply_font_zoom(mut m, mut live_cfg, rt.font_pt + 1.0, mut rt, mut sh, now_ns)
+                    return true
+                }
+                if lc == 45u32 {
+                    apply_font_zoom(mut m, mut live_cfg, rt.font_pt - 1.0, mut rt, mut sh, now_ns)
+                    return true
+                }
+                if lc == 48u32 {
+                    apply_font_zoom(mut m, mut live_cfg, VEIN_DEFAULT_FONT_PT, mut rt, mut sh, now_ns)
+                    return true
+                }
+                if lc >= 49u32 && lc <= 57u32 { // Cmd+1..9
+                    let wi: u64 = (lc - 49u32).to_u64()
+                    if m.rex.active_view is .Some(view) && wi < view.windows.len() {
+                        let wid: str = view.windows[wi].window_id.clone()
+                        set_active_workspace_mode(mut m, mut rt, .Terminals)
+                        m.rex.focus_window(wid)
+                        return true
+                    }
+                }
+            }
+        }
+    }
+
     // Ctrl+Shift+<letter> shortcuts
     if mods.ctrl && mods.shift && !mods.alt && !mods.super_key {
         if key_opt is .Some(.Char(cp)) {
@@ -4345,6 +4535,7 @@ priv fn dispatch_host_event(
         model.is_focused = false
         rt.tracked_mods = 0u32
         cancel_active_pointer_drags(mut model, mut rt)
+        dismiss_tooltip(mut model, mut rt)
         if rt.last_hover_block is .Some(prev_bid) {
             let pbid: str = prev_bid.clone()
             rt.last_hover_block = .None
@@ -4382,6 +4573,7 @@ priv fn dispatch_host_event(
     // Active Lua Prompt / Command Palette / Session Switcher / Modal captures all input.
     if vein_has_overlay(model) {
         cancel_active_pointer_drags(mut model, mut rt)
+        dismiss_tooltip(mut model, mut rt)
         if rt.last_hover_block is .Some(prev_bid) {
             let pbid: str = prev_bid.clone()
             rt.last_hover_block = .None
@@ -4628,6 +4820,9 @@ priv fn dispatch_host_event(
 
         // 3) Route chrome (sidebar / topbar / Mission / Logs / empty state), pane header, or "Bottom" pill to ui.Scene.
         if in_chrome || in_pane_header || in_scroll_pill {
+            if ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_SCROLL {
+                dismiss_tooltip(mut model, mut rt)
+            }
             if rt.last_hover_block is .Some(prev_bid) {
                 let pbid: str = prev_bid.clone()
                 rt.last_hover_block = .None
@@ -4670,6 +4865,7 @@ priv fn dispatch_host_event(
                 model.rex.view_dirty = true
             }
             if ev.kind == ui.engine.EV_MOVE {
+                sync_tooltip_hover(mut model, mut rt, scene, ev_now)
                 update_pointer_cursor(model, mut rt, mut sh)
             }
             return
@@ -4682,6 +4878,10 @@ priv fn dispatch_host_event(
                 scene.input_with(mut model, inp, vein_draw, vein_on_msg)
                 model.rex.view_dirty = true
             }
+            sync_tooltip_hover(mut model, mut rt, scene, ev_now)
+        }
+        if ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_SCROLL {
+            dismiss_tooltip(mut model, mut rt)
         }
         if ev.kind == ui.engine.EV_UP {
             rt.header_press_block = .None
@@ -4949,6 +5149,14 @@ priv fn compute_poll_wait_ms(
             }
         }
     }
+    if wait_ms > VEIN_DEGRADED_FD_WAIT_MS && rt.watch_fd_degraded && m.rex.connected {
+        wait_ms = VEIN_DEGRADED_FD_WAIT_MS
+    }
+    if tip_remaining_ms(rt.tip_phase) is .Some(tip_ms) {
+        if tip_ms < wait_ms {
+            wait_ms = tip_ms
+        }
+    }
     if wait_ms == 0u64 { 1u64 } else { wait_ms }
 }
 
@@ -5156,6 +5364,8 @@ priv fn run_app(args: CliArgs) -> u8
             .Some(err) => err.clone(),
             .None => "",
         },
+        tooltip_target_id: ui.Id.none(),
+        tooltip_anchor: .None,
         home_dir,
         now_epoch_secs: init_epoch,
         ghost_phase: 0u64,
@@ -5181,6 +5391,9 @@ priv fn run_app(args: CliArgs) -> u8
         header_press_block: .None,
         last_cursor: .Default,
         last_ime_cursor: ui.ImeCursor.inactive(),
+        tip_id: ui.Id.none(),
+        tip_phase: .Hidden,
+        tip_last_ns: init_ns,
         last_scale_factor: init_scale,
         prev_visible_blocks: [],
         last_prompt_call_id: "",
@@ -5194,6 +5407,7 @@ priv fn run_app(args: CliArgs) -> u8
         last_clock_update_ns: init_ns,
         last_ghost_tick_ns: init_ns,
         watched_fds: [],
+        watch_fd_degraded: false,
         trace: EventTraceRing.new(),
         running: true,
         exit_code: 0u8,
@@ -5298,6 +5512,22 @@ priv fn run_app(args: CliArgs) -> u8
             model.toast_text = ""
             rt.toast_until_ns = 0u64
             model.rex.view_dirty = true
+        }
+
+        // 0b2. Advance zero-idle-CPU tooltip state machine ONLY during HoverDelay / Cooldown transitions.
+        if tip_remaining_ms(rt.tip_phase) is .Some(_) {
+            let dt_ms: u32 = if now_ns >= rt.tip_last_ns {
+                let d: u64 = (now_ns - rt.tip_last_ns) / 1_000_000u64
+                if d > 10_000u64 { 10_000u32 } else { d.to_u32() }
+            } else {
+                0u32
+            }
+            if dt_ms > 0u32 {
+                rt.tip_last_ns = now_ns
+                if tip_tick(mut rt.tip_phase, dt_ms) {
+                    sync_tooltip_visibility(mut model, rt, scene)
+                }
+            }
         }
 
         // 0c. Liquid Activity Waveform silky ~33ms (~30fps) glide ONLY while active & visible (#186).
