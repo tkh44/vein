@@ -1,0 +1,2964 @@
+/// Pure Rex protocol codecs, JSON builders/parsers, and `rex.data.terminal.v1` helpers.
+namespace vein
+
+pub const REX_CONTROL_PROTOCOL: str = "rex.control.v1"
+pub const REX_TERMINAL_PROTOCOL: str = "rex.data.terminal.v1"
+pub const REX_TERMINAL_CREATOR: str = "com.superlogical.terminal"
+pub const REX_TERMINAL_FLAVOR: str = "com.superlogical.terminal.shell"
+pub const REX_FORMAT_MAX_BYTES: u64 = 524_288u64
+
+@derive(Copy, Eq)
+pub struct RexRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+@derive(Eq)
+pub struct RexSessionSummary {
+    pub session_id: str,
+    pub label: str,
+}
+
+@derive(Eq)
+pub struct RexBlockInfo {
+    pub block_id: str,
+    pub label: str,
+    pub creator_name: str,
+    pub flavor: str,
+}
+
+/// Flattened leaf rectangle computed from Rex's recursive `layout` tree so UI rendering
+/// and hit-testing stay simple, zero-recursion, and exact.
+pub struct RexPaneSlot {
+    pub block_id: str,
+    pub rect: RexRect,
+}
+
+/// Divider segment emitted from Rex split nodes for crisp pane borders.
+@derive(Copy)
+pub struct RexDivider {
+    pub horizontal: bool,
+    pub x: f32,
+    pub y: f32,
+    pub len: f32,
+}
+
+/// Arena node preserving Rex's exact recursive split tree for layout and hit-testing.
+pub enum RexLayoutNode {
+    Leaf { block_id: str },
+    Split {
+        split_id: str,
+        horizontal: bool,
+        ratio: f32,
+        before_idx: u64,
+        after_idx: u64,
+    },
+}
+
+/// Computed pixel rectangle for a rendered terminal block in the workspace.
+pub struct ComputedPaneRect {
+    pub block_id: str,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// Computed split divider geometry in workspace point coordinates for rendering and drag-resizing.
+pub struct ComputedSplitDivider {
+    pub split_id: str,
+    pub before_block_id: str,
+    pub after_block_id: str,
+    pub horizontal: bool,
+    pub rect: RexRect,
+    pub container_start: f32,
+    pub container_span: f32,
+}
+
+pub struct RexWindowView {
+    pub window_id: str,
+    pub label: str,
+    pub focused_block_id: Option<str>,
+    pub zoomed_block_id: Option<str>,
+    pub tiled_zoomed_block_id: Option<str>,
+    pub slots: Vec<RexPaneSlot>,
+    pub dividers: Vec<RexDivider>,
+    pub nodes: Vec<RexLayoutNode>,
+    pub root_node: Option<u64>,
+    pub blocks: Vec<RexBlockInfo>,
+}
+
+pub struct RexSessionView {
+    pub revision: u64,
+    pub session_id: str,
+    pub label: str,
+    pub active_window_id: Option<str>,
+    pub windows: Vec<RexWindowView>,
+}
+
+pub struct RexTerminalTitle {
+    pub title: str,
+    pub owner_name: str,
+}
+
+pub struct RexTerminalPwd {
+    pub pwd: str,
+    pub owner_name: str,
+}
+
+pub struct RexProgramStatus {
+    pub state: str,
+    pub app: str,
+    pub title: str,
+    pub msg: str,
+    pub kind: str,
+    pub owner_name: str,
+    pub progress: Option<u8>,
+    pub updated_at: Option<u64>,
+}
+
+pub struct RexHostEntry {
+    pub id: str,
+    pub label: str,
+    pub endpoint: str,
+    pub endpoints: Vec<str>,
+    pub icon: str,
+    pub host_id: str,
+}
+
+pub struct RexServerStatus {
+    pub host_id: str,
+    pub instance_id: str,
+    pub pid: u64,
+    pub session_count: u64,
+    pub tailscale_state: str,
+    pub tailscale_name: str,
+}
+
+pub struct RexTerminalProcess {
+    pub fg_name: str,
+    pub fg_cwd: str,
+    pub child_name: str,
+    pub child_cwd: str,
+    pub home: str,
+    pub last_exit: Option<i32>,
+}
+
+pub struct RexClientPerformReq {
+    pub call_id: str,
+    pub action: str,
+    pub args_json: str,
+    pub session_id: str,
+    pub block_id: str,
+}
+
+pub struct RexLuaAction {
+    pub name: str,
+    pub title: str,
+    pub category: str,
+    pub description: str,
+}
+
+pub struct RexClientPromptItem {
+    pub id: str,
+    pub title: str,
+    pub subtitle: str,
+    pub detail: str,
+}
+
+pub struct RexClientPrompt {
+    pub call_id: str,
+    pub action: str,
+    pub kind: str,
+    pub title: str,
+    pub placeholder: str,
+    pub initial: str,
+    pub multiple: bool,
+    pub allow_other: bool,
+    pub items: Vec<RexClientPromptItem>,
+}
+
+/// Structured live activity & event log entry (`level`: 0=info, 1=ok, 2=warn, 3=err).
+pub struct RexLogEntry {
+    pub seq: u64,
+    pub ts_secs: u64,
+    pub level: u8,
+    pub kind: str,
+    pub session_id: str,
+    pub session_label: str,
+    pub window_id: str,
+    pub block_id: str,
+    pub app_name: str,
+    pub summary: str,
+    pub detail: str,
+}
+
+/// Structured agent coordination / kanban board item (`kind`: claim|handoff|blocker|done|note|task;
+/// `lane`: attention|in_flight|done|idle).
+pub struct RexCoordItem {
+    pub id: u64,
+    pub ts_secs: u64,
+    pub kind: str,
+    pub lane: str,
+    pub agent: str,
+    pub target: str,
+    pub block_id: str,
+    pub text: str,
+}
+
+pub struct RexFormatChunk {
+    pub content: str,
+    pub blob_id: Option<u64>,
+    pub eof: bool,
+    pub total: u64,
+}
+
+pub struct RexBlobChunk {
+    pub blob_id: u64,
+    pub data: str,
+    pub eof: bool,
+    pub total: u64,
+}
+
+pub enum RexControlMsg {
+    Welcome {
+        client_id: str,
+        api_revision: u64,
+    },
+    Response {
+        id: str,
+        payload_raw: str,
+        error_msg: Option<str>,
+    },
+    SessionCreated {
+        session_id: str,
+        label: str,
+    },
+    SessionDestroyed {
+        session_id: str,
+    },
+    SessionMoved {
+        session_id: str,
+        before_session_id: Option<str>,
+    },
+    SessionLabelChanged {
+        session_id: str,
+        label: str,
+    },
+    HostsChanged,
+    ClientPerformRequested {
+        req: RexClientPerformReq,
+    },
+    KeymapChanged {
+        generation: u64,
+        hash: str,
+    },
+    ClientPromptRequested {
+        prompt: RexClientPrompt,
+    },
+    ClientPromptEnded {
+        call_id: str,
+        reason: str,
+    },
+    SessionViewChanged {
+        session_id: str,
+        revision: u64,
+    },
+    BlockClosed {
+        session_id: str,
+        block_id: str,
+    },
+    BlockTitleChanged {
+        session_id: str,
+        block_id: str,
+        title: str,
+        owner_name: str,
+    },
+    BlockPwdChanged {
+        session_id: str,
+        block_id: str,
+        pwd: str,
+        owner_name: str,
+    },
+    BlockProgramStatusChanged {
+        session_id: str,
+        block_id: str,
+        status: RexProgramStatus,
+    },
+    BlockProgramStatusRemoved {
+        session_id: str,
+        block_id: str,
+    },
+    BlockBell {
+        session_id: str,
+        block_id: str,
+    },
+    BlockChildExited {
+        session_id: str,
+        block_id: str,
+        exit_code: i32,
+    },
+    BlockPortsChanged {
+        session_id: str,
+        block_id: str,
+        ports: Vec<u16>,
+    },
+    BlockClipboardWritten {
+        session_id: str,
+        block_id: str,
+        text: str,
+        copy_id: Option<u64>,
+        use_blob_read: bool,
+    },
+    Other,
+}
+
+@derive(Copy, Eq)
+pub enum RexDataFrameKind {
+    Welcome,
+    GhostSnapshot,
+    LiveVt,
+}
+
+@derive(Copy, Eq)
+pub enum RexDataStreamPhase {
+    AwaitingWelcome,
+    AwaitingStreamHead,
+    SkippingGhostSnapshot,
+    LiveVt,
+}
+
+pub enum RexDataStreamAction {
+    Welcome { channel_nonce: u64 },
+    Reject { reason: u8 },
+    GhostSnapshot,
+    LiveVt(Vec<u8>),
+}
+
+/// Stateful parser for `/api/data` (`rex.data.terminal.v1`) binary WebSocket frames.
+///
+/// Per the Rex terminal data protocol:
+/// - Server replies to `HELLO` with a 32-byte `WELCOME` (`0x81`, 16B reconnect token,
+///   3 zero bytes, LE u32 resume grace ms, LE u64 non-zero `channel_nonce`) or a 2-byte
+///   `REJECT` (`0x82 <reason>`).
+/// - Post-WELCOME binary messages form one byte stream chunked at up to 64 KiB each,
+///   starting with a binary `GHOSTSNP` snapshot (which can span dozens of 64 KiB frames
+///   when Kitty graphics / RGBA images are present) immediately followed by Rex's
+///   nonce-authenticated APC boundary `ESC _ rex1;<channel_nonce>;<json> ESC \`.
+/// - This state machine discards every byte of the multi-chunk `GHOSTSNP` snapshot
+///   across arbitrary WebSocket frame boundaries and emits only post-snapshot VT bytes.
+pub struct RexDataStream {
+    pub phase: RexDataStreamPhase,
+    pub channel_nonce: u64,
+    pub head_buf: Vec<u8>,
+    pub sync_marker: Vec<u8>,
+    pub sync_tail: Vec<u8>,
+}
+
+/// Returns the active zoomed block ID for a window (`zoomed_block_id` or `tiled_zoomed_block_id`).
+pub fn window_zoomed_block_id(w: RexWindowView) -> Option<str> {
+    if w.zoomed_block_id is .Some(z) && !z.is_empty() {
+        return .Some(z.clone())
+    }
+    if w.tiled_zoomed_block_id is .Some(tz) && !tz.is_empty() {
+        return .Some(tz.clone())
+    }
+    .None
+}
+
+pub fn clone_layout_node(n: RexLayoutNode) -> RexLayoutNode {
+    match n {
+        .Leaf { block_id } => .Leaf { block_id: block_id.clone() },
+        .Split { split_id, horizontal, ratio, before_idx, after_idx } => .Split {
+            split_id: split_id.clone(),
+            horizontal,
+            ratio,
+            before_idx,
+            after_idx,
+        },
+    }
+}
+
+pub fn clone_window_view(w: RexWindowView) -> RexWindowView {
+    let slots: Vec<RexPaneSlot> = Vec.with_capacity<RexPaneSlot>(w.slots.len())
+    for i in 0u64..w.slots.len() {
+        slots.push(RexPaneSlot {
+            block_id: w.slots[i].block_id.clone(),
+            rect: w.slots[i].rect,
+        })
+    }
+    let dividers: Vec<RexDivider> = Vec.with_capacity<RexDivider>(w.dividers.len())
+    for i in 0u64..w.dividers.len() {
+        dividers.push(w.dividers[i])
+    }
+    let nodes: Vec<RexLayoutNode> = Vec.with_capacity<RexLayoutNode>(w.nodes.len())
+    for i in 0u64..w.nodes.len() {
+        nodes.push(clone_layout_node(w.nodes[i]))
+    }
+    let blocks: Vec<RexBlockInfo> = Vec.with_capacity<RexBlockInfo>(w.blocks.len())
+    for i in 0u64..w.blocks.len() {
+        blocks.push(RexBlockInfo {
+            block_id: w.blocks[i].block_id.clone(),
+            label: w.blocks[i].label.clone(),
+            creator_name: w.blocks[i].creator_name.clone(),
+            flavor: w.blocks[i].flavor.clone(),
+        })
+    }
+    RexWindowView {
+        window_id: w.window_id.clone(),
+        label: w.label.clone(),
+        focused_block_id: w.focused_block_id.clone(),
+        zoomed_block_id: w.zoomed_block_id.clone(),
+        tiled_zoomed_block_id: w.tiled_zoomed_block_id.clone(),
+        slots: move slots,
+        dividers: move dividers,
+        nodes: move nodes,
+        root_node: w.root_node,
+        blocks: move blocks,
+    }
+}
+
+pub fn clone_session_view(v: RexSessionView) -> RexSessionView {
+    let windows: Vec<RexWindowView> = Vec.with_capacity<RexWindowView>(v.windows.len())
+    for i in 0u64..v.windows.len() {
+        windows.push(clone_window_view(v.windows[i]))
+    }
+    RexSessionView {
+        revision: v.revision,
+        session_id: v.session_id.clone(),
+        label: v.label.clone(),
+        active_window_id: v.active_window_id.clone(),
+        windows: move windows,
+    }
+}
+
+/// Classifies a single binary frame received on `/api/data` (`rex.data.terminal.v1`).
+/// Prefer `RexDataStream.feed_frame` for live streams so multi-chunk `GHOSTSNP` snapshots
+/// are fully skipped across WebSocket message boundaries.
+pub fn classify_terminal_frame(seen_welcome: bool, payload: [u8]) -> RexDataFrameKind {
+    if !seen_welcome && payload.len() == 32u64 {
+        return .Welcome
+    }
+    if payload.len() >= 8u64
+        && payload[0u64] == 'G'
+        && payload[1u64] == 'H'
+        && payload[2u64] == 'O'
+        && payload[3u64] == 'S'
+        && payload[4u64] == 'T'
+        && payload[5u64] == 'S'
+        && payload[6u64] == 'N'
+        && payload[7u64] == 'P'
+    {
+        return .GhostSnapshot
+    }
+    .LiveVt
+}
+
+/// Parses the 64-bit little-endian `channel_nonce` from a 32-byte `/api/data` `WELCOME` frame (`0x81 ...`).
+pub fn parse_data_welcome_nonce(payload: [u8]) -> Option<u64> {
+    if payload.len() != 32u64 || payload[0u64] != 0x81u8 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..8u64 {
+        acc |= payload[24u64 + i].to_u64() << (i * 8u64)
+    }
+    .Some(acc)
+}
+
+pub fn RexDataStream.new() -> RexDataStream {
+    RexDataStream {
+        phase: .AwaitingWelcome,
+        channel_nonce: 0u64,
+        head_buf: [],
+        sync_marker: [],
+        sync_tail: [],
+    }
+}
+
+priv fn ghostsnp_magic_byte(idx: u64) -> u8 {
+    match idx {
+        0u64 => 'G',
+        1u64 => 'H',
+        2u64 => 'O',
+        3u64 => 'S',
+        4u64 => 'T',
+        5u64 => 'S',
+        6u64 => 'N',
+        7u64 => 'P',
+        _ => 0u8,
+    }
+}
+
+priv fn find_byte_subslice(haystack: [u8], needle: [u8]) -> Option<u64> {
+    let hlen: u64 = haystack.len()
+    let nlen: u64 = needle.len()
+    if nlen == 0u64 || hlen < nlen {
+        return .None
+    }
+    let first: u8 = needle[0u64]
+    let last_start: u64 = hlen - nlen
+    let i: u64 = 0u64
+    while i <= last_start {
+        if haystack[i] == first {
+            let matched: bool = true
+            let j: u64 = 1u64
+            while j < nlen {
+                if haystack[i + j] != needle[j] {
+                    matched = false
+                    break
+                }
+                j += 1u64
+            }
+            if matched {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn skip_snapshot_chunk(mut st: RexDataStream, chunk: [u8]) -> RexDataStreamAction {
+    let mlen: u64 = st.sync_marker.len()
+    if mlen == 0u64 || chunk.len() == 0u64 {
+        return .GhostSnapshot
+    }
+    let keep: u64 = if mlen > 1u64 { mlen - 1u64 } else { 0u64 }
+
+    // 1. Check across the previous chunk's trailing bytes + start of this chunk.
+    if !st.sync_tail.is_empty() && keep > 0u64 {
+        let head_take: u64 = if chunk.len() < keep { chunk.len() } else { keep }
+        let seam: Vec<u8> = Vec.with_capacity<u8>(st.sync_tail.len() + head_take)
+        for i in 0u64..st.sync_tail.len() {
+            seam.push(st.sync_tail[i])
+        }
+        for i in 0u64..head_take {
+            seam.push(chunk[i])
+        }
+        if find_byte_subslice(seam.view_of(), st.sync_marker.view_of()) is .Some(seam_pos) {
+            let tail_len: u64 = st.sync_tail.len()
+            let from_tail: u64 = if seam_pos < tail_len { tail_len - seam_pos } else { 0u64 }
+            let out: Vec<u8> = Vec.with_capacity<u8>(from_tail + chunk.len())
+            if seam_pos < tail_len {
+                for i in seam_pos..tail_len {
+                    out.push(st.sync_tail[i])
+                }
+            }
+            for i in 0u64..chunk.len() {
+                out.push(chunk[i])
+            }
+            st.phase = .LiveVt
+            st.sync_tail = []
+            return .LiveVt(move out)
+        }
+    }
+
+    // 2. Check directly inside this chunk.
+    if find_byte_subslice(chunk, st.sync_marker.view_of()) is .Some(pos) {
+        let out: Vec<u8> = Vec.with_capacity<u8>(chunk.len() - pos)
+        for i in pos..chunk.len() {
+            out.push(chunk[i])
+        }
+        st.phase = .LiveVt
+        st.sync_tail = []
+        return .LiveVt(move out)
+    }
+
+    // 3. Still inside GHOSTSNP snapshot: retain at most `mlen - 1` trailing bytes for seam matching.
+    if keep > 0u64 {
+        if chunk.len() >= keep {
+            let next_tail: Vec<u8> = Vec.with_capacity<u8>(keep)
+            let start: u64 = chunk.len() - keep
+            for i in start..chunk.len() {
+                next_tail.push(chunk[i])
+            }
+            st.sync_tail = move next_tail
+        } else {
+            let combined_len: u64 = st.sync_tail.len() + chunk.len()
+            let drop_n: u64 = if combined_len > keep { combined_len - keep } else { 0u64 }
+            let next_tail: Vec<u8> = Vec.with_capacity<u8>(combined_len - drop_n)
+            for i in drop_n..st.sync_tail.len() {
+                next_tail.push(st.sync_tail[i])
+            }
+            let c_start: u64 = if drop_n > st.sync_tail.len() { drop_n - st.sync_tail.len() } else { 0u64 }
+            for i in c_start..chunk.len() {
+                next_tail.push(chunk[i])
+            }
+            st.sync_tail = move next_tail
+        }
+    }
+    .GhostSnapshot
+}
+
+/// Processes one binary WebSocket message from `/api/data` (`rex.data.terminal.v1`).
+pub fn RexDataStream.feed_frame(mut st: RexDataStream, payload: [u8]) -> RexDataStreamAction {
+    match st.phase {
+        .AwaitingWelcome => {
+            if parse_data_welcome_nonce(payload) is .Some(nonce) {
+                st.channel_nonce = nonce
+                st.sync_marker = std.bytes.of_str("\x1b_rex1;${nonce};")
+                st.phase = .AwaitingStreamHead
+                st.head_buf = []
+                st.sync_tail = []
+                return .Welcome { channel_nonce: nonce }
+            }
+            if payload.len() >= 2u64 && payload[0u64] == 0x82u8 {
+                return .Reject { reason: payload[1u64] }
+            }
+            .Reject { reason: 0u8 }
+        }
+        .AwaitingStreamHead => {
+            if payload.len() == 0u64 {
+                return .GhostSnapshot
+            }
+            let consumed: u64 = 0u64
+            while st.head_buf.len() < 8u64 && consumed < payload.len() {
+                let b: u8 = payload[consumed]
+                if b != ghostsnp_magic_byte(st.head_buf.len()) {
+                    // Not a GHOSTSNP snapshot: emit buffered prefix + remaining bytes immediately as live VT.
+                    let out: Vec<u8> = Vec.with_capacity<u8>(st.head_buf.len() + (payload.len() - consumed))
+                    for i in 0u64..st.head_buf.len() {
+                        out.push(st.head_buf[i])
+                    }
+                    for i in consumed..payload.len() {
+                        out.push(payload[i])
+                    }
+                    st.head_buf = []
+                    st.phase = .LiveVt
+                    return .LiveVt(move out)
+                }
+                st.head_buf.push(b)
+                consumed += 1u64
+            }
+            if st.head_buf.len() < 8u64 {
+                return .GhostSnapshot
+            }
+            // Matched full 8-byte "GHOSTSNP" header: discard snapshot bytes until ESC _ rex1;<nonce>;.
+            st.head_buf = []
+            st.phase = .SkippingGhostSnapshot
+            if consumed < payload.len() {
+                return skip_snapshot_chunk(mut st, payload[consumed..payload.len()])
+            }
+            .GhostSnapshot
+        }
+        .SkippingGhostSnapshot => {
+            skip_snapshot_chunk(mut st, payload)
+        }
+        .LiveVt => {
+            .LiveVt(payload.to_vec())
+        }
+    }
+}
+
+priv fn b64url_val(c: u8) -> i32 {
+    if c >= 'A' && c <= 'Z' { return (c - 'A').to_i32() }
+    if c >= 'a' && c <= 'z' { return (c - 'a').to_i32() + 26i32 }
+    if c >= '0' && c <= '9' { return (c - '0').to_i32() + 52i32 }
+    if c == '-' || c == '+' { return 62i32 }
+    if c == '_' || c == '/' { return 63i32 }
+    -1i32
+}
+
+/// Decodes unpadded or padded base64url into raw bytes.
+pub fn decode_base64url(input: str) -> Option<Vec<u8>> {
+    let raw: Vec<u8> = std.bytes.of_str(input)
+    let out: Vec<u8> = Vec.with_capacity<u8>((raw.len() * 3u64) / 4u64 + 4u64)
+    let acc: u32 = 0u32
+    let bits: u32 = 0u32
+    for i in 0u64..raw.len() {
+        let ch: u8 = raw[i]
+        if ch == '=' || ch == ' ' || ch == '\n' || ch == '\r' {
+            continue
+        }
+        let v: i32 = b64url_val(ch)
+        if v < 0i32 {
+            return .None
+        }
+        acc = (acc << 6u32) | v.to_u32()
+        bits += 6u32
+        if bits >= 8u32 {
+            bits -= 8u32
+            out.push(((acc >> bits) & 0xffu32).to_u8())
+        }
+    }
+    .Some(move out)
+}
+
+/// Builds the 17-byte `HELLO` binary frame (`0x01` + 16-byte raw ticket) for `/api/data`.
+pub fn build_data_hello(ticket_b64: str) -> Option<Vec<u8>> {
+    let .Some(decoded) = decode_base64url(ticket_b64) else {
+        return .None
+    }
+    if decoded.len() != 16u64 {
+        return .None
+    }
+    let frame: Vec<u8> = Vec.with_capacity<u8>(17u64)
+    frame.push(0x01u8)
+    for i in 0u64..16u64 {
+        frame.push(decoded[i])
+    }
+    .Some(move frame)
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    let opts: std.json.PutStrOptions = std.json.PutStrOptions {
+        escape_del: false,
+        escape_non_ascii: false,
+    }
+    std.json.push_str_with(mut out, s, opts)
+}
+
+priv fn push_ratio_json(mut b: std.bytes.Bytes, ratio: f32) {
+    let clamped: f32 = clamp_ratio(ratio)
+    let scaled: u64 = (clamped * 10000.0 + 0.5).to_u64()
+    let v: u64 = if scaled < 1u64 { 1u64 } else if scaled > 9999u64 { 9999u64 } else { scaled }
+    b.push_str("0.")
+    if v < 1000u64 { b.push_byte('0') }
+    if v < 100u64 { b.push_byte('0') }
+    if v < 10u64 { b.push_byte('0') }
+    b.push_u64(v)
+}
+
+pub fn build_hello_json(version: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200u64)
+    b.push_str("{\"type\":\"hello\",\"api_revision\":31,\"api_min_revision\":1,\"client\":{\"kind\":\"app\",\"platform\":\"linux\",\"name\":\"vein\",\"version\":")
+    push_json_str(mut b, version)
+    b.push_str("}}")
+    b.to_str() catch { _ => "" }
+}
+
+pub fn build_request_json(id: str, method: str, payload_json: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + method.len() + payload_json.len())
+    b.push_str("{\"type\":\"request\",\"id\":")
+    push_json_str(mut b, id)
+    b.push_str(",\"method\":")
+    push_json_str(mut b, method)
+    b.push_str(",\"payload\":")
+    b.push_str(payload_json)
+    b.push_str("}")
+    b.to_str() catch { _ => "" }
+}
+
+pub fn build_bootstrap_payload() -> str {
+    "{\"event_scope\":\"all\"}"
+}
+
+pub fn build_session_id_payload(session_id: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    b.push_str("{\"session_id\":")
+    push_json_str(mut b, session_id)
+    b.push_str("}")
+    b.to_str() catch { _ => "{}" }
+}
+
+pub fn build_session_create_payload(label: Option<str>, cwd: Option<str>, cmd: Option<str>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("{")
+    if label is .Some(lbl) && !lbl.is_empty() {
+        b.push_str("\"label\":")
+        push_json_str(mut b, lbl)
+        b.push_str(",")
+    }
+    b.push_str("\"initial_windows\":[{\"layout\":{\"block\":{\"flavor\":")
+    push_json_str(mut b, REX_TERMINAL_FLAVOR)
+    let has_cwd: bool = if cwd is .Some(d) { !d.is_empty() } else { false }
+    let has_cmd: bool = if cmd is .Some(c) { !c.is_empty() } else { false }
+    if has_cwd || has_cmd {
+        b.push_str(",\"options\":{")
+        let need_comma: bool = false
+        if cwd is .Some(d) && !d.is_empty() {
+            b.push_str("\"cwd\":")
+            push_json_str(mut b, d)
+            need_comma = true
+        }
+        if cmd is .Some(c) && !c.is_empty() {
+            if need_comma { b.push_str(",") }
+            b.push_str("\"command\":[")
+            push_json_str(mut b, "/bin/sh")
+            b.push_str(",")
+            push_json_str(mut b, "-lc")
+            b.push_str(",")
+            push_json_str(mut b, c)
+            b.push_str("]")
+        }
+        b.push_str("}")
+    }
+    b.push_str("}}}]}")
+    b.to_str() catch { _ => "{}" }
+}
+
+pub fn build_new_window_payload(session_id: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(180u64)
+    b.push_str("{\"session_id\":")
+    push_json_str(mut b, session_id)
+    b.push_str(",\"focus\":true,\"layout\":{\"block\":{\"flavor\":")
+    push_json_str(mut b, REX_TERMINAL_FLAVOR)
+    b.push_str("}}}")
+    b.to_str() catch { _ => "{}" }
+}
+
+pub fn build_new_split_ratio_payload(session_id: str, anchor_id: str, horizontal: bool, ratio: f32) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(260u64)
+    b.push_str("{\"session_id\":")
+    push_json_str(mut b, session_id)
+    b.push_str(",\"anchor_id\":")
+    push_json_str(mut b, anchor_id)
+    b.push_str(",\"direction\":")
+    push_json_str(mut b, if horizontal { "horizontal" } else { "vertical" })
+    b.push_str(",\"side\":\"after\",\"ratio\":")
+    push_ratio_json(mut b, ratio)
+    b.push_str(",\"focus\":true,\"layout\":{\"block\":{\"flavor\":")
+    push_json_str(mut b, REX_TERMINAL_FLAVOR)
+    b.push_str("}}}")
+    b.to_str() catch { _ => "{}" }
+}
+
+pub fn build_new_split_payload(session_id: str, anchor_id: str, horizontal: bool) -> str {
+    build_new_split_ratio_payload(session_id, anchor_id, horizontal, 0.5)
+}
+
+pub fn build_focus_window_payload(session_id: str, window_id: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(140u64)
+    b.push_str("{\"session_id\":")
+    push_json_str(mut b, session_id)
+    b.push_str(",\"window_id\":")
+    push_json_str(mut b, window_id)
+    b.push_str("}")
+    b.to_str() catch { _ => "{}" }
+}
+
+pub fn build_focus_block_payload(session_id: str, block_id: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(140u64)
+    b.push_str("{\"session_id\":")
+    push_json_str(mut b, session_id)
+    b.push_str(",\"block_id\":")
+    push_json_str(mut b, block_id)
+    b.push_str("}")
+    b.to_str() catch { _ => "{}" }
+}
+
+/// Builds a `session.zoom_block` payload that toggles zoom for `block_id`.
+pub fn build_zoom_block_payload(session_id: str, block_id: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(140u64)
+    b.push_str("{\"session_id\":")
+    push_json_str(mut b, session_id)
+    b.push_str(",\"block_id\":")
+    push_json_str(mut b, block_id)
+    b.push_str("}")
+    b.to_str() catch { _ => "{}" }
+}
+
+/// Builds a `session.resize_pane` payload for resizing a split divider between two blocks.
+pub fn build_resize_pane_payload(
+    session_id: str,
+    horizontal: bool,
+    before_block_id: str,
+    after_block_id: str,
+    ratio: f32,
+) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(240u64)
+    b.push_str("{\"session_id\":")
+    push_json_str(mut b, session_id)
+    b.push_str(",\"direction\":")
+    push_json_str(mut b, if horizontal { "horizontal" } else { "vertical" })
+    b.push_str(",\"before_block_id\":")
+    push_json_str(mut b, before_block_id)
+    b.push_str(",\"after_block_id\":")
+    push_json_str(mut b, after_block_id)
+    b.push_str(",\"ratio\":")
+    push_ratio_json(mut b, ratio)
+    b.push_str("}")
+    b.to_str() catch { _ => "{}" }
+}
+
+pub fn build_close_window_payload(session_id: str, window_id: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160u64)
+    b.push_str("{\"session_id\":")
+    push_json_str(mut b, session_id)
+    b.push_str(",\"window_id\":")
+    push_json_str(mut b, window_id)
+    b.push_str(",\"undoable\":true}")
+    b.to_str() catch { _ => "{}" }
+}
+
+pub fn build_destroy_session_payload(session_id: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("{\"session_id\":")
+    push_json_str(mut b, session_id)
+    b.push_str(",\"undoable\":true}")
+    b.to_str() catch { _ => "{}" }
+}
+
+pub fn build_set_session_label_payload(session_id: str, label: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(140u64 + label.len())
+    b.push_str("{\"session_id\":")
+    push_json_str(mut b, session_id)
+    b.push_str(",\"label\":")
+    push_json_str(mut b, label)
+    b.push_str("}")
+    b.to_str() catch { _ => "{}" }
+}
+
+pub fn build_set_window_label_payload(session_id: str, window_id: str, label: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(180u64 + label.len())
+    b.push_str("{\"session_id\":")
+    push_json_str(mut b, session_id)
+    b.push_str(",\"window_id\":")
+    push_json_str(mut b, window_id)
+    b.push_str(",\"label\":")
+    push_json_str(mut b, label)
+    b.push_str("}")
+    b.to_str() catch { _ => "{}" }
+}
+
+pub fn build_focus_direction_payload(session_id: str, direction: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(140u64)
+    b.push_str("{\"session_id\":")
+    push_json_str(mut b, session_id)
+    b.push_str(",\"direction\":")
+    push_json_str(mut b, direction)
+    b.push_str(",\"wrap\":false}")
+    b.to_str() catch { _ => "{}" }
+}
+
+pub fn build_undo_close_payload() -> str {
+    "{}"
+}
+
+pub fn build_close_block_payload(session_id: str, block_id: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160u64)
+    b.push_str("{\"session_id\":")
+    push_json_str(mut b, session_id)
+    b.push_str(",\"block_id\":")
+    push_json_str(mut b, block_id)
+    b.push_str(",\"undoable\":true}")
+    b.to_str() catch { _ => "{}" }
+}
+
+pub fn build_own_block_payload(session_id: str, block_id: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160u64)
+    b.push_str("{\"session_id\":")
+    push_json_str(mut b, session_id)
+    b.push_str(",\"block_ids\":[")
+    push_json_str(mut b, block_id)
+    b.push_str("]}")
+    b.to_str() catch { _ => "{}" }
+}
+
+pub fn build_data_connect_payload(session_id: str, block_id: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200u64)
+    b.push_str("{\"session_id\":")
+    push_json_str(mut b, session_id)
+    b.push_str(",\"block_id\":")
+    push_json_str(mut b, block_id)
+    b.push_str(",\"data_ref_id\":\"terminal\",\"subprotocol\":")
+    push_json_str(mut b, REX_TERMINAL_PROTOCOL)
+    b.push_str("}")
+    b.to_str() catch { _ => "{}" }
+}
+
+pub fn build_terminal_write_payload(session_id: str, block_id: str, data: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160u64 + data.len() * 2u64)
+    b.push_str("{\"session_id\":")
+    push_json_str(mut b, session_id)
+    b.push_str(",\"block_id\":")
+    push_json_str(mut b, block_id)
+    b.push_str(",\"args\":{\"data\":")
+    push_json_str(mut b, data)
+    b.push_str("}}")
+    b.to_str() catch { _ => "{}" }
+}
+
+pub fn build_terminal_resize_payload_with_cell(
+    session_id: str,
+    block_id: str,
+    cols: u64,
+    rows: u64,
+    cell_w_px: u64,
+    cell_h_px: u64,
+) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(240u64)
+    b.push_str("{\"session_id\":")
+    push_json_str(mut b, session_id)
+    b.push_str(",\"block_id\":")
+    push_json_str(mut b, block_id)
+    b.push_str(",\"args\":{\"columns\":")
+    b.push_u64(cols)
+    b.push_str(",\"rows\":")
+    b.push_u64(rows)
+    if cell_w_px >= 1u64 && cell_w_px <= 65535u64 && cell_h_px >= 1u64 && cell_h_px <= 65535u64 {
+        b.push_str(",\"cell_width_px\":")
+        b.push_u64(cell_w_px)
+        b.push_str(",\"cell_height_px\":")
+        b.push_u64(cell_h_px)
+    }
+    b.push_str("}}")
+    b.to_str() catch { _ => "{}" }
+}
+
+pub fn build_terminal_resize_payload(session_id: str, block_id: str, cols: u64, rows: u64) -> str {
+    build_terminal_resize_payload_with_cell(session_id, block_id, cols, rows, 0u64, 0u64)
+}
+
+pub fn build_terminal_format_payload(session_id: str, block_id: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(420u64)
+    b.push_str("{\"session_id\":")
+    push_json_str(mut b, session_id)
+    b.push_str(",\"block_id\":")
+    push_json_str(mut b, block_id)
+    b.push_str(",\"args\":{\"format\":\"vt\",\"max_bytes\":")
+    b.push_u64(REX_FORMAT_MAX_BYTES)
+    b.push_str(",\"extra_cursor\":true,\"extra_modes\":true,\"extra_scrolling_region\":true,\"extra_pwd\":true,\"extra_hyperlink\":true,\"extra_kitty_keyboard\":true,\"extra_keyboard\":true,\"extra_style\":true,\"extra_charsets\":true,\"extra_tabstops\":true}}")
+    b.to_str() catch { _ => "{}" }
+}
+
+pub fn build_terminal_blob_read_payload(
+    session_id: str,
+    block_id: str,
+    blob_id: u64,
+    offset: u64,
+    max_bytes: u64,
+) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(240u64)
+    b.push_str("{\"session_id\":")
+    push_json_str(mut b, session_id)
+    b.push_str(",\"block_id\":")
+    push_json_str(mut b, block_id)
+    b.push_str(",\"args\":{\"id\":")
+    b.push_u64(blob_id)
+    b.push_str(",\"offset\":")
+    b.push_u64(offset)
+    b.push_str(",\"max_bytes\":")
+    b.push_u64(max_bytes)
+    b.push_str("}}")
+    b.to_str() catch { _ => "{}" }
+}
+
+pub fn build_terminal_clipboard_read_payload(
+    session_id: str,
+    block_id: str,
+    copy_id: u64,
+    offset: u64,
+    max_bytes: u64,
+) -> str {
+    build_terminal_blob_read_payload(session_id, block_id, copy_id, offset, max_bytes)
+}
+
+/// Strips Unicode Braille pattern spinner scalars (`U+2800..=U+28FF`, UTF-8 `E2 A0..A3 80..BF`)
+/// and trims leading/trailing whitespace so 10Hz Codex spinner ticks don't spam title logs.
+pub fn strip_title_spinner(title: str) -> str {
+    let raw: Vec<u8> = std.bytes.of_str(title)
+    let n: u64 = raw.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] == 0xE2u8 && i + 2u64 < n
+            && raw[i + 1u64] >= 0xA0u8 && raw[i + 1u64] <= 0xA3u8
+            && (raw[i + 2u64] & 0xC0u8) == 0x80u8
+        {
+            i += 3u64
+            continue
+        }
+        out.push_byte(raw[i])
+        i += 1u64
+    }
+    let clean: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    let start: u64 = 0u64
+    let end: u64 = clean.len()
+    while start < end && (clean[start] == ' ' || clean[start] == '\t' || clean[start] == '\r' || clean[start] == '\n') {
+        start += 1u64
+    }
+    while end > start && (clean[end - 1u64] == ' ' || clean[end - 1u64] == '\t' || clean[end - 1u64] == '\r' || clean[end - 1u64] == '\n') {
+        end -= 1u64
+    }
+    if start >= end {
+        return ""
+    }
+    std.text.from_utf8_slice(clean.view_of()[start..end]) catch { _ => "" }
+}
+
+/// Converts raw terminal input bytes into a valid UTF-8 string for `com.superlogical.terminal.write`.
+/// Valid UTF-8 sequences are preserved verbatim; any non-UTF-8 high bytes (e.g. legacy X10 mouse > col 95)
+/// are encoded as Latin-1 UTF-8 rather than dropping the entire write.
+pub fn bytes_to_valid_utf8_str(bytes: [u8]) -> str {
+    let direct: Result<str, std.Malformed> = try std.text.from_utf8_slice(bytes)
+    if direct is .Ok(s) {
+        return s
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len() + 16u64)
+    let i: u64 = 0u64
+    let n: u64 = bytes.len()
+    while i < n {
+        let b0: u8 = bytes[i]
+        if b0 < 0x80u8 {
+            out.push_byte(b0)
+            i += 1u64
+            continue
+        }
+        // Preserve valid 2/3/4-byte UTF-8 sequences verbatim.
+        if (b0 & 0xE0u8) == 0xC0u8 && i + 1u64 < n {
+            let b1: u8 = bytes[i + 1u64]
+            if b0 >= 0xC2u8 && (b1 & 0xC0u8) == 0x80u8 {
+                out.push_byte(b0)
+                out.push_byte(b1)
+                i += 2u64
+                continue
+            }
+        } else if (b0 & 0xF0u8) == 0xE0u8 && i + 2u64 < n {
+            let b1: u8 = bytes[i + 1u64]
+            let b2: u8 = bytes[i + 2u64]
+            let valid3: bool = (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8
+                && !(b0 == 0xE0u8 && b1 < 0xA0u8)
+                && !(b0 == 0xEDu8 && b1 >= 0xA0u8)
+            if valid3 {
+                out.push_byte(b0)
+                out.push_byte(b1)
+                out.push_byte(b2)
+                i += 3u64
+                continue
+            }
+        } else if (b0 & 0xF8u8) == 0xF0u8 && i + 3u64 < n {
+            let b1: u8 = bytes[i + 1u64]
+            let b2: u8 = bytes[i + 2u64]
+            let b3: u8 = bytes[i + 3u64]
+            let valid4: bool = (b1 & 0xC0u8) == 0x80u8
+                && (b2 & 0xC0u8) == 0x80u8
+                && (b3 & 0xC0u8) == 0x80u8
+                && !(b0 == 0xF0u8 && b1 < 0x90u8)
+                && !(b0 == 0xF4u8 && b1 >= 0x90u8)
+                && b0 <= 0xF4u8
+            if valid4 {
+                out.push_byte(b0)
+                out.push_byte(b1)
+                out.push_byte(b2)
+                out.push_byte(b3)
+                i += 4u64
+                continue
+            }
+        }
+        // Fallback: encode stray byte b0 (0x80..0xFF) as 2-byte UTF-8 U+0080..U+00FF.
+        out.push_byte(0xC0u8 | (b0 >> 6u8))
+        out.push_byte(0x80u8 | (b0 & 0x3Fu8))
+        i += 1u64
+    }
+    out.to_str() catch { _ => "" }
+}
+
+pub fn build_terminal_empty_args_payload(session_id: str, block_id: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160u64)
+    b.push_str("{\"session_id\":")
+    push_json_str(mut b, session_id)
+    b.push_str(",\"block_id\":")
+    push_json_str(mut b, block_id)
+    b.push_str(",\"args\":{}}")
+    b.to_str() catch { _ => "{}" }
+}
+
+pub fn build_terminal_title_payload(session_id: str, block_id: str) -> str {
+    build_terminal_empty_args_payload(session_id, block_id)
+}
+
+pub fn build_terminal_pwd_payload(session_id: str, block_id: str) -> str {
+    build_terminal_empty_args_payload(session_id, block_id)
+}
+
+pub fn build_terminal_program_status_payload(session_id: str, block_id: str) -> str {
+    build_terminal_empty_args_payload(session_id, block_id)
+}
+
+pub fn build_terminal_process_payload(session_id: str, block_id: str) -> str {
+    build_terminal_empty_args_payload(session_id, block_id)
+}
+
+pub fn build_terminal_ports_payload(session_id: str, block_id: str) -> str {
+    build_terminal_empty_args_payload(session_id, block_id)
+}
+
+pub fn build_terminal_set_theme_payload(
+    session_id: str,
+    block_id: str,
+    bg_hex: str,
+    fg_hex: str,
+    cursor_hex: str,
+) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(280u64)
+    b.push_str("{\"session_id\":")
+    push_json_str(mut b, session_id)
+    b.push_str(",\"block_id\":")
+    push_json_str(mut b, block_id)
+    b.push_str(",\"args\":{\"scheme\":\"dark\"")
+    if !bg_hex.is_empty() {
+        b.push_str(",\"background\":")
+        push_json_str(mut b, bg_hex)
+    }
+    if !fg_hex.is_empty() {
+        b.push_str(",\"foreground\":")
+        push_json_str(mut b, fg_hex)
+    }
+    if !cursor_hex.is_empty() {
+        b.push_str(",\"cursor\":")
+        push_json_str(mut b, cursor_hex)
+    }
+    b.push_str("}}")
+    b.to_str() catch { _ => "{}" }
+}
+
+pub fn build_hosts_put_payload(label: str, endpoint: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(180u64 + label.len() + endpoint.len())
+    b.push_str("{\"host\":{\"label\":")
+    push_json_str(mut b, label)
+    b.push_str(",\"endpoints\":[")
+    push_json_str(mut b, endpoint)
+    b.push_str("],\"added_from\":\"vein\"}}")
+    b.to_str() catch { _ => "{}" }
+}
+
+pub fn build_hosts_remove_payload(id: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64 + id.len())
+    b.push_str("{\"id\":")
+    push_json_str(mut b, id)
+    b.push_str("}")
+    b.to_str() catch { _ => "{}" }
+}
+
+pub fn build_move_window_payload(session_id: str, window_id: str, before_window_id: Option<str>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200u64)
+    b.push_str("{\"session_id\":")
+    push_json_str(mut b, session_id)
+    b.push_str(",\"window_id\":")
+    push_json_str(mut b, window_id)
+    if before_window_id is .Some(bwid) && !bwid.is_empty() {
+        b.push_str(",\"before_window_id\":")
+        push_json_str(mut b, bwid)
+    }
+    b.push_str("}")
+    b.to_str() catch { _ => "{}" }
+}
+
+pub fn build_swap_blocks_payload(session_id: str, block_a: str, block_b: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200u64)
+    b.push_str("{\"session_id\":")
+    push_json_str(mut b, session_id)
+    b.push_str(",\"block_id\":")
+    push_json_str(mut b, block_a)
+    b.push_str(",\"other_block_id\":")
+    push_json_str(mut b, block_b)
+    b.push_str("}")
+    b.to_str() catch { _ => "{}" }
+}
+
+/// Builds the `client.keymap` registration payload declaring Vein's standard Rex client actions
+/// so `BROWSER=rex-open`, `rex open`, and `rex -C vein do ...` route cleanly to Vein.
+pub fn build_client_keymap_register_payload() -> str {
+    "{\"actions\":[{\"name\":\"client.url.open\",\"kind\":\"client\",\"title\":\"Open URL or File\"},{\"name\":\"client.palette.toggle\",\"kind\":\"client\",\"title\":\"Toggle Command Palette\"},{\"name\":\"client.config.reload\",\"kind\":\"client\",\"title\":\"Reload Config\"},{\"name\":\"client.sidebar.toggle\",\"kind\":\"client\",\"title\":\"Toggle Sidebar\"},{\"name\":\"client.sidebar.activity.toggle\",\"kind\":\"client\",\"title\":\"Toggle Activity View\"},{\"name\":\"client.tab_style.toggle\",\"kind\":\"client\",\"title\":\"Toggle Tab Style\"},{\"name\":\"client.font.increase\",\"kind\":\"client\",\"title\":\"Increase Font Size\"},{\"name\":\"client.font.decrease\",\"kind\":\"client\",\"title\":\"Decrease Font Size\"},{\"name\":\"client.font.reset\",\"kind\":\"client\",\"title\":\"Reset Font Size\"},{\"name\":\"session.new\",\"kind\":\"client\",\"title\":\"New Session\"},{\"name\":\"session.switch\",\"kind\":\"client\",\"title\":\"Switch Session\"},{\"name\":\"session.select\",\"kind\":\"client\",\"title\":\"Select Session\"},{\"name\":\"session.rename\",\"kind\":\"client\",\"title\":\"Rename Session\"},{\"name\":\"session.close\",\"kind\":\"client\",\"title\":\"Close Session\"},{\"name\":\"session.undo_close\",\"kind\":\"client\",\"title\":\"Undo Close\"},{\"name\":\"client.tab.new\",\"kind\":\"client\",\"title\":\"New Tab\"},{\"name\":\"client.tab.close\",\"kind\":\"client\",\"title\":\"Close Tab\"},{\"name\":\"client.tab.next\",\"kind\":\"client\",\"title\":\"Next Tab\"},{\"name\":\"client.tab.previous\",\"kind\":\"client\",\"title\":\"Previous Tab\"},{\"name\":\"client.tab.goto\",\"kind\":\"client\",\"title\":\"Go to Tab\"},{\"name\":\"pane.split\",\"kind\":\"client\",\"title\":\"Split Pane\"},{\"name\":\"pane.close\",\"kind\":\"client\",\"title\":\"Close Pane\"},{\"name\":\"pane.zoom\",\"kind\":\"client\",\"title\":\"Zoom Pane\"},{\"name\":\"pane.focus\",\"kind\":\"client\",\"title\":\"Focus Pane\"}]}"
+}
+
+/// Builds a `client.reply` payload answering a `client_perform_requested` event.
+/// When `ok == true`, `result_or_err` may be empty (sends `null`) or raw JSON.
+pub fn build_client_reply_payload(call_id: str, ok: bool, result_or_err: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(140u64 + result_or_err.len())
+    b.push_str("{\"call_id\":")
+    push_json_str(mut b, call_id)
+    if ok {
+        b.push_str(",\"result\":")
+        if result_or_err.is_empty() {
+            b.push_str("null")
+        } else {
+            b.push_str(result_or_err)
+        }
+    } else {
+        b.push_str(",\"error\":{\"code\":\"refused\",\"message\":")
+        push_json_str(mut b, if result_or_err.is_empty() { "action failed" } else { result_or_err })
+        b.push_str("}")
+    }
+    b.push_str("}")
+    b.to_str() catch { _ => "{}" }
+}
+
+/// Builds a `client.action` payload invoking a user Lua action (`rex.action`) or block action.
+pub fn build_client_action_payload(
+    action: str,
+    args_json: str,
+    session_id: Option<str>,
+    block_id: Option<str>,
+) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200u64 + action.len() + args_json.len())
+    b.push_str("{\"action\":")
+    push_json_str(mut b, action)
+    b.push_str(",\"origin\":\"palette\"")
+    if session_id is .Some(sid) && !sid.is_empty() {
+        b.push_str(",\"session_id\":")
+        push_json_str(mut b, sid)
+        if block_id is .Some(bid) && !bid.is_empty() {
+            b.push_str(",\"block_id\":")
+            push_json_str(mut b, bid)
+        }
+    }
+    if !args_json.is_empty() && args_json != "{}" {
+        b.push_str(",\"args\":")
+        b.push_str(args_json)
+    }
+    b.push_str("}")
+    b.to_str() catch { _ => "{}" }
+}
+
+/// Builds a `client.reply` payload answering `rex.ui.input` or `rex.ui.pick` (`allow_other`) with typed text.
+pub fn build_client_prompt_text_reply(call_id: str, text: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64 + call_id.len() + text.len())
+    b.push_str("{\"call_id\":")
+    push_json_str(mut b, call_id)
+    b.push_str(",\"result\":{\"text\":")
+    push_json_str(mut b, text)
+    b.push_str("}}")
+    b.to_str() catch { _ => "{}" }
+}
+
+/// Builds a `client.reply` payload answering `rex.ui.pick` with selected item IDs.
+pub fn build_client_prompt_pick_reply(call_id: str, ids: [str]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64 + call_id.len() + ids.len() * 24u64)
+    b.push_str("{\"call_id\":")
+    push_json_str(mut b, call_id)
+    b.push_str(",\"result\":{\"ids\":[")
+    for i in 0u64..ids.len() {
+        if i > 0u64 { b.push_str(",") }
+        push_json_str(mut b, ids[i])
+    }
+    b.push_str("]}}")
+    b.to_str() catch { _ => "{}" }
+}
+
+/// Builds a `client.reply` payload cancelling an active `rex.ui` prompt.
+pub fn build_client_prompt_cancel_reply(call_id: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(80u64 + call_id.len())
+    b.push_str("{\"call_id\":")
+    push_json_str(mut b, call_id)
+    b.push_str(",\"result\":{\"cancelled\":true}}")
+    b.to_str() catch { _ => "{}" }
+}
+
+/// Shifts a 24-bucket throughput sparkline ring left by 1 and appends `delta_bytes` (clamped to `u32`).
+pub fn extract_spark_step(prev_spark: [u32], delta_bytes: u64) -> Vec<u32> {
+    let cap: u64 = 24u64
+    let out: Vec<u32> = Vec.with_capacity<u32>(cap)
+    let sample: u32 = if delta_bytes > 4_000_000_000u64 { 4_000_000_000u32 } else { delta_bytes.to_u32() }
+    if prev_spark.len() >= cap {
+        let start: u64 = prev_spark.len() - cap + 1u64
+        for i in start..prev_spark.len() {
+            out.push(prev_spark[i])
+        }
+    } else {
+        let pad: u64 = cap - 1u64 - prev_spark.len()
+        for _ in 0u64..pad {
+            out.push(0u32)
+        }
+        for i in 0u64..prev_spark.len() {
+            out.push(prev_spark[i])
+        }
+    }
+    out.push(sample)
+    out
+}
+
+pub fn format_log_entry_json(e: RexLogEntry) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(220u64 + e.summary.len() + e.detail.len())
+    b.push_str("{\"seq\":")
+    b.push_u64(e.seq)
+    b.push_str(",\"ts\":")
+    b.push_u64(e.ts_secs)
+    b.push_str(",\"level\":")
+    b.push_u64(e.level.to_u64())
+    b.push_str(",\"kind\":")
+    push_json_str(mut b, e.kind)
+    b.push_str(",\"session_id\":")
+    push_json_str(mut b, e.session_id)
+    b.push_str(",\"session_label\":")
+    push_json_str(mut b, e.session_label)
+    b.push_str(",\"window_id\":")
+    push_json_str(mut b, e.window_id)
+    b.push_str(",\"block_id\":")
+    push_json_str(mut b, e.block_id)
+    b.push_str(",\"app\":")
+    push_json_str(mut b, e.app_name)
+    b.push_str(",\"summary\":")
+    push_json_str(mut b, e.summary)
+    b.push_str(",\"detail\":")
+    push_json_str(mut b, e.detail)
+    b.push_str("}")
+    b.to_str() catch { _ => "{}" }
+}
+
+pub fn format_coord_item_json(c: RexCoordItem) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200u64 + c.text.len() + c.agent.len())
+    b.push_str("{\"id\":")
+    b.push_u64(c.id)
+    b.push_str(",\"ts\":")
+    b.push_u64(c.ts_secs)
+    b.push_str(",\"kind\":")
+    push_json_str(mut b, c.kind)
+    b.push_str(",\"lane\":")
+    push_json_str(mut b, c.lane)
+    b.push_str(",\"agent\":")
+    push_json_str(mut b, c.agent)
+    b.push_str(",\"target\":")
+    push_json_str(mut b, c.target)
+    b.push_str(",\"block_id\":")
+    push_json_str(mut b, c.block_id)
+    b.push_str(",\"text\":")
+    push_json_str(mut b, c.text)
+    b.push_str("}")
+    b.to_str() catch { _ => "{}" }
+}
+
+pub fn parse_coord_item_json(line: str) -> Option<RexCoordItem> {
+    if line.is_empty() {
+        return .None
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(line)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let text: str = cur.str_or("text", "") catch { _ => "" }
+    let kind: str = cur.str_or("kind", "") catch { _ => "" }
+    if text.is_empty() && kind.is_empty() {
+        return .None
+    }
+    let id: u64 = cur.u64_or("id", 0u64) catch { _ => 0u64 }
+    let ts_secs: u64 = cur.u64_or("ts", 0u64) catch { _ => 0u64 }
+    let lane: str = cur.str_or("lane", "in_flight") catch { _ => "in_flight" }
+    let agent: str = cur.str_or("agent", "agent") catch { _ => "agent" }
+    let target: str = cur.str_or("target", "") catch { _ => "" }
+    let block_id: str = cur.str_or("block_id", "") catch { _ => "" }
+    .Some(RexCoordItem {
+        id,
+        ts_secs,
+        kind: if kind.is_empty() { "note" } else { kind },
+        lane,
+        agent,
+        target,
+        block_id,
+        text,
+    })
+}
+
+/// Parses `actions[]` from a `client.keymap` response, keeping Lua / server-defined palette actions.
+pub fn parse_lua_actions_payload(payload_raw: str) -> Vec<RexLuaAction> {
+    let out: Vec<RexLuaAction> = []
+    let bytes: Vec<u8> = std.bytes.of_str(payload_raw)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let .Some(arr_c) = (cur.opt_field("actions") catch { _ => .None }) else {
+        return out
+    }
+    let arr: std.json.Cursor = arr_c
+    while true {
+        let next: Option<std.json.Cursor> = arr.next_elem() catch { _ => .None }
+        let .Some(el) = next else { break }
+        let name: str = el.str_or("name", "") catch { _ => "" }
+        let kind: str = el.str_or("kind", "") catch { _ => "" }
+        let title: str = el.str_or("title", "") catch { _ => "" }
+        if name.is_empty() {
+            continue
+        }
+        // Keep user Lua actions (`kind == "lua"`) and server-defined titled actions (not raw block methods).
+        let keep: bool = kind == "lua" || (kind != "client" && kind != "block" && !title.is_empty())
+        if !keep {
+            continue
+        }
+        let category: str = el.str_or("category", "Actions") catch { _ => "Actions" }
+        let description: str = el.str_or("description", "") catch { _ => "" }
+        let eff_title: str = if title.is_empty() { name.clone() } else { title }
+        out.push(RexLuaAction {
+            name,
+            title: eff_title,
+            category: if category.is_empty() { "Actions" } else { category },
+            description,
+        })
+    }
+    out
+}
+
+priv fn parse_client_prompt_cursor(p: std.json.Cursor) -> Option<RexClientPrompt> {
+    let call_id: str = p.str_or("call_id", "") catch { _ => "" }
+    if call_id.is_empty() {
+        return .None
+    }
+    let action: str = p.str_or("action", "") catch { _ => "" }
+    let body: std.json.Cursor = match p.opt_field("prompt") catch { _ => .None } {
+        .Some(pc) => pc,
+        .None => p,
+    }
+    let kind: str = body.str_or("kind", "") catch { _ => "" }
+    let title: str = body.str_or("title", "") catch { _ => "" }
+    let placeholder: str = body.str_or("placeholder", "") catch { _ => "" }
+    let initial: str = body.str_or("initial", "") catch { _ => "" }
+    let multiple: bool = body.bool_or("multiple", false) catch { _ => false }
+    let allow_other: bool = body.bool_or("allow_other", false) catch { _ => false }
+    let items: Vec<RexClientPromptItem> = []
+    if (body.opt_field("items") catch { _ => .None }) is .Some(iarr_c) {
+        let iarr: std.json.Cursor = iarr_c
+        while true {
+            let next: Option<std.json.Cursor> = iarr.next_elem() catch { _ => .None }
+            let .Some(el) = next else { break }
+            let id: str = el.str_or("id", "") catch { _ => "" }
+            let ititle: str = el.str_or("title", "") catch { _ => "" }
+            if id.is_empty() && ititle.is_empty() {
+                continue
+            }
+            let subtitle: str = el.str_or("subtitle", "") catch { _ => "" }
+            let detail: str = el.str_or("detail", "") catch { _ => "" }
+            let eff_id: str = if id.is_empty() { ititle.clone() } else { id.clone() }
+            let eff_ititle: str = if ititle.is_empty() { id.clone() } else { ititle.clone() }
+            items.push(RexClientPromptItem {
+                id: eff_id,
+                title: eff_ititle,
+                subtitle,
+                detail,
+            })
+        }
+    }
+    let eff_kind: str = if !kind.is_empty() {
+        kind
+    } else if !items.is_empty() {
+        "pick"
+    } else {
+        "input"
+    }
+    .Some(RexClientPrompt {
+        call_id,
+        action,
+        kind: eff_kind,
+        title: if title.is_empty() { action.clone() } else { title },
+        placeholder,
+        initial,
+        multiple,
+        allow_other,
+        items: move items,
+    })
+}
+
+pub fn parse_client_prompt_json(raw: str) -> Option<RexClientPrompt> {
+    let bytes: Vec<u8> = std.bytes.of_str(raw)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    parse_client_prompt_cursor(cur)
+}
+
+/// Extracts the leading CSI/OSC/ESC terminal setup prefix emitted at byte 0 of `com.superlogical.terminal.format`
+/// (before the first CR/LF or visible character) so tail-jumping huge scrollback preserves `extra_modes`.
+pub fn extract_leading_vt_setup_prefix(content: str) -> Vec<u8> {
+    let raw: Vec<u8> = std.bytes.of_str(content)
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n && raw[i] == 0x1bu8 {
+        if i + 1u64 >= n {
+            break
+        }
+        let next: u8 = raw[i + 1u64]
+        if next == '[' {
+            // CSI: ESC [ ... final byte in 0x40..=0x7E
+            let j: u64 = i + 2u64
+            let found_end: bool = false
+            while j < n {
+                let ch: u8 = raw[j]
+                j += 1u64
+                if ch >= 0x40u8 && ch <= 0x7eu8 {
+                    found_end = true
+                    break
+                }
+            }
+            if !found_end { break }
+            i = j
+        } else if next == ']' || next == 'P' || next == '_' || next == '^' {
+            // OSC / DCS / APC / PM: terminated by BEL (0x07) or ST (ESC \)
+            let j: u64 = i + 2u64
+            let found_end: bool = false
+            while j < n {
+                if raw[j] == 0x07u8 {
+                    j += 1u64
+                    found_end = true
+                    break
+                }
+                if raw[j] == 0x1bu8 && j + 1u64 < n && raw[j + 1u64] == '\\' {
+                    j += 2u64
+                    found_end = true
+                    break
+                }
+                j += 1u64
+            }
+            if !found_end { break }
+            i = j
+        } else if next == '(' || next == ')' || next == '*' || next == '+' || next == '#' {
+            if i + 2u64 >= n { break }
+            i += 3u64
+        } else {
+            i += 2u64
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(i)
+    for k in 0u64..i {
+        out.push(raw[k])
+    }
+    out
+}
+
+/// Returns true if `title` looks like a generic shell prompt title (`user@host:path` or bare shell name),
+/// so richer OSC 7501 `status_title`, custom block labels, or `<App> · <dir>` titles take priority over stale bash titles.
+pub fn is_generic_shell_title(title: str) -> bool {
+    if title == "bash" || title == "-bash" || title == "zsh" || title == "-zsh"
+        || title == "fish" || title == "-fish" || title == "sh" || title == "-sh"
+    {
+        return true
+    }
+    let raw: Vec<u8> = std.bytes.of_str(title)
+    let n: u64 = raw.len()
+    if n < 4u64 {
+        return false
+    }
+    let at_pos: i64 = -1i64
+    let colon_pos: i64 = -1i64
+    for i in 0u64..n {
+        let ch: u8 = raw[i]
+        if ch == ' ' || ch == '\t' {
+            if colon_pos < 0i64 {
+                return false
+            }
+            break
+        }
+        if ch == '@' && at_pos < 0i64 {
+            at_pos = i.to_i64()
+        } else if ch == ':' && at_pos > 0i64 {
+            colon_pos = i.to_i64()
+            break
+        }
+    }
+    at_pos > 0i64 && colon_pos > at_pos + 1i64
+}
+
+priv fn is_shell_program_name(name: str) -> bool {
+    name.is_empty()
+        || name == "bash"
+        || name == "-bash"
+        || name == "zsh"
+        || name == "-zsh"
+        || name == "fish"
+        || name == "-fish"
+        || name == "sh"
+        || name == "-sh"
+        || name == "dash"
+        || name == "ash"
+        || name == "ksh"
+        || name == "tcsh"
+        || name == "csh"
+        || name == "nu"
+        || name == "nushell"
+        || name == "login"
+}
+
+priv fn is_generic_block_label(label: str) -> bool {
+    label.is_empty() || label == "shell" || is_shell_program_name(label)
+}
+
+priv fn format_app_display_name(app_name: str) -> str {
+    if app_name == "antigravity" || app_name == "agy" {
+        return "Antigravity"
+    }
+    if app_name == "codex" {
+        return "Codex"
+    }
+    if app_name == "claude" || app_name == "claude-code" {
+        return "Claude"
+    }
+    if app_name == "omp" {
+        return "OMP"
+    }
+    if app_name == "opencode" {
+        return "OpenCode"
+    }
+    if app_name == "pi" {
+        return "Pi"
+    }
+    if app_name == "nvim" || app_name == "neovim" {
+        return "Neovim"
+    }
+    if app_name == "vim" {
+        return "Vim"
+    }
+    if app_name == "hx" || app_name == "helix" {
+        return "Helix"
+    }
+    if app_name == "btop" || app_name == "htop" {
+        return app_name.clone()
+    }
+    let raw: Vec<u8> = std.bytes.of_str(app_name)
+    if raw.is_empty() {
+        return ""
+    }
+    if raw[0u64] >= 'a' && raw[0u64] <= 'z' {
+        let out: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+        out.push(raw[0u64] - 32u8)
+        for i in 1u64..raw.len() {
+            out.push(raw[i])
+        }
+        return std.text.from_utf8_slice(out.view_of()) catch { _ => app_name.clone() }
+    }
+    app_name.clone()
+}
+
+priv fn pwd_basename(pwd: str) -> str {
+    let raw: Vec<u8> = std.bytes.of_str(pwd)
+    let end: u64 = raw.len()
+    while end > 1u64 && raw[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return ""
+    }
+    if end == 1u64 && raw[0u64] == '/' {
+        return "/"
+    }
+    let start: u64 = end
+    while start > 0u64 && raw[start - 1u64] != '/' {
+        start -= 1u64
+    }
+    if start >= end {
+        return ""
+    }
+    std.text.from_utf8_slice(raw.view_of()[start..end]) catch { _ => "" }
+}
+
+/// Resolves the best human-readable display title for a terminal block:
+/// 1. Non-generic OSC 2 `raw_title` (e.g. a real conversation or editor title)
+/// 2. OSC 7501 `status_title` (if set)
+/// 3. Non-generic `block.label` (if set and not `"shell"` / shell binary)
+/// 4. Known foreground/agent `app_name` formatted as `"<AppName> · <cwd_basename>"`
+///    (e.g. `Antigravity · vein`, `Codex · Work`) instead of raw `user@host:~/path`
+/// 5. Fallback to `raw_title`.
+pub fn resolve_block_display_title(
+    raw_title: str,
+    status_title: str,
+    label: str,
+    app_name: str,
+    pwd: str,
+) -> str {
+    if !raw_title.is_empty() && !is_generic_shell_title(raw_title) {
+        return raw_title.clone()
+    }
+    if !status_title.is_empty() {
+        return status_title.clone()
+    }
+    if !is_generic_block_label(label) {
+        return label.clone()
+    }
+    if !is_shell_program_name(app_name) {
+        let nice_app: str = format_app_display_name(app_name)
+        let base: str = pwd_basename(pwd)
+        if !base.is_empty() {
+            return "${nice_app} · ${base}"
+        }
+        return nice_app
+    }
+    raw_title.clone()
+}
+
+priv fn parse_ascii_digits(raw: [u8], start: u64, count: u64) -> Option<i64> {
+    if start + count > raw.len() {
+        return .None
+    }
+    let acc: i64 = 0i64
+    for i in 0u64..count {
+        let ch: u8 = raw[start + i]
+        if ch < '0' || ch > '9' {
+            return .None
+        }
+        acc = acc * 10i64 + (ch - '0').to_i64()
+    }
+    .Some(acc)
+}
+
+/// Parses an RFC 3339 timestamp (e.g. `2026-12-29T09:49:12.003-06:00` or `...Z`) into Unix epoch seconds.
+pub fn parse_rfc3339_epoch_secs(s: str) -> Option<u64> {
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    let n: u64 = raw.len()
+    if n < 19u64 {
+        return .None
+    }
+    if raw[4u64] != '-' || raw[7u64] != '-' || (raw[10u64] != 'T' && raw[10u64] != 't' && raw[10u64] != ' ')
+        || raw[13u64] != ':' || raw[16u64] != ':'
+    {
+        return .None
+    }
+    let .Some(year) = parse_ascii_digits(raw.view_of(), 0u64, 4u64) else { return .None }
+    let .Some(month) = parse_ascii_digits(raw.view_of(), 5u64, 2u64) else { return .None }
+    let .Some(day) = parse_ascii_digits(raw.view_of(), 8u64, 2u64) else { return .None }
+    let .Some(hour) = parse_ascii_digits(raw.view_of(), 11u64, 2u64) else { return .None }
+    let .Some(minute) = parse_ascii_digits(raw.view_of(), 14u64, 2u64) else { return .None }
+    let .Some(second) = parse_ascii_digits(raw.view_of(), 17u64, 2u64) else { return .None }
+    if month < 1i64 || month > 12i64 || day < 1i64 || day > 31i64 || hour > 23i64 || minute > 59i64 || second > 60i64 {
+        return .None
+    }
+    // Skip optional fractional seconds `.123456789`
+    let idx: u64 = 19u64
+    if idx < n && raw[idx] == '.' {
+        idx += 1u64
+        while idx < n && raw[idx] >= '0' && raw[idx] <= '9' {
+            idx += 1u64
+        }
+    }
+    let tz_offset_secs: i64 = 0i64
+    if idx < n {
+        let tz: u8 = raw[idx]
+        if tz == '+' || tz == '-' {
+            let sign: i64 = if tz == '+' { 1i64 } else { -1i64 }
+            if parse_ascii_digits(raw.view_of(), idx + 1u64, 2u64) is .Some(tzh) {
+                let tzm: i64 = if idx + 3u64 < n && raw[idx + 3u64] == ':' {
+                    parse_ascii_digits(raw.view_of(), idx + 4u64, 2u64) ?? 0i64
+                } else {
+                    parse_ascii_digits(raw.view_of(), idx + 3u64, 2u64) ?? 0i64
+                }
+                tz_offset_secs = sign * (tzh * 3600i64 + tzm * 60i64)
+            }
+        }
+    }
+    // Howard Hinnant's exact civil-to-days since 1970-01-01.
+    let y_adj: i64 = if month <= 2i64 { year - 1i64 } else { year }
+    let era: i64 = if y_adj >= 0i64 { y_adj / 400i64 } else { (y_adj - 399i64) / 400i64 }
+    let yoe: i64 = y_adj - era * 400i64
+    let m_adj: i64 = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy: i64 = (153i64 * m_adj + 2i64) / 5i64 + day - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    let days: i64 = era * 146097i64 + doe - 719468i64
+    let total_secs: i64 = days * 86400i64 + hour * 3600i64 + minute * 60i64 + second - tz_offset_secs
+    if total_secs < 0i64 {
+        return .None
+    }
+    .Some(total_secs.to_u64())
+}
+
+priv fn raw_slice_to_str(raw: [u8]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    b.push_bytes(raw)
+    b.to_str() catch { _ => "" }
+}
+
+priv fn opt_nonempty_str(cur: std.json.Cursor, key: str) -> Option<str> {
+    let raw: Option<str> = cur.opt_str(key) catch { _ => .None }
+    match move raw {
+        .Some(s) => if s.is_empty() { .None } else { .Some(s) },
+        .None => .None,
+    }
+}
+
+priv fn parse_owner_name(cur: std.json.Cursor) -> str {
+    match cur.opt_field("owner") catch { _ => .None } {
+        .Some(oc) => oc.str_or("name", "") catch { _ => "" },
+        .None => "",
+    }
+}
+
+priv fn hex_nibble(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_i32() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_i32() + 10i32 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_i32() + 10i32 }
+    -1i32
+}
+
+/// Converts OSC 7 `file://host/path` URLs into clean filesystem paths, decoding `%XX` escapes.
+pub fn normalize_pwd(raw: str) -> str {
+    if raw.is_empty() {
+        return ""
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(raw)
+    if bytes.len() < 7u64
+        || bytes[0u64] != 'f'
+        || bytes[1u64] != 'i'
+        || bytes[2u64] != 'l'
+        || bytes[3u64] != 'e'
+        || bytes[4u64] != ':'
+        || bytes[5u64] != '/'
+        || bytes[6u64] != '/'
+    {
+        return raw.clone()
+    }
+    let start: u64 = 7u64
+    while start < bytes.len() && bytes[start] != '/' {
+        start += 1u64
+    }
+    if start >= bytes.len() {
+        return raw.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len() - start)
+    let i: u64 = start
+    while i < bytes.len() {
+        if bytes[i] == '%' && i + 2u64 < bytes.len() {
+            let hi: i32 = hex_nibble(bytes[i + 1u64])
+            let lo: i32 = hex_nibble(bytes[i + 2u64])
+            if hi >= 0i32 && lo >= 0i32 {
+                out.push_byte(((hi << 4i32) | lo).to_u8())
+                i += 3u64
+                continue
+            }
+        }
+        out.push_byte(bytes[i])
+        i += 1u64
+    }
+    out.to_str() catch { _ => raw.clone() }
+}
+
+priv fn normalize_agent_state(s: str) -> str {
+    if s.is_empty() { return "" }
+    if s == "working" || s == "blocked" || s == "idle" || s == "done" || s == "error" {
+        return s.clone()
+    }
+    "idle"
+}
+
+priv fn agent_state_priority(state: str) -> u64 {
+    if state == "blocked" { return 5u64 }
+    if state == "error" { return 4u64 }
+    if state == "working" { return 3u64 }
+    if state == "done" { return 2u64 }
+    if state == "idle" { return 1u64 }
+    0u64
+}
+
+priv fn empty_program_status() -> RexProgramStatus {
+    RexProgramStatus {
+        state: "",
+        app: "",
+        title: "",
+        msg: "",
+        kind: "",
+        owner_name: "",
+        progress: .None,
+        updated_at: .None,
+    }
+}
+
+priv fn parse_opt_progress(cur: std.json.Cursor) -> Option<u8> {
+    match cur.opt_field("progress") catch { _ => .None } {
+        .Some(pc) => {
+            let v_opt: Option<u64> = try { .Some(pc.as_u64()?) } catch { _ => .None }
+            match v_opt {
+                .Some(v) => if v <= 100u64 { .Some(v.to_u8()) } else { .Some(100u8) },
+                .None => .None,
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn parse_opt_updated_at(cur: std.json.Cursor) -> Option<u64> {
+    match cur.opt_field("updated_at") catch { _ => .None } {
+        .Some(uc) => {
+            let ts_opt: Option<str> = try { .Some(uc.as_str()?) } catch { _ => .None }
+            if ts_opt is .Some(ts) {
+                if parse_rfc3339_epoch_secs(ts) is .Some(sec) {
+                    return .Some(sec)
+                }
+            }
+            let num_opt: Option<u64> = try { .Some(uc.as_u64()?) } catch { _ => .None }
+            if num_opt is .Some(raw_num) {
+                // Normalize milliseconds to epoch seconds when > 10^11.
+                if raw_num > 100_000_000_000u64 {
+                    return .Some(raw_num / 1000u64)
+                }
+                return .Some(raw_num)
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+priv fn parse_program_status_record(cur: std.json.Cursor) -> RexProgramStatus {
+    let raw_state: str = cur.str_or("state", "") catch { _ => "" }
+    let state: str = normalize_agent_state(raw_state)
+    let eff_app: str = cur.str_or("effective_app", "") catch { _ => "" }
+    let raw_app: str = cur.str_or("app", "") catch { _ => "" }
+    let owner_name: str = parse_owner_name(cur)
+    let app: str = if !eff_app.is_empty() {
+        eff_app
+    } else if !raw_app.is_empty() {
+        raw_app
+    } else {
+        owner_name.clone()
+    }
+    let title: str = cur.str_or("title", "") catch { _ => "" }
+    let msg: str = cur.str_or("msg", "") catch { _ => "" }
+    let kind: str = cur.str_or("kind", "") catch { _ => "" }
+    let progress: Option<u8> = parse_opt_progress(cur)
+    let updated_at: Option<u64> = parse_opt_updated_at(cur)
+    RexProgramStatus {
+        state,
+        app,
+        title,
+        msg,
+        kind,
+        owner_name,
+        progress,
+        updated_at,
+    }
+}
+
+priv fn parse_program_status_records_array(cur: std.json.Cursor) -> RexProgramStatus {
+    let best: RexProgramStatus = empty_program_status()
+    let best_prio: u64 = 0u64
+    let fallback_app: str = ""
+    let fallback_title: str = ""
+    let fallback_owner: str = ""
+    let latest_updated: Option<u64> = .None
+    let has_any: bool = false
+    let arr: std.json.Cursor = cur
+    while true {
+        let next: Option<std.json.Cursor> = arr.next_elem() catch { _ => .None }
+        let .Some(el) = next else { break }
+        let rec: RexProgramStatus = parse_program_status_record(el)
+        if fallback_app.is_empty() && !rec.app.is_empty() {
+            fallback_app = rec.app.clone()
+        }
+        if fallback_title.is_empty() && !rec.title.is_empty() {
+            fallback_title = rec.title.clone()
+        }
+        if fallback_owner.is_empty() && !rec.owner_name.is_empty() {
+            fallback_owner = rec.owner_name.clone()
+        }
+        if rec.updated_at is .Some(u) {
+            let take_u: bool = match latest_updated {
+                .Some(prev) => u > prev,
+                .None => true,
+            }
+            if take_u {
+                latest_updated = .Some(u)
+            }
+        }
+        let prio: u64 = agent_state_priority(rec.state)
+        let better: bool = !has_any
+            || prio > best_prio
+            || (prio == best_prio && best.msg.is_empty() && !rec.msg.is_empty())
+            || (prio == best_prio && best.title.is_empty() && !rec.title.is_empty())
+        if better {
+            best = move rec
+            best_prio = prio
+            has_any = true
+        }
+    }
+    if best.app.is_empty() && !fallback_app.is_empty() {
+        best.app = fallback_app
+    }
+    if best.title.is_empty() && !fallback_title.is_empty() {
+        best.title = fallback_title
+    }
+    if best.owner_name.is_empty() && !fallback_owner.is_empty() {
+        best.owner_name = fallback_owner
+    }
+    if best.updated_at is .None {
+        best.updated_at = latest_updated
+    }
+    best
+}
+
+priv fn parse_program_status_cursor(cur: std.json.Cursor) -> RexProgramStatus {
+    if (cur.opt_field("records") catch { _ => .None }) is .Some(arr) {
+        return parse_program_status_records_array(arr)
+    }
+    if (cur.opt_field("record") catch { _ => .None }) is .Some(rec) {
+        return parse_program_status_record(rec)
+    }
+    parse_program_status_record(cur)
+}
+
+pub fn parse_terminal_title_payload(payload_raw: str) -> RexTerminalTitle {
+    let bytes: Vec<u8> = std.bytes.of_str(payload_raw)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    RexTerminalTitle {
+        title: cur.str_or("title", "") catch { _ => "" },
+        owner_name: parse_owner_name(cur),
+    }
+}
+
+pub fn parse_terminal_pwd_payload(payload_raw: str) -> RexTerminalPwd {
+    let bytes: Vec<u8> = std.bytes.of_str(payload_raw)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let raw_pwd: str = cur.str_or("pwd", "") catch { _ => "" }
+    RexTerminalPwd {
+        pwd: normalize_pwd(raw_pwd),
+        owner_name: parse_owner_name(cur),
+    }
+}
+
+pub fn parse_program_status_payload(payload_raw: str) -> RexProgramStatus {
+    let bytes: Vec<u8> = std.bytes.of_str(payload_raw)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    parse_program_status_cursor(cur)
+}
+
+pub fn parse_server_status_payload(payload_raw: str) -> RexServerStatus {
+    let bytes: Vec<u8> = std.bytes.of_str(payload_raw)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let host_id: str = cur.str_or("host_id", "") catch { _ => "" }
+    let instance_id: str = cur.str_or("instance_id", "") catch { _ => "" }
+    let pid: u64 = cur.u64_or("pid", 0u64) catch { _ => 0u64 }
+    let session_count: u64 = cur.u64_or("session_count", 0u64) catch { _ => 0u64 }
+    let ts_state: str = ""
+    let ts_name: str = ""
+    if (cur.opt_field("tailscale") catch { _ => .None }) is .Some(tc) {
+        ts_state = tc.str_or("state", "") catch { _ => "" }
+        ts_name = tc.str_or("hostname", "") catch { _ => "" }
+        if ts_name.is_empty() {
+            ts_name = tc.str_or("dns_name", "") catch { _ => "" }
+        }
+    }
+    RexServerStatus {
+        host_id,
+        instance_id,
+        pid,
+        session_count,
+        tailscale_state: ts_state,
+        tailscale_name: ts_name,
+    }
+}
+
+pub fn parse_hosts_list_payload(payload_raw: str) -> Vec<RexHostEntry> {
+    let out: Vec<RexHostEntry> = []
+    let bytes: Vec<u8> = std.bytes.of_str(payload_raw)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let .Some(arr_c) = (cur.opt_field("hosts") catch { _ => .None }) else {
+        return out
+    }
+    let arr: std.json.Cursor = arr_c
+    while true {
+        let next: Option<std.json.Cursor> = arr.next_elem() catch { _ => .None }
+        let .Some(el) = next else { break }
+        let id: str = el.str_or("id", "") catch { _ => "" }
+        let label: str = el.str_or("label", "") catch { _ => "" }
+        let icon: str = el.str_or("icon", "") catch { _ => "" }
+        let host_id: str = el.str_or("host_id", "") catch { _ => "" }
+        let endpoints: Vec<str> = []
+        if (el.opt_field("endpoints") catch { _ => .None }) is .Some(epc) {
+            let ea: std.json.Cursor = epc
+            while true {
+                let next_ep: Option<std.json.Cursor> = ea.next_elem() catch { _ => .None }
+                let .Some(ep_el) = next_ep else { break }
+                let ep_s: str = ep_el.as_str() catch { _ => "" }
+                if !ep_s.is_empty() {
+                    endpoints.push(ep_s)
+                }
+            }
+        }
+        let primary_ep: str = if !endpoints.is_empty() { endpoints[0u64].clone() } else { "" }
+        if !label.is_empty() || !id.is_empty() {
+            out.push(RexHostEntry {
+                id,
+                label,
+                endpoint: primary_ep,
+                endpoints: move endpoints,
+                icon,
+                host_id,
+            })
+        }
+    }
+    out
+}
+
+priv fn parse_proc_entry(cur: std.json.Cursor) -> (str, str) {
+    let name: str = cur.str_or("name", "") catch { _ => "" }
+    let cwd: str = cur.str_or("cwd", "") catch { _ => "" }
+    (name, normalize_pwd(cwd))
+}
+
+pub fn parse_terminal_process_payload(payload_raw: str) -> RexTerminalProcess {
+    let bytes: Vec<u8> = std.bytes.of_str(payload_raw)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let (fg_name, fg_cwd): (str, str) = match cur.opt_field("foreground") catch { _ => .None } {
+        .Some(fc) => parse_proc_entry(fc),
+        .None => ("", ""),
+    }
+    let (child_name, child_cwd): (str, str) = match cur.opt_field("child") catch { _ => .None } {
+        .Some(cc) => parse_proc_entry(cc),
+        .None => ("", ""),
+    }
+    let home: str = cur.str_or("home", "") catch { _ => "" }
+    let last_exit: Option<i32> = match cur.opt_field("last_exit") catch { _ => .None } {
+        .Some(ec) => {
+            let direct_v: Option<i64> = try { .Some(ec.as_i64()?) } catch { _ => .None }
+            if direct_v is .Some(v) {
+                .Some(v.to_i32())
+            } else {
+                match ec.opt_field("exit_code") catch { _ => .None } {
+                    .Some(cc) => try { .Some((cc.as_i64()?).to_i32()) } catch { _ => .None },
+                    .None => match ec.opt_field("code") catch { _ => .None } {
+                        .Some(cc) => try { .Some((cc.as_i64()?).to_i32()) } catch { _ => .None },
+                        .None => .None,
+                    },
+                }
+            }
+        }
+        .None => .None,
+    }
+    RexTerminalProcess {
+        fg_name,
+        fg_cwd,
+        child_name,
+        child_cwd,
+        home,
+        last_exit,
+    }
+}
+
+priv fn parse_ports_cursor(cur: std.json.Cursor) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let .Some(arr_c) = (cur.opt_field("ports") catch { _ => .None }) else {
+        return out
+    }
+    let arr: std.json.Cursor = arr_c
+    while true {
+        let next: Option<std.json.Cursor> = arr.next_elem() catch { _ => .None }
+        let .Some(el) = next else { break }
+        let port_u64: u64 = el.u64_or("port", 0u64) catch { _ => 0u64 }
+        if port_u64 > 0u64 && port_u64 <= 65535u64 {
+            let p16: u16 = port_u64.to_u16()
+            let dup: bool = false
+            for i in 0u64..out.len() {
+                if out[i] == p16 {
+                    dup = true
+                    break
+                }
+            }
+            if !dup {
+                out.push(p16)
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_terminal_ports_payload(payload_raw: str) -> Vec<u16> {
+    let bytes: Vec<u8> = std.bytes.of_str(payload_raw)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    parse_ports_cursor(cur)
+}
+
+pub fn parse_control_msg(text: str) -> RexControlMsg {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let kind: str = cur.str_or("type", "") catch { _ => "" }
+    if kind == "welcome" {
+        let rev: u64 = cur.u64_or("api_revision", 0u64) catch { _ => 0u64 }
+        let cid: str = try {
+            match cur.opt_field("client")? {
+                .Some(cc) => cc.str_or("id", "")?,
+                .None => "",
+            }
+        } catch { _ => "" }
+        return .Welcome { client_id: cid, api_revision: rev }
+    }
+    if kind == "response" {
+        let id: str = cur.str_or("id", "") catch { _ => "" }
+        let err_msg: Option<str> = try {
+            match cur.opt_field("error")? {
+                .Some(ec) => {
+                    let msg: str = ec.str_or("message", "error")?
+                    let code: str = ec.str_or("code", "")?
+                    if code.is_empty() { .Some(msg) } else { .Some("${code}: ${msg}") }
+                }
+                .None => .None,
+            }
+        } catch { _ => .None }
+        let payload_raw: str = try {
+            match cur.opt_field("payload")? {
+                .Some(pc) => raw_slice_to_str(pc.raw()?),
+                .None => "{}",
+            }
+        } catch { _ => "{}" }
+        return .Response { id, payload_raw, error_msg: move err_msg }
+    }
+    if kind == "event" {
+        return parse_event_msg(cur)
+    }
+    .Other
+}
+
+priv fn parse_event_msg(root: std.json.Cursor) -> RexControlMsg {
+    let outer: std.json.Cursor = try {
+        match root.opt_field("payload")? {
+            .Some(c) => c,
+            .None => return .Other,
+        }
+    } catch { _ => return .Other }
+    let etype: str = outer.str_or("type", "") catch { _ => "" }
+    let epayload: Option<std.json.Cursor> = outer.opt_field("payload") catch { _ => .None }
+    if etype == "session_created" {
+        if epayload is .Some(p) {
+            let src: std.json.Cursor = match p.opt_field("session") catch { _ => .None } {
+                .Some(sc) => sc,
+                .None => p,
+            }
+            let sid: str = src.str_or("session_id", "") catch { _ => "" }
+            let lbl: str = src.str_or("label", "") catch { _ => "" }
+            if !sid.is_empty() {
+                return .SessionCreated { session_id: sid, label: lbl }
+            }
+        }
+        return .Other
+    }
+    if etype == "session_destroyed" {
+        if epayload is .Some(p) {
+            let sid: str = p.str_or("session_id", "") catch { _ => "" }
+            if !sid.is_empty() {
+                return .SessionDestroyed { session_id: sid }
+            }
+        }
+        return .Other
+    }
+    if etype == "session_moved" {
+        if epayload is .Some(p) {
+            let sid: str = p.str_or("session_id", "") catch { _ => "" }
+            let before_sid: Option<str> = opt_nonempty_str(p, "before_session_id")
+            if !sid.is_empty() {
+                return .SessionMoved { session_id: sid, before_session_id: move before_sid }
+            }
+        }
+        return .Other
+    }
+    if etype == "session_label_changed" {
+        if epayload is .Some(p) {
+            let sid: str = p.str_or("session_id", "") catch { _ => "" }
+            let lbl: str = p.str_or("label", "") catch { _ => "" }
+            if !sid.is_empty() {
+                return .SessionLabelChanged { session_id: sid, label: lbl }
+            }
+        }
+        return .Other
+    }
+    if etype == "hosts_changed" {
+        return .HostsChanged
+    }
+    if etype == "keymap_changed" {
+        let gen: u64 = if epayload is .Some(p) { p.u64_or("generation", 0u64) catch { _ => 0u64 } } else { 0u64 }
+        let hash: str = if epayload is .Some(p) { p.str_or("hash", "") catch { _ => "" } } else { "" }
+        return .KeymapChanged { generation: gen, hash }
+    }
+    if etype == "client_prompt_requested" {
+        if epayload is .Some(p) {
+            if parse_client_prompt_cursor(p) is .Some(prompt) {
+                return .ClientPromptRequested { prompt: move prompt }
+            }
+        }
+        return .Other
+    }
+    if etype == "client_prompt_ended" {
+        if epayload is .Some(p) {
+            let call_id: str = p.str_or("call_id", "") catch { _ => "" }
+            let reason: str = p.str_or("reason", "") catch { _ => "" }
+            if !call_id.is_empty() {
+                return .ClientPromptEnded { call_id, reason }
+            }
+        }
+        return .Other
+    }
+    if etype == "client_perform_requested" {
+        if epayload is .Some(p) {
+            let call_id: str = p.str_or("call_id", "") catch { _ => "" }
+            let action: str = p.str_or("action", "") catch { _ => "" }
+            let args_json: str = try {
+                match p.opt_field("args")? {
+                    .Some(ac) => raw_slice_to_str(ac.raw()?),
+                    .None => "{}",
+                }
+            } catch { _ => "{}" }
+            let sid: str = p.str_or("session_id", "") catch { _ => "" }
+            let bid: str = p.str_or("block_id", "") catch { _ => "" }
+            if !call_id.is_empty() && !action.is_empty() {
+                return .ClientPerformRequested {
+                    req: RexClientPerformReq {
+                        call_id,
+                        action,
+                        args_json,
+                        session_id: sid,
+                        block_id: bid,
+                    },
+                }
+            }
+        }
+        return .Other
+    }
+    if etype == "session_event" {
+        let .Some(sp) = epayload else { return .Other }
+        let sid: str = sp.str_or("session_id", "") catch { _ => "" }
+        let inner: Option<std.json.Cursor> = sp.opt_field("event") catch { _ => .None }
+        let .Some(ev) = inner else { return .Other }
+        let itype: str = ev.str_or("type", "") catch { _ => "" }
+        let ip: Option<std.json.Cursor> = ev.opt_field("payload") catch { _ => .None }
+        if itype == "session_view_changed" {
+            let rev: u64 = if ip is .Some(c) { c.u64_or("revision", 0u64) catch { _ => 0u64 } } else { 0u64 }
+            return .SessionViewChanged { session_id: sid, revision: rev }
+        }
+        if itype == "session_label_changed" {
+            let lbl: str = if ip is .Some(c) { c.str_or("label", "") catch { _ => "" } } else { "" }
+            if !sid.is_empty() {
+                return .SessionLabelChanged { session_id: sid, label: lbl }
+            }
+            return .Other
+        }
+        if itype == "block_closed" {
+            let bid: str = if ip is .Some(c) { c.str_or("block_id", "") catch { _ => "" } } else { "" }
+            return .BlockClosed { session_id: sid, block_id: bid }
+        }
+        if itype == "block_event" {
+            let .Some(bep) = ip else { return .Other }
+            let bid: str = bep.str_or("block_id", "") catch { _ => "" }
+            let ev_name: str = bep.str_or("name", "") catch { _ => "" }
+            if bid.is_empty() || ev_name.is_empty() {
+                return .Other
+            }
+            let bp: Option<std.json.Cursor> = bep.opt_field("payload") catch { _ => .None }
+            if ev_name == "title_changed" {
+                let title: str = if bp is .Some(c) { c.str_or("title", "") catch { _ => "" } } else { "" }
+                let owner: str = if bp is .Some(c) { parse_owner_name(c) } else { "" }
+                return .BlockTitleChanged { session_id: sid, block_id: bid, title, owner_name: owner }
+            }
+            if ev_name == "pwd_changed" {
+                let raw_pwd: str = if bp is .Some(c) { c.str_or("pwd", "") catch { _ => "" } } else { "" }
+                let owner: str = if bp is .Some(c) { parse_owner_name(c) } else { "" }
+                return .BlockPwdChanged { session_id: sid, block_id: bid, pwd: normalize_pwd(raw_pwd), owner_name: owner }
+            }
+            if ev_name == "program_status_changed" {
+                let status: RexProgramStatus = if bp is .Some(c) {
+                    parse_program_status_cursor(c)
+                } else {
+                    empty_program_status()
+                }
+                return .BlockProgramStatusChanged { session_id: sid, block_id: bid, status: move status }
+            }
+            if ev_name == "program_status_removed" {
+                return .BlockProgramStatusRemoved { session_id: sid, block_id: bid }
+            }
+            if ev_name == "bell" {
+                return .BlockBell { session_id: sid, block_id: bid }
+            }
+            if ev_name == "child_exited" {
+                let code: i32 = if bp is .Some(c) {
+                    (c.i64_or("exit_code", 0i64) catch { _ => 0i64 }).to_i32()
+                } else {
+                    0i32
+                }
+                return .BlockChildExited { session_id: sid, block_id: bid, exit_code: code }
+            }
+            if ev_name == "ports_changed" {
+                let ports: Vec<u16> = if bp is .Some(c) { parse_ports_cursor(c) } else { [] }
+                return .BlockPortsChanged { session_id: sid, block_id: bid, ports: move ports }
+            }
+            if ev_name == "clipboard_written" || ev_name == "selection_copied" {
+                let inline_text: str = if bp is .Some(c) {
+                    let t: str = c.str_or("text", "") catch { _ => "" }
+                    if !t.is_empty() { t } else { c.str_or("data", "") catch { _ => "" } }
+                } else {
+                    ""
+                }
+                let copy_id: Option<u64> = if bp is .Some(c) {
+                    match c.opt_field("id") catch { _ => .None } {
+                        .Some(ic) => try { .Some(ic.as_u64()?) } catch { _ => .None },
+                        .None => .None,
+                    }
+                } else {
+                    .None
+                }
+                return .BlockClipboardWritten {
+                    session_id: sid,
+                    block_id: bid,
+                    text: inline_text,
+                    copy_id,
+                    use_blob_read: ev_name == "selection_copied",
+                }
+            }
+        }
+    }
+    .Other
+}
+
+pub fn parse_sessions_array(cur: std.json.Cursor) -> Vec<RexSessionSummary> {
+    let out: Vec<RexSessionSummary> = []
+    let arr: std.json.Cursor = cur
+    while true {
+        let next: Option<std.json.Cursor> = arr.next_elem() catch { _ => .None }
+        let .Some(el) = next else { break }
+        let sid: str = el.str_or("session_id", "") catch { _ => "" }
+        let lbl: str = el.str_or("label", "") catch { _ => "" }
+        if !sid.is_empty() {
+            out.push(RexSessionSummary { session_id: sid, label: lbl })
+        }
+    }
+    out
+}
+
+pub fn parse_session_list_payload(payload_raw: str) -> Vec<RexSessionSummary> {
+    let bytes: Vec<u8> = std.bytes.of_str(payload_raw)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let arr_opt: Option<std.json.Cursor> = cur.opt_field("sessions") catch { _ => .None }
+    match arr_opt {
+        .Some(arr) => parse_sessions_array(arr),
+        .None => [],
+    }
+}
+
+priv fn parse_rect(cur: std.json.Cursor) -> RexRect {
+    let vals: Vec<f32> = Vec.with_capacity<f32>(4u64)
+    let arr: std.json.Cursor = cur
+    while vals.len() < 4u64 {
+        let next: Option<std.json.Cursor> = arr.next_elem() catch { _ => .None }
+        let .Some(el) = next else { break }
+        let v: f64 = el.as_f64() catch { _ => 0.0 }
+        vals.push(v.to_f32())
+    }
+    if vals.len() == 4u64 {
+        RexRect { x: vals[0u64], y: vals[1u64], w: vals[2u64], h: vals[3u64] }
+    } else {
+        RexRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
+    }
+}
+
+priv fn parse_layout_tree(
+    node: std.json.Cursor,
+    depth: u64,
+    mut slots: Vec<RexPaneSlot>,
+    mut dividers: Vec<RexDivider>,
+    mut nodes: Vec<RexLayoutNode>,
+) -> Option<u64> {
+    if depth > 32u64 {
+        return .None
+    }
+    let rect: RexRect = match node.opt_field("rect") catch { _ => .None } {
+        .Some(rc) => parse_rect(rc),
+        .None => RexRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 },
+    }
+    let bid_opt: Option<str> = node.opt_str("block_id") catch { _ => .None }
+    if bid_opt is .Some(bid) && !bid.is_empty() {
+        let idx: u64 = nodes.len()
+        nodes.push(.Leaf { block_id: bid.clone() })
+        slots.push(RexPaneSlot { block_id: bid, rect })
+        return .Some(idx)
+    }
+    let split_opt: Option<std.json.Cursor> = node.opt_field("split") catch { _ => .None }
+    if split_opt is .Some(sp) {
+        let split_id: str = sp.str_or("split_id", "") catch { _ => "" }
+        let dir: str = sp.str_or("direction", "horizontal") catch { _ => "horizontal" }
+        let ratio: f32 = (sp.f64_or("ratio", 0.5) catch { _ => 0.5 }).to_f32()
+        let horizontal: bool = dir == "horizontal"
+        if horizontal {
+            dividers.push(RexDivider {
+                horizontal: true,
+                x: rect.x + rect.w * ratio,
+                y: rect.y,
+                len: rect.h,
+            })
+        } else {
+            dividers.push(RexDivider {
+                horizontal: false,
+                x: rect.x,
+                y: rect.y + rect.h * ratio,
+                len: rect.w,
+            })
+        }
+        let b_idx: Option<u64> = if (sp.opt_field("before") catch { _ => .None }) is .Some(bf) {
+            parse_layout_tree(bf, depth + 1u64, mut slots, mut dividers, mut nodes)
+        } else {
+            .None
+        }
+        let a_idx: Option<u64> = if (sp.opt_field("after") catch { _ => .None }) is .Some(af) {
+            parse_layout_tree(af, depth + 1u64, mut slots, mut dividers, mut nodes)
+        } else {
+            .None
+        }
+        if b_idx is .Some(bi) && a_idx is .Some(ai) {
+            let idx: u64 = nodes.len()
+            nodes.push(.Split {
+                split_id,
+                horizontal,
+                ratio: clamp_ratio(ratio),
+                before_idx: bi,
+                after_idx: ai,
+            })
+            return .Some(idx)
+        }
+        if b_idx is .Some(bi) { return .Some(bi) }
+        return a_idx
+    }
+    .None
+}
+
+pub fn clamp_ratio(r: f32) -> f32 {
+    if !std.f32.is_finite(r) { return 0.5 }
+    if r < 0.08 { return 0.08 }
+    if r > 0.92 { return 0.92 }
+    r
+}
+
+pub fn split_span_px(total: f32, ratio: f32, div_px: f32) -> (f32, f32, f32) {
+    let eff_div: f32 = if total > div_px + 2.0 { div_px } else { 0.0 }
+    let avail: f32 = if total > eff_div { total - eff_div } else { 0.0 }
+    let first: f32 = avail * clamp_ratio(ratio)
+    let second: f32 = if avail > first { avail - first } else { 0.0 }
+    (first, eff_div, second)
+}
+
+priv fn first_leaf_block_rec(nodes: [RexLayoutNode], idx: u64, depth: u64) -> Option<str> {
+    if depth > 32u64 || idx >= nodes.len() {
+        return .None
+    }
+    match nodes[idx] {
+        .Leaf { block_id } => .Some(block_id.clone()),
+        .Split { before_idx, after_idx, .. } => {
+            if first_leaf_block_rec(nodes, before_idx, depth + 1u64) is .Some(bid) {
+                return .Some(bid)
+            }
+            first_leaf_block_rec(nodes, after_idx, depth + 1u64)
+        }
+    }
+}
+
+/// Returns the first leaf `block_id` reachable from `nodes[idx]` (depth-first, before subtree first).
+pub fn first_leaf_block(nodes: [RexLayoutNode], idx: u64) -> Option<str> {
+    first_leaf_block_rec(nodes, idx, 0u64)
+}
+
+priv fn compute_rects_rec(
+    nodes: [RexLayoutNode],
+    idx: u64,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    div_px: f32,
+    depth: u64,
+    mut out: Vec<ComputedPaneRect>,
+) {
+    if depth > 32u64 || idx >= nodes.len() {
+        return
+    }
+    match nodes[idx] {
+        .Leaf { block_id } => {
+            out.push(ComputedPaneRect { block_id: block_id.clone(), x, y, w, h })
+        }
+        .Split { split_id: _, horizontal, ratio, before_idx, after_idx } => {
+            if horizontal {
+                let (w1, d, w2) = split_span_px(w, ratio, div_px)
+                compute_rects_rec(nodes, before_idx, x, y, w1, h, div_px, depth + 1u64, mut out)
+                compute_rects_rec(nodes, after_idx, x + w1 + d, y, w2, h, div_px, depth + 1u64, mut out)
+            } else {
+                let (h1, d, h2) = split_span_px(h, ratio, div_px)
+                compute_rects_rec(nodes, before_idx, x, y, w, h1, div_px, depth + 1u64, mut out)
+                compute_rects_rec(nodes, after_idx, x, y + h1 + d, w, h2, div_px, depth + 1u64, mut out)
+            }
+        }
+    }
+}
+
+pub fn compute_window_pane_rects(
+    w: RexWindowView,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    div_px: f32,
+) -> Vec<ComputedPaneRect> {
+    let out: Vec<ComputedPaneRect> = []
+    if window_zoomed_block_id(w) is .Some(zbid) {
+        out.push(ComputedPaneRect {
+            block_id: zbid,
+            x,
+            y,
+            w: width,
+            h: height,
+        })
+        return out
+    }
+    if w.root_node is .Some(root) {
+        compute_rects_rec(w.nodes.view_of(), root, x, y, width, height, div_px, 0u64, mut out)
+    } else if !w.blocks.is_empty() {
+        out.push(ComputedPaneRect {
+            block_id: w.blocks[0u64].block_id.clone(),
+            x,
+            y,
+            w: width,
+            h: height,
+        })
+    }
+    out
+}
+
+priv fn compute_dividers_rec(
+    nodes: [RexLayoutNode],
+    idx: u64,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    div_px: f32,
+    depth: u64,
+    mut out: Vec<ComputedSplitDivider>,
+) {
+    if depth > 32u64 || idx >= nodes.len() {
+        return
+    }
+    match nodes[idx] {
+        .Leaf { .. } => {}
+        .Split { split_id, horizontal, ratio, before_idx, after_idx } => {
+            let before_bid: str = first_leaf_block(nodes, before_idx) ?? ""
+            let after_bid: str = first_leaf_block(nodes, after_idx) ?? ""
+            if horizontal {
+                let (w1, d, w2) = split_span_px(w, ratio, div_px)
+                if !before_bid.is_empty() && !after_bid.is_empty() && d > 0.0 {
+                    out.push(ComputedSplitDivider {
+                        split_id: split_id.clone(),
+                        before_block_id: before_bid,
+                        after_block_id: after_bid,
+                        horizontal: true,
+                        rect: RexRect { x: x + w1, y, w: d, h },
+                        container_start: x,
+                        container_span: w,
+                    })
+                }
+                compute_dividers_rec(nodes, before_idx, x, y, w1, h, div_px, depth + 1u64, mut out)
+                compute_dividers_rec(nodes, after_idx, x + w1 + d, y, w2, h, div_px, depth + 1u64, mut out)
+            } else {
+                let (h1, d, h2) = split_span_px(h, ratio, div_px)
+                if !before_bid.is_empty() && !after_bid.is_empty() && d > 0.0 {
+                    out.push(ComputedSplitDivider {
+                        split_id: split_id.clone(),
+                        before_block_id: before_bid,
+                        after_block_id: after_bid,
+                        horizontal: false,
+                        rect: RexRect { x, y: y + h1, w, h: d },
+                        container_start: y,
+                        container_span: h,
+                    })
+                }
+                compute_dividers_rec(nodes, before_idx, x, y, w, h1, div_px, depth + 1u64, mut out)
+                compute_dividers_rec(nodes, after_idx, x, y + h1 + d, w, h2, div_px, depth + 1u64, mut out)
+            }
+        }
+    }
+}
+
+/// Computes split divider rectangles in the exact same coordinate space as `compute_window_pane_rects`.
+/// Returns an empty list when the window has a zoomed block.
+pub fn compute_window_split_dividers(
+    w: RexWindowView,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    div_px: f32,
+) -> Vec<ComputedSplitDivider> {
+    let out: Vec<ComputedSplitDivider> = []
+    if window_zoomed_block_id(w) is .Some(_) {
+        return out
+    }
+    if w.root_node is .Some(root) {
+        compute_dividers_rec(w.nodes.view_of(), root, x, y, width, height, div_px, 0u64, mut out)
+    }
+    out
+}
+
+/// Computes the clamped split ratio in `[0.08, 0.92]` corresponding to pointer position `(px, py)`,
+/// accounting for the split gap (`div.rect.w` / `div.rect.h`) so dragging starts with zero jump.
+pub fn divider_ratio_for_pointer(div: ComputedSplitDivider, px: f32, py: f32) -> f32 {
+    let div_px: f32 = if div.horizontal { div.rect.w } else { div.rect.h }
+    let avail: f32 = div.container_span - div_px
+    if avail <= 1.0 {
+        return 0.5
+    }
+    let pos: f32 = if div.horizontal { px } else { py }
+    clamp_ratio((pos - div.container_start - div_px * 0.5) / avail)
+}
+
+pub fn parse_session_view_cursor(vc: std.json.Cursor) -> Option<RexSessionView> {
+    let sid: str = vc.str_or("session_id", "") catch { _ => "" }
+    if sid.is_empty() {
+        return .None
+    }
+    let label: str = vc.str_or("label", "") catch { _ => "" }
+    let rev: u64 = vc.u64_or("revision", 0u64) catch { _ => 0u64 }
+    let active_wid: Option<str> = opt_nonempty_str(vc, "active_window_id")
+    let windows: Vec<RexWindowView> = []
+    if (vc.opt_field("windows") catch { _ => .None }) is .Some(warr) {
+        let wi: std.json.Cursor = warr
+        while true {
+            let next_w: Option<std.json.Cursor> = wi.next_elem() catch { _ => .None }
+            let .Some(wc) = next_w else { break }
+            let wid: str = wc.str_or("window_id", "") catch { _ => "" }
+            let wlabel: str = wc.str_or("label", "Window") catch { _ => "Window" }
+            let fbid: Option<str> = opt_nonempty_str(wc, "focused_block_id")
+            let zbid: Option<str> = opt_nonempty_str(wc, "zoomed_block_id")
+            let tzbid: Option<str> = opt_nonempty_str(wc, "tiled_zoomed_block_id")
+            let slots: Vec<RexPaneSlot> = []
+            let dividers: Vec<RexDivider> = []
+            let nodes: Vec<RexLayoutNode> = []
+            let root_node: Option<u64> = .None
+            let blocks: Vec<RexBlockInfo> = []
+            if (wc.opt_field("layers") catch { _ => .None }) is .Some(larr) {
+                let li: std.json.Cursor = larr
+                while true {
+                    let next_l: Option<std.json.Cursor> = li.next_elem() catch { _ => .None }
+                    let .Some(lc) = next_l else { break }
+                    let lkind: str = lc.str_or("kind", "tiled") catch { _ => "tiled" }
+                    if lkind == "tiled" && slots.is_empty() {
+                        if (lc.opt_field("layout") catch { _ => .None }) is .Some(lay) {
+                            root_node = parse_layout_tree(lay, 0u64, mut slots, mut dividers, mut nodes)
+                        }
+                    }
+                    if (lc.opt_field("blocks") catch { _ => .None }) is .Some(barr) {
+                        let bi: std.json.Cursor = barr
+                        while true {
+                            let next_b: Option<std.json.Cursor> = bi.next_elem() catch { _ => .None }
+                            let .Some(bc) = next_b else { break }
+                            let bid: str = bc.str_or("block_id", "") catch { _ => "" }
+                            if !bid.is_empty() {
+                                blocks.push(RexBlockInfo {
+                                    block_id: bid,
+                                    label: bc.str_or("label", "shell") catch { _ => "shell" },
+                                    creator_name: bc.str_or("creator_name", "") catch { _ => "" },
+                                    flavor: bc.str_or("flavor", "") catch { _ => "" },
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            if !wid.is_empty() {
+                windows.push(RexWindowView {
+                    window_id: wid,
+                    label: wlabel,
+                    focused_block_id: move fbid,
+                    zoomed_block_id: move zbid,
+                    tiled_zoomed_block_id: move tzbid,
+                    slots: move slots,
+                    dividers: move dividers,
+                    nodes: move nodes,
+                    root_node,
+                    blocks: move blocks,
+                })
+            }
+        }
+    }
+    .Some(RexSessionView {
+        revision: rev,
+        session_id: sid,
+        label,
+        active_window_id: move active_wid,
+        windows: move windows,
+    })
+}
+
+pub fn parse_session_view_payload(payload_raw: str) -> Option<RexSessionView> {
+    let bytes: Vec<u8> = std.bytes.of_str(payload_raw)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    // `session.attach` nests under `view`, while `session.view` is at top level.
+    if (cur.opt_field("view") catch { _ => .None }) is .Some(vc) {
+        return parse_session_view_cursor(vc)
+    }
+    parse_session_view_cursor(cur)
+}
+
+pub fn parse_data_connect_ticket(payload_raw: str) -> Option<str> {
+    let bytes: Vec<u8> = std.bytes.of_str(payload_raw)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    cur.opt_str("ticket") catch { _ => .None }
+}
+
+pub fn parse_format_content(payload_raw: str) -> Option<str> {
+    let bytes: Vec<u8> = std.bytes.of_str(payload_raw)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    cur.opt_str("content") catch { _ => .None }
+}
+
+pub fn parse_format_chunk(payload_raw: str) -> Option<RexFormatChunk> {
+    let bytes: Vec<u8> = std.bytes.of_str(payload_raw)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let .Some(content) = (cur.opt_str("content") catch { _ => .None }) else {
+        return .None
+    }
+    let blob_id: Option<u64> = match cur.opt_field("id") catch { _ => .None } {
+        .Some(ic) => try { .Some(ic.as_u64()?) } catch { _ => .None },
+        .None => .None,
+    }
+    let default_eof: bool = blob_id is .None
+    let eof: bool = cur.bool_or("eof", default_eof) catch { _ => default_eof }
+    let total: u64 = cur.u64_or("total", content.len()) catch { _ => content.len() }
+    .Some(RexFormatChunk {
+        content,
+        blob_id,
+        eof,
+        total,
+    })
+}
+
+pub fn parse_blob_read_chunk(payload_raw: str) -> Option<RexBlobChunk> {
+    let bytes: Vec<u8> = std.bytes.of_str(payload_raw)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let .Some(data) = (cur.opt_str("data") catch { _ => .None }) else {
+        return .None
+    }
+    let blob_id: u64 = cur.u64_or("id", 0u64) catch { _ => 0u64 }
+    let eof: bool = cur.bool_or("eof", true) catch { _ => true }
+    let total: u64 = cur.u64_or("total", data.len()) catch { _ => data.len() }
+    .Some(RexBlobChunk {
+        blob_id,
+        data,
+        eof,
+        total,
+    })
+}
+
+pub fn parse_created_session_id(payload_raw: str) -> Option<str> {
+    let bytes: Vec<u8> = std.bytes.of_str(payload_raw)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    cur.opt_str("session_id") catch { _ => .None }
+}
+
+pub fn parse_undo_close_payload(payload_raw: str) -> (Option<str>, Option<str>, Option<str>) {
+    let bytes: Vec<u8> = std.bytes.of_str(payload_raw)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let sid: Option<str> = opt_nonempty_str(cur, "session_id")
+    let wid: Option<str> = opt_nonempty_str(cur, "window_id")
+    let bid: Option<str> = opt_nonempty_str(cur, "block_id")
+    (move sid, move wid, move bid)
+}
+
+priv fn parse_attached_first_view(arr: std.json.Cursor) -> Option<RexSessionView> {
+    let it: std.json.Cursor = arr
+    let next: Option<std.json.Cursor> = it.next_elem() catch { _ => .None }
+    match next {
+        .Some(first) => match first.opt_field("view") catch { _ => .None } {
+            .Some(vc) => parse_session_view_cursor(vc),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn parse_bootstrap_payload(payload_raw: str) -> (Vec<RexSessionSummary>, Option<RexSessionView>) {
+    let bytes: Vec<u8> = std.bytes.of_str(payload_raw)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let sessions: Vec<RexSessionSummary> = try {
+        match cur.opt_field("attach_all")? {
+            .Some(aa) => match aa.opt_field("sessions")? {
+                .Some(arr) => parse_sessions_array(arr),
+                .None => [],
+            }
+            .None => [],
+        }
+    } catch { _ => [] }
+    let view: Option<RexSessionView> = if (cur.opt_field("selected_session") catch { _ => .None }) is .Some(sel) {
+        match sel.opt_field("view") catch { _ => .None } {
+            .Some(vc) => parse_session_view_cursor(vc),
+            .None => .None,
+        }
+    } else if (cur.opt_field("attached_sessions") catch { _ => .None }) is .Some(arr) {
+        parse_attached_first_view(arr)
+    } else if (cur.opt_field("attached") catch { _ => .None }) is .Some(arr) {
+        parse_attached_first_view(arr)
+    } else {
+        .None
+    }
+    (move sessions, move view)
+}

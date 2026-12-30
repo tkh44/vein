@@ -1,0 +1,910 @@
+/// Live hot-reloading theme/layout configuration (`~/.config/vein/config.json`),
+/// 6 curated built-in theme presets, and hot-swap state persistence (`$XDG_RUNTIME_DIR/vein/state.json`).
+namespace vein
+
+pub const VEIN_CONFIG_POLL_INTERVAL_NS: u64 = 200_000_000u64
+
+/// Copyable UI palette + layout configuration.
+/// Read directly by `ui_view.blood` and updated live from `~/.config/vein/config.json`
+/// or via `LiveCtrl` (`set <json>` / `theme <name>`).
+@derive(Copy, Eq)
+pub struct VeinThemeConfig {
+    pub bg_rgb: u32,
+    pub sidebar_rgb: u32,
+    pub card_rgb: u32,
+    pub surface_rgb: u32,
+    pub surface_hover_rgb: u32,
+    pub border_rgb: u32,
+    pub focus_border_rgb: u32,
+    pub accent_rgb: u32,
+    pub accent_hover_rgb: u32,
+    pub text_rgb: u32,
+    pub text_dim_rgb: u32,
+    pub text_muted_rgb: u32,
+    pub pane_radius: f32,
+    pub pane_gap: f32,
+    pub pane_header_h: f32,
+    pub sidebar_w: f32,
+    pub font_pt: f32,
+    pub tabbar_h: f32,
+}
+
+priv fn lc_clamp_f32(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if !std.f32.is_finite(v) { return fallback }
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+priv fn lc_base_geom(
+    bg_rgb: u32,
+    sidebar_rgb: u32,
+    card_rgb: u32,
+    surface_rgb: u32,
+    surface_hover_rgb: u32,
+    border_rgb: u32,
+    focus_border_rgb: u32,
+    accent_rgb: u32,
+    accent_hover_rgb: u32,
+    text_rgb: u32,
+    text_dim_rgb: u32,
+    text_muted_rgb: u32,
+) -> VeinThemeConfig {
+    VeinThemeConfig {
+        bg_rgb,
+        sidebar_rgb,
+        card_rgb,
+        surface_rgb,
+        surface_hover_rgb,
+        border_rgb,
+        focus_border_rgb,
+        accent_rgb,
+        accent_hover_rgb,
+        text_rgb,
+        text_dim_rgb,
+        text_muted_rgb,
+        pane_radius: 10.0,
+        pane_gap: 8.0,
+        pane_header_h: 30.0,
+        sidebar_w: 236.0,
+        font_pt: 13.0,
+        tabbar_h: 38.0,
+    }
+}
+
+/// Default Rex-inspired obsidian + crimson theme (`vein-obsidian`).
+pub fn VeinThemeConfig.defaults() -> VeinThemeConfig {
+    lc_base_geom(
+        0x0B0B0Fu32, // bg_rgb
+        0x101016u32, // sidebar_rgb
+        0x111118u32, // card_rgb
+        0x191922u32, // surface_rgb
+        0x242432u32, // surface_hover_rgb
+        0x252534u32, // border_rgb
+        0xD92648u32, // focus_border_rgb
+        0xD92648u32, // accent_rgb
+        0xEC385Bu32, // accent_hover_rgb
+        0xECEEF4u32, // text_rgb
+        0x9A9EB0u32, // text_dim_rgb
+        0x636778u32, // text_muted_rgb
+    )
+}
+
+/// Ordered list of all 6 built-in curated theme preset names.
+pub fn preset_names() -> Vec<str> {
+    [
+        "vein-obsidian",
+        "rex-midnight",
+        "tokyo-night",
+        "catppuccin-mocha",
+        "gruvbox-dark",
+        "solarized-dark",
+    ]
+}
+
+/// Resolves a user-supplied preset name (trimmed, case-insensitive) to its canonical name.
+pub fn canonical_preset_name(name: str) -> Option<str> {
+    let key: str = std.text.ascii_lower_str(std.text.trim(name))
+    if key == "vein-obsidian" || key == "obsidian" || key == "default" {
+        return .Some("vein-obsidian")
+    }
+    if key == "rex-midnight" || key == "midnight" {
+        return .Some("rex-midnight")
+    }
+    if key == "tokyo-night" || key == "tokyonight" {
+        return .Some("tokyo-night")
+    }
+    if key == "catppuccin-mocha" || key == "catppuccin" || key == "mocha" {
+        return .Some("catppuccin-mocha")
+    }
+    if key == "gruvbox-dark" || key == "gruvbox" {
+        return .Some("gruvbox-dark")
+    }
+    if key == "solarized-dark" || key == "solarized" {
+        return .Some("solarized-dark")
+    }
+    .None
+}
+
+/// Looks up one of the 6 curated built-in theme presets by name.
+pub fn preset_by_name(name: str) -> Option<VeinThemeConfig> {
+    let .Some(canon) = canonical_preset_name(name) else {
+        return .None
+    }
+    if canon == "vein-obsidian" {
+        return .Some(VeinThemeConfig.defaults())
+    }
+    if canon == "rex-midnight" {
+        return .Some(lc_base_geom(
+            0x0E0F12u32, // bg_rgb
+            0x13151Au32, // sidebar_rgb
+            0x16181Eu32, // card_rgb
+            0x1E2129u32, // surface_rgb
+            0x282C37u32, // surface_hover_rgb
+            0x2A2E39u32, // border_rgb
+            0x4C8DFFu32, // focus_border_rgb
+            0x3B82F6u32, // accent_rgb
+            0x60A5FAu32, // accent_hover_rgb
+            0xECEFF4u32, // text_rgb
+            0x9CA3AFu32, // text_dim_rgb
+            0x6B7280u32, // text_muted_rgb
+        ))
+    }
+    if canon == "tokyo-night" {
+        return .Some(lc_base_geom(
+            0x16161Eu32, // bg_rgb
+            0x1A1B26u32, // sidebar_rgb
+            0x1F2335u32, // card_rgb
+            0x24283Bu32, // surface_rgb
+            0x2F3549u32, // surface_hover_rgb
+            0x3B4261u32, // border_rgb
+            0x7AA2F7u32, // focus_border_rgb
+            0x7AA2F7u32, // accent_rgb
+            0x89B4FAu32, // accent_hover_rgb
+            0xC0CAF5u32, // text_rgb
+            0x9AA5CEu32, // text_dim_rgb
+            0x565F89u32, // text_muted_rgb
+        ))
+    }
+    if canon == "catppuccin-mocha" {
+        return .Some(lc_base_geom(
+            0x11111Bu32, // bg_rgb
+            0x181825u32, // sidebar_rgb
+            0x1E1E2Eu32, // card_rgb
+            0x313244u32, // surface_rgb
+            0x45475Au32, // surface_hover_rgb
+            0x45475Au32, // border_rgb
+            0xCBA6F7u32, // focus_border_rgb
+            0xCBA6F7u32, // accent_rgb
+            0xD8BCFAu32, // accent_hover_rgb
+            0xCDD6F4u32, // text_rgb
+            0xA6ADC8u32, // text_dim_rgb
+            0x6C7086u32, // text_muted_rgb
+        ))
+    }
+    if canon == "gruvbox-dark" {
+        return .Some(lc_base_geom(
+            0x1D2021u32, // bg_rgb
+            0x222222u32, // sidebar_rgb
+            0x282828u32, // card_rgb
+            0x3C3836u32, // surface_rgb
+            0x504945u32, // surface_hover_rgb
+            0x504945u32, // border_rgb
+            0xFE8019u32, // focus_border_rgb
+            0xD65D0Eu32, // accent_rgb
+            0xFE8019u32, // accent_hover_rgb
+            0xEBDBB2u32, // text_rgb
+            0xBDAE93u32, // text_dim_rgb
+            0x928374u32, // text_muted_rgb
+        ))
+    }
+    if canon == "solarized-dark" {
+        return .Some(lc_base_geom(
+            0x00212Bu32, // bg_rgb
+            0x002630u32, // sidebar_rgb
+            0x002B36u32, // card_rgb
+            0x073642u32, // surface_rgb
+            0x0D4554u32, // surface_hover_rgb
+            0x194B57u32, // border_rgb
+            0x2AA198u32, // focus_border_rgb
+            0x268BD2u32, // accent_rgb
+            0x2AA198u32, // accent_hover_rgb
+            0xEEE8D5u32, // text_rgb
+            0x93A1A1u32, // text_dim_rgb
+            0x586E75u32, // text_muted_rgb
+        ))
+    }
+    .None
+}
+
+/// Replaces the 12 color fields on `base` with those from `palette`, preserving layout/font metrics.
+pub fn VeinThemeConfig.with_colors_from(base: VeinThemeConfig, palette: VeinThemeConfig) -> VeinThemeConfig {
+    VeinThemeConfig {
+        bg_rgb: palette.bg_rgb,
+        sidebar_rgb: palette.sidebar_rgb,
+        card_rgb: palette.card_rgb,
+        surface_rgb: palette.surface_rgb,
+        surface_hover_rgb: palette.surface_hover_rgb,
+        border_rgb: palette.border_rgb,
+        focus_border_rgb: palette.focus_border_rgb,
+        accent_rgb: palette.accent_rgb,
+        accent_hover_rgb: palette.accent_hover_rgb,
+        text_rgb: palette.text_rgb,
+        text_dim_rgb: palette.text_dim_rgb,
+        text_muted_rgb: palette.text_muted_rgb,
+        ..base
+    }
+}
+
+/// Converts a 0xRRGGBB integer to an opaque `ui.Color`.
+pub fn VeinThemeConfig.color(rgb: u32) -> ui.Color {
+    ui.Color.from_rgb(rgb, 1.0)
+}
+
+/// Converts a 0xRRGGBB integer to a `ui.Color` with custom alpha.
+pub fn VeinThemeConfig.color_alpha(rgb: u32, alpha: f32) -> ui.Color {
+    ui.Color.from_rgb(rgb, alpha)
+}
+
+/// Linearly blends `accent_rgb` into `base_rgb` by `weight_pct` (0..100).
+/// Useful for deriving subtle accent tints and selection highlights for any preset.
+pub fn VeinThemeConfig.tint_rgb(base_rgb: u32, accent_rgb: u32, weight_pct: u32) -> u32 {
+    let w: u32 = if weight_pct > 100u32 { 100u32 } else { weight_pct }
+    let inv: u32 = 100u32 - w
+    let br: u32 = (base_rgb >> 16u32) & 0xFFu32
+    let bg: u32 = (base_rgb >> 8u32) & 0xFFu32
+    let bb: u32 = base_rgb & 0xFFu32
+    let ar: u32 = (accent_rgb >> 16u32) & 0xFFu32
+    let ag: u32 = (accent_rgb >> 8u32) & 0xFFu32
+    let ab: u32 = accent_rgb & 0xFFu32
+    let r: u32 = (br * inv + ar * w + 50u32) / 100u32
+    let g: u32 = (bg * inv + ag * w + 50u32) / 100u32
+    let b: u32 = (bb * inv + ab * w + 50u32) / 100u32
+    ((r & 0xFFu32) << 16u32) | ((g & 0xFFu32) << 8u32) | (b & 0xFFu32)
+}
+
+/// Converts a 0xRRGGBB integer to `vt.Rgb`.
+pub fn rgb_to_vt(rgb: u32) -> vt.Rgb {
+    vt.Rgb {
+        r: ((rgb >> 16u32) & 0xFFu32).to_u8(),
+        g: ((rgb >> 8u32) & 0xFFu32).to_u8(),
+        b: (rgb & 0xFFu32).to_u8(),
+    }
+}
+
+/// Builds a matching `ui.terminal.Theme` from the active `VeinThemeConfig`.
+pub fn VeinThemeConfig.terminal_theme(cfg: VeinThemeConfig) -> ui.terminal.Theme {
+    let base: ui.terminal.Theme = ui.terminal.Theme.dark()
+    let sel_rgb: u32 = VeinThemeConfig.tint_rgb(cfg.card_rgb, cfg.accent_rgb, 78u32)
+    ui.terminal.Theme {
+        bg: rgb_to_vt(cfg.card_rgb),
+        fg: rgb_to_vt(cfg.text_rgb),
+        cursor: rgb_to_vt(cfg.accent_hover_rgb),
+        selection_bg: rgb_to_vt(sel_rgb),
+        ..base
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON encoding & decoding helpers
+// ---------------------------------------------------------------------------
+
+priv fn lc_push_json_str(mut out: std.bytes.Bytes, s: str) {
+    let opts: std.json.PutStrOptions = std.json.PutStrOptions {
+        escape_del: false,
+        escape_non_ascii: false,
+    }
+    std.json.push_str_with(mut out, s, opts)
+}
+
+priv fn lc_push_hex_color(mut out: std.bytes.Bytes, rgb: u32) {
+    out.push_str("\"#")
+    out.push_hex((rgb & 0xFFFFFFu32).to_u64(), 6u64, .Upper)
+    out.push_str("\"")
+}
+
+priv fn lc_push_f32(mut out: std.bytes.Bytes, v: f32) {
+    let s: str = ""
+    let clean: f64 = if std.f32.is_finite(v) { v.to_f64() } else { 0.0 }
+    std.text.push_f64_trimmed(mut s, clean, 2u8)
+    out.push_str(s)
+}
+
+priv fn lc_hex_digit(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_i32() + 10i32 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_i32() + 10i32 }
+    -1i32
+}
+
+/// Parses `"#RRGGBB"`, `"0xRRGGBB"`, `"RRGGBB"`, or `"#RGB"` into a 24-bit RGB integer.
+pub fn parse_hex_rgb(raw: str) -> Option<u32> {
+    let s: str = std.text.trim(raw)
+    let stripped: str = if std.text.starts_with(s, "#") {
+        std.text.strip_prefix(s, "#") catch { _ => s }
+    } else if std.text.starts_with(s, "0x") {
+        std.text.strip_prefix(s, "0x") catch { _ => s }
+    } else if std.text.starts_with(s, "0X") {
+        std.text.strip_prefix(s, "0X") catch { _ => s }
+    } else {
+        s
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(stripped)
+    if bytes.len() == 6u64 {
+        let acc: u32 = 0u32
+        for i in 0u64..6u64 {
+            let d: i32 = lc_hex_digit(bytes[i])
+            if d < 0i32 { return .None }
+            acc = (acc << 4u32) | d.to_u32()
+        }
+        return .Some(acc)
+    }
+    if bytes.len() == 3u64 {
+        let d0: i32 = lc_hex_digit(bytes[0u64])
+        let d1: i32 = lc_hex_digit(bytes[1u64])
+        let d2: i32 = lc_hex_digit(bytes[2u64])
+        if d0 < 0i32 || d1 < 0i32 || d2 < 0i32 { return .None }
+        let r: u32 = d0.to_u32() * 17u32
+        let g: u32 = d1.to_u32() * 17u32
+        let b: u32 = d2.to_u32() * 17u32
+        return .Some((r << 16u32) | (g << 8u32) | b)
+    }
+    .None
+}
+
+priv fn lc_read_rgb_cursor(cur: std.json.Cursor, key: str, alt_key: str, fallback: u32) -> u32 {
+    let field_opt: Option<std.json.Cursor> = match cur.opt_field(key) catch { _ => .None } {
+        .Some(c) => .Some(c),
+        .None => if !alt_key.is_empty() { cur.opt_field(alt_key) catch { _ => .None } } else { .None },
+    }
+    let .Some(fc) = field_opt else { return fallback }
+    let as_s: Result<str, std.json.Bad> = try fc.as_str()
+    if as_s is .Ok(sv) {
+        if parse_hex_rgb(sv) is .Some(rgb) {
+            return rgb
+        }
+        return fallback
+    }
+    let as_u: Result<u64, std.json.Bad> = try fc.as_u64()
+    if as_u is .Ok(uv) {
+        return (uv & 0xFFFFFFu64).to_u32()
+    }
+    fallback
+}
+
+priv fn lc_read_f32_cursor(cur: std.json.Cursor, key: str, lo: f32, hi: f32, fallback: f32) -> f32 {
+    let v_opt: Option<f64> = cur.opt_f64(key) catch { _ => .None }
+    match v_opt {
+        .Some(v) => lc_clamp_f32(v.to_f32(), lo, hi, fallback),
+        .None => fallback,
+    }
+}
+
+priv fn lc_read_bool_cursor(cur: std.json.Cursor, key: str, fallback: bool) -> bool {
+    cur.bool_or(key, fallback) catch { _ => fallback }
+}
+
+priv fn lc_apply_full_json(
+    base: VeinThemeConfig,
+    base_preset: str,
+    base_copy_on_select: bool,
+    base_smart_ctrl_c: bool,
+    json_text: str,
+) -> Result<(VeinThemeConfig, str, bool, bool), str> {
+    let bytes: Vec<u8> = std.bytes.of_str(json_text)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let kind_res: Result<std.json.Kind, std.json.Bad> = try cur.kind()
+    match kind_res {
+        .Ok(k) => {
+            if !(k is .Object) {
+                return .Err("config JSON must be an object")
+            }
+        }
+        .Err(_) => return .Err("invalid JSON syntax"),
+    }
+
+    // Validate the whole object structure before reading fields so broken JSON fails cleanly.
+    let validate_cur: std.json.Cursor = cur
+    let valid_res: Result<(), std.json.Bad> = try validate_cur.skip_value()
+    if valid_res is .Err(_) {
+        return .Err("malformed JSON object")
+    }
+
+    let out: VeinThemeConfig = base
+    let out_preset: str = base_preset.clone()
+
+    // Apply named preset first (if present), then apply explicit field overrides on top.
+    let preset_opt: Option<str> = cur.opt_str("preset") catch { _ => .None }
+    if preset_opt is .Some(pname) && !std.text.trim(pname).is_empty() {
+        let .Some(canon) = canonical_preset_name(pname) else {
+            return .Err("unknown preset '${pname}'")
+        }
+        if preset_by_name(canon) is .Some(pal) {
+            out = VeinThemeConfig.with_colors_from(out, pal)
+            out_preset = canon
+        }
+    }
+
+    out.bg_rgb = lc_read_rgb_cursor(cur, "bg_rgb", "bg", out.bg_rgb)
+    out.sidebar_rgb = lc_read_rgb_cursor(cur, "sidebar_rgb", "sidebar", out.sidebar_rgb)
+    out.card_rgb = lc_read_rgb_cursor(cur, "card_rgb", "card", out.card_rgb)
+    out.surface_rgb = lc_read_rgb_cursor(cur, "surface_rgb", "surface", out.surface_rgb)
+    out.surface_hover_rgb = lc_read_rgb_cursor(cur, "surface_hover_rgb", "surface_hover", out.surface_hover_rgb)
+    out.border_rgb = lc_read_rgb_cursor(cur, "border_rgb", "border", out.border_rgb)
+    out.focus_border_rgb = lc_read_rgb_cursor(cur, "focus_border_rgb", "focus_border", out.focus_border_rgb)
+    out.accent_rgb = lc_read_rgb_cursor(cur, "accent_rgb", "accent", out.accent_rgb)
+    out.accent_hover_rgb = lc_read_rgb_cursor(cur, "accent_hover_rgb", "accent_hover", out.accent_hover_rgb)
+    out.text_rgb = lc_read_rgb_cursor(cur, "text_rgb", "text", out.text_rgb)
+    out.text_dim_rgb = lc_read_rgb_cursor(cur, "text_dim_rgb", "text_dim", out.text_dim_rgb)
+    out.text_muted_rgb = lc_read_rgb_cursor(cur, "text_muted_rgb", "text_muted", out.text_muted_rgb)
+
+    out.pane_radius = lc_read_f32_cursor(cur, "pane_radius", 0.0, 32.0, out.pane_radius)
+    out.pane_gap = lc_read_f32_cursor(cur, "pane_gap", 0.0, 48.0, out.pane_gap)
+    out.pane_header_h = lc_read_f32_cursor(cur, "pane_header_h", 18.0, 64.0, out.pane_header_h)
+    out.sidebar_w = lc_read_f32_cursor(cur, "sidebar_w", 160.0, 480.0, out.sidebar_w)
+    out.font_pt = lc_read_f32_cursor(cur, "font_pt", 8.0, 36.0, out.font_pt)
+    out.tabbar_h = lc_read_f32_cursor(cur, "tabbar_h", 24.0, 64.0, out.tabbar_h)
+
+    let out_copy_on_select: bool = lc_read_bool_cursor(cur, "copy_on_select", base_copy_on_select)
+    let out_smart_ctrl_c: bool = lc_read_bool_cursor(cur, "smart_ctrl_c", base_smart_ctrl_c)
+
+    .Ok((out, out_preset, out_copy_on_select, out_smart_ctrl_c))
+}
+
+/// Applies a full or partial JSON config object onto `base`.
+/// Supports `"preset"`, `"#RRGGBB"` hex strings or numeric values for `*_rgb`, and layout floats.
+pub fn VeinThemeConfig.apply_json(base: VeinThemeConfig, json_text: str) -> Result<VeinThemeConfig, str> {
+    match lc_apply_full_json(base, "vein-obsidian", true, true, json_text) {
+        .Ok((cfg, _, _, _)) => .Ok(cfg),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn lc_format_config_json(
+    cfg: VeinThemeConfig,
+    preset_name: str,
+    copy_on_select: bool,
+    smart_ctrl_c: bool,
+) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(720u64)
+    b.push_str("{\n")
+    if !preset_name.is_empty() {
+        b.push_str("  \"preset\": ")
+        lc_push_json_str(mut b, preset_name)
+        b.push_str(",\n")
+    }
+    b.push_str("  \"bg_rgb\": "); lc_push_hex_color(mut b, cfg.bg_rgb); b.push_str(",\n")
+    b.push_str("  \"sidebar_rgb\": "); lc_push_hex_color(mut b, cfg.sidebar_rgb); b.push_str(",\n")
+    b.push_str("  \"card_rgb\": "); lc_push_hex_color(mut b, cfg.card_rgb); b.push_str(",\n")
+    b.push_str("  \"surface_rgb\": "); lc_push_hex_color(mut b, cfg.surface_rgb); b.push_str(",\n")
+    b.push_str("  \"surface_hover_rgb\": "); lc_push_hex_color(mut b, cfg.surface_hover_rgb); b.push_str(",\n")
+    b.push_str("  \"border_rgb\": "); lc_push_hex_color(mut b, cfg.border_rgb); b.push_str(",\n")
+    b.push_str("  \"focus_border_rgb\": "); lc_push_hex_color(mut b, cfg.focus_border_rgb); b.push_str(",\n")
+    b.push_str("  \"accent_rgb\": "); lc_push_hex_color(mut b, cfg.accent_rgb); b.push_str(",\n")
+    b.push_str("  \"accent_hover_rgb\": "); lc_push_hex_color(mut b, cfg.accent_hover_rgb); b.push_str(",\n")
+    b.push_str("  \"text_rgb\": "); lc_push_hex_color(mut b, cfg.text_rgb); b.push_str(",\n")
+    b.push_str("  \"text_dim_rgb\": "); lc_push_hex_color(mut b, cfg.text_dim_rgb); b.push_str(",\n")
+    b.push_str("  \"text_muted_rgb\": "); lc_push_hex_color(mut b, cfg.text_muted_rgb); b.push_str(",\n")
+    b.push_str("  \"pane_radius\": "); lc_push_f32(mut b, cfg.pane_radius); b.push_str(",\n")
+    b.push_str("  \"pane_gap\": "); lc_push_f32(mut b, cfg.pane_gap); b.push_str(",\n")
+    b.push_str("  \"pane_header_h\": "); lc_push_f32(mut b, cfg.pane_header_h); b.push_str(",\n")
+    b.push_str("  \"sidebar_w\": "); lc_push_f32(mut b, cfg.sidebar_w); b.push_str(",\n")
+    b.push_str("  \"font_pt\": "); lc_push_f32(mut b, cfg.font_pt); b.push_str(",\n")
+    b.push_str("  \"tabbar_h\": "); lc_push_f32(mut b, cfg.tabbar_h); b.push_str(",\n")
+    b.push_str("  \"copy_on_select\": "); b.push_str(if copy_on_select { "true" } else { "false" }); b.push_str(",\n")
+    b.push_str("  \"smart_ctrl_c\": "); b.push_str(if smart_ctrl_c { "true" } else { "false" }); b.push_str("\n")
+    b.push_str("}\n")
+    b.to_str() catch { _ => "{}\n" }
+}
+
+/// Serializes `VeinThemeConfig` to clean pretty-printed JSON (with default behavior toggles).
+pub fn VeinThemeConfig.to_json(cfg: VeinThemeConfig, preset_name: str) -> str {
+    lc_format_config_json(cfg, preset_name, true, true)
+}
+
+// ---------------------------------------------------------------------------
+// Path resolution helpers
+// ---------------------------------------------------------------------------
+
+/// Resolves Vein's runtime directory (`$XDG_RUNTIME_DIR/vein`, falling back to
+/// `/run/user/<uid>/vein` or `/tmp/vein`).
+pub fn vein_runtime_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(dir) && !dir.is_empty() {
+        return "${dir}/vein"
+    }
+    match std.os.current_euid() {
+        .Some(uid) => "/run/user/${uid}/vein",
+        .None => "/tmp/vein",
+    }
+}
+
+/// Resolves `~/.config/vein/config.json` (honoring `$XDG_CONFIG_HOME`).
+pub fn default_vein_config_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(cfg) && !cfg.is_empty() {
+        return "${cfg}/vein/config.json"
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        return "${home}/.config/vein/config.json"
+    }
+    "/tmp/vein-config.json"
+}
+
+/// Resolves `$XDG_RUNTIME_DIR/vein/state.json`.
+pub fn default_vein_state_path() -> str needs { std.sys.Env } {
+    "${vein_runtime_dir()}/state.json"
+}
+
+priv fn lc_ensure_parent_dir(path: str) needs { std.sys.Fs } {
+    let parent_res: Result<str, std.NotFound> = try std.path.parent(path)
+    if parent_res is .Ok(parent) && !parent.is_empty() {
+        let _ = try std.sys.Fs.make_dir_all(parent)
+    }
+}
+
+/// Writes the default `vein-obsidian` configuration JSON to `path` (creating parent dirs).
+pub fn write_default_vein_config(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    lc_ensure_parent_dir(path)
+    let text: str = VeinThemeConfig.defaults().to_json("vein-obsidian")
+    let res: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, std.bytes.of_str(text))
+    match res {
+        .Ok(_) => .Ok(()),
+        .Err(_) => .Err("failed to write ${path}"),
+    }
+}
+
+/// Ensures `~/.config/vein/config.json` exists, writing defaults if missing.
+pub fn ensure_default_vein_config() -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let path: str = default_vein_config_path()
+    let ex: bool = std.sys.Fs.exists(path) catch { _ => false }
+    if !ex {
+        write_default_vein_config(path)?
+    }
+    .Ok(path)
+}
+
+// ---------------------------------------------------------------------------
+// VeinLiveConfig — mtime-polled hot-reloading config holder
+// ---------------------------------------------------------------------------
+
+pub struct VeinLiveConfig {
+    pub path: str,
+    pub preset_name: str,
+    pub theme: VeinThemeConfig,
+    pub copy_on_select: bool = true,
+    pub smart_ctrl_c: bool = true,
+    pub last_poll_ns: u64,
+    pub last_mtime_ns: i64,
+    pub last_size: u64,
+    pub file_present: bool,
+    pub last_error: Option<str>,
+}
+
+/// Opens `~/.config/vein/config.json` (using defaults if absent) and loads initial config.
+pub fn VeinLiveConfig.open(now_ns: u64) -> VeinLiveConfig needs { std.sys.Env, std.sys.Fs } {
+    let path: str = default_vein_config_path()
+    VeinLiveConfig.open_path(path, now_ns)
+}
+
+/// Opens a specific config JSON path and performs an initial load.
+pub fn VeinLiveConfig.open_path(path: str, now_ns: u64) -> VeinLiveConfig needs { std.sys.Fs } {
+    let lc: VeinLiveConfig = VeinLiveConfig {
+        path: path.clone(),
+        preset_name: "vein-obsidian",
+        theme: VeinThemeConfig.defaults(),
+        copy_on_select: true,
+        smart_ctrl_c: true,
+        last_poll_ns: now_ns,
+        last_mtime_ns: 0i64,
+        last_size: 0u64,
+        file_present: false,
+        last_error: .None,
+    }
+    let _ = lc.reload_now()
+    lc
+}
+
+/// Serializes the active `VeinLiveConfig` (including `copy_on_select` & `smart_ctrl_c`) to JSON.
+pub fn VeinLiveConfig.to_json(lc: VeinLiveConfig) -> str {
+    lc_format_config_json(lc.theme, lc.preset_name, lc.copy_on_select, lc.smart_ctrl_c)
+}
+
+/// Forces an immediate reload from disk. Returns `true` if effective theme or behavior settings changed.
+pub fn VeinLiveConfig.reload_now(mut lc: VeinLiveConfig) -> bool needs { std.sys.Fs } {
+    let old_theme: VeinThemeConfig = lc.theme
+    let old_copy_on_select: bool = lc.copy_on_select
+    let old_smart_ctrl_c: bool = lc.smart_ctrl_c
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(lc.path)
+    let .Ok(st) = st_res else {
+        lc.file_present = false
+        lc.last_mtime_ns = 0i64
+        lc.last_size = 0u64
+        lc.last_error = .None
+        lc.theme = VeinThemeConfig.defaults()
+        lc.preset_name = "vein-obsidian"
+        lc.copy_on_select = true
+        lc.smart_ctrl_c = true
+        return lc.theme != old_theme || lc.copy_on_select != old_copy_on_select || lc.smart_ctrl_c != old_smart_ctrl_c
+    }
+
+    lc.file_present = true
+    lc.last_mtime_ns = st.modified.ns
+    lc.last_size = st.len
+
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(lc.path)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(text) = raw_opt else {
+        lc.last_error = .Some("failed to read ${lc.path}")
+        return false
+    }
+
+    match lc_apply_full_json(VeinThemeConfig.defaults(), "vein-obsidian", true, true, text) {
+        .Ok((next_theme, next_preset, next_cos, next_scc)) => {
+            lc.theme = next_theme
+            lc.preset_name = next_preset
+            lc.copy_on_select = next_cos
+            lc.smart_ctrl_c = next_scc
+            lc.last_error = .None
+            lc.theme != old_theme || lc.copy_on_select != old_copy_on_select || lc.smart_ctrl_c != old_smart_ctrl_c
+        }
+        .Err(msg) => {
+            lc.last_error = .Some(msg)
+            false
+        }
+    }
+}
+
+/// Polls `stat()` mtime/size every ~200ms and reloads automatically if changed.
+/// Returns `true` when `lc.theme` or behavior settings were updated so the caller can repaint/sync immediately.
+pub fn VeinLiveConfig.poll(mut lc: VeinLiveConfig, now_ns: u64) -> bool needs { std.sys.Fs } {
+    if now_ns >= lc.last_poll_ns && (now_ns - lc.last_poll_ns) < VEIN_CONFIG_POLL_INTERVAL_NS {
+        return false
+    }
+    lc.last_poll_ns = now_ns
+
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(lc.path)
+    match st_res {
+        .Ok(st) => {
+            if !lc.file_present || st.modified.ns != lc.last_mtime_ns || st.len != lc.last_size {
+                return lc.reload_now()
+            }
+            false
+        }
+        .Err(_) => {
+            if lc.file_present {
+                return lc.reload_now()
+            }
+            false
+        }
+    }
+}
+
+/// Applies a partial JSON override in memory (e.g. from `LiveCtrl` `set <json>`).
+/// Supports theme colors, layout numbers, `"preset"`, `"copy_on_select"`, and `"smart_ctrl_c"`.
+/// Returns `.Ok(changed)` on success or `.Err(reason)` on malformed JSON / unknown preset.
+pub fn VeinLiveConfig.apply_override_json(mut lc: VeinLiveConfig, json_text: str) -> Result<bool, str> {
+    let old_theme: VeinThemeConfig = lc.theme
+    let old_cos: bool = lc.copy_on_select
+    let old_scc: bool = lc.smart_ctrl_c
+    let (next_theme, next_preset, next_cos, next_scc) =
+        lc_apply_full_json(lc.theme, lc.preset_name, lc.copy_on_select, lc.smart_ctrl_c, json_text)?
+    lc.theme = next_theme
+    lc.preset_name = next_preset
+    lc.copy_on_select = next_cos
+    lc.smart_ctrl_c = next_scc
+    lc.last_error = .None
+    .Ok(lc.theme != old_theme || lc.copy_on_select != old_cos || lc.smart_ctrl_c != old_scc)
+}
+
+/// Alias for `VeinLiveConfig.apply_override_json` (live `set <json>` patches).
+pub fn VeinLiveConfig.apply_live_patch(mut lc: VeinLiveConfig, json_text: str) -> Result<bool, str> {
+    lc.apply_override_json(json_text)
+}
+
+/// Switches the active color palette in memory to one of the 6 built-in presets,
+/// keeping the user's current layout & font metrics intact.
+pub fn VeinLiveConfig.apply_preset(mut lc: VeinLiveConfig, name: str) -> Result<bool, str> {
+    let .Some(canon) = canonical_preset_name(name) else {
+        return .Err("unknown preset '${name}'")
+    }
+    let .Some(pal) = preset_by_name(canon) else {
+        return .Err("unknown preset '${name}'")
+    }
+    let old_theme: VeinThemeConfig = lc.theme
+    lc.theme = VeinThemeConfig.with_colors_from(lc.theme, pal)
+    lc.preset_name = canon
+    lc.last_error = .None
+    .Ok(lc.theme != old_theme)
+}
+
+/// Writes the default config file to `lc.path` if it does not yet exist.
+/// Returns `.Ok(true)` if newly written, `.Ok(false)` if already present.
+pub fn VeinLiveConfig.write_default_if_missing(lc: VeinLiveConfig) -> Result<bool, str> needs { std.sys.Fs } {
+    let ex: bool = std.sys.Fs.exists(lc.path) catch { _ => false }
+    if ex {
+        return .Ok(false)
+    }
+    write_default_vein_config(lc.path)?
+    .Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// VeinSavedState — state preservation across binary hot-swap (exit code 42)
+// ---------------------------------------------------------------------------
+
+pub struct VeinSavedState {
+    pub session_id: str,
+    pub window_id: str,
+    pub show_sidebar: bool,
+    pub watch_mode: bool,
+    pub win_w: f32,
+    pub win_h: f32,
+    pub font_pt: f32,
+    pub theme_preset: str = "",
+}
+
+pub fn VeinSavedState.to_json(st: VeinSavedState) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("{\"session_id\":")
+    lc_push_json_str(mut b, st.session_id)
+    b.push_str(",\"window_id\":")
+    lc_push_json_str(mut b, st.window_id)
+    b.push_str(",\"show_sidebar\":")
+    b.push_str(if st.show_sidebar { "true" } else { "false" })
+    b.push_str(",\"watch_mode\":")
+    b.push_str(if st.watch_mode { "true" } else { "false" })
+    b.push_str(",\"win_w\":")
+    lc_push_f32(mut b, st.win_w)
+    b.push_str(",\"win_h\":")
+    lc_push_f32(mut b, st.win_h)
+    b.push_str(",\"font_pt\":")
+    lc_push_f32(mut b, st.font_pt)
+    if !st.theme_preset.is_empty() {
+        b.push_str(",\"theme_preset\":")
+        lc_push_json_str(mut b, st.theme_preset)
+    }
+    b.push_str("}\n")
+    b.to_str() catch { _ => "{}\n" }
+}
+
+pub fn VeinSavedState.from_json(text: str) -> Option<VeinSavedState> {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let kind_res: Result<std.json.Kind, std.json.Bad> = try cur.kind()
+    match kind_res {
+        .Ok(k) => if !(k is .Object) { return .None },
+        .Err(_) => return .None,
+    }
+    let session_id: str = cur.str_or("session_id", "") catch { _ => "" }
+    let window_id: str = cur.str_or("window_id", "") catch { _ => "" }
+    let show_sidebar: bool = cur.bool_or("show_sidebar", true) catch { _ => true }
+    let watch_mode: bool = cur.bool_or("watch_mode", false) catch { _ => false }
+    let win_w: f32 = lc_read_f32_cursor(cur, "win_w", 320.0, 7680.0, 1320.0)
+    let win_h: f32 = lc_read_f32_cursor(cur, "win_h", 240.0, 4320.0, 840.0)
+    let font_pt: f32 = lc_read_f32_cursor(cur, "font_pt", 8.0, 36.0, 13.0)
+    let theme_preset: str = cur.str_or("theme_preset", "") catch { _ => "" }
+    .Some(VeinSavedState {
+        session_id,
+        window_id,
+        show_sidebar,
+        watch_mode,
+        win_w,
+        win_h,
+        font_pt,
+        theme_preset,
+    })
+}
+
+/// Atomically writes `st` to `path` (creating parent directories as needed).
+pub fn VeinSavedState.save_to(st: VeinSavedState, path: str) -> Result<(), str> needs { std.sys.Fs } {
+    lc_ensure_parent_dir(path)
+    let text: str = st.to_json()
+    let tmp_path: str = "${path}.tmp"
+    let w_res: Result<(), std.sys.IoError> = try std.sys.Fs.write(tmp_path, std.bytes.of_str(text))
+    if w_res is .Ok(_) {
+        let r_res: Result<(), std.sys.IoError> = try std.sys.Fs.rename(tmp_path, path)
+        if r_res is .Ok(_) {
+            return .Ok(())
+        }
+        let _ = try std.sys.Fs.remove(tmp_path)
+    }
+    let direct: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, std.bytes.of_str(text))
+    match direct {
+        .Ok(_) => .Ok(()),
+        .Err(_) => .Err("failed to write ${path}"),
+    }
+}
+
+/// Saves hot-swap state to `$XDG_RUNTIME_DIR/vein/state.json`.
+pub fn VeinSavedState.save(st: VeinSavedState) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+    let path: str = default_vein_state_path()
+    st.save_to(path)
+}
+
+/// Loads saved state from `path`, returning `.None` if absent or unreadable.
+pub fn VeinSavedState.load_from(path: str) -> Option<VeinSavedState> needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(text) = raw_opt else { return .None }
+    VeinSavedState.from_json(text)
+}
+
+/// Loads saved state from `$XDG_RUNTIME_DIR/vein/state.json`.
+pub fn VeinSavedState.load() -> Option<VeinSavedState> needs { std.sys.Env, std.sys.Fs } {
+    let path: str = default_vein_state_path()
+    VeinSavedState.load_from(path)
+}
+
+/// Loads saved state from `path` and removes the file so subsequent cold starts stay clean.
+pub fn VeinSavedState.take_from(path: str) -> Option<VeinSavedState> needs { std.sys.Fs } {
+    let loaded: Option<VeinSavedState> = VeinSavedState.load_from(path)
+    if loaded is .Some(_) {
+        let _ = try std.sys.Fs.remove(path)
+    }
+    loaded
+}
+
+/// Loads and consumes `$XDG_RUNTIME_DIR/vein/state.json` (one-shot hot-swap restore).
+pub fn VeinSavedState.take() -> Option<VeinSavedState> needs { std.sys.Env, std.sys.Fs } {
+    let path: str = default_vein_state_path()
+    VeinSavedState.take_from(path)
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests for VeinLiveConfig copy/paste settings & selection contrast
+// ---------------------------------------------------------------------------
+
+test "VeinLiveConfig defaults, JSON roundtrip, and live patches for copy_on_select and smart_ctrl_c" {
+    provide { std.sys.SystemFs } {
+        let cfg_path: str = "/tmp/vein-live-config-unit-test/config.json"
+        let _ = try std.sys.Fs.remove(cfg_path)
+        let lc: VeinLiveConfig = VeinLiveConfig.open_path(cfg_path, 1_000_000_000u64)
+        assert lc.copy_on_select
+        assert lc.smart_ctrl_c
+
+        let default_json: str = lc.to_json()
+        assert default_json.contains("\"copy_on_select\": true")
+        assert default_json.contains("\"smart_ctrl_c\": true")
+
+        // Patch only copy_on_select -> false, preserving smart_ctrl_c and theme.
+        let .Ok(ch1) = lc.apply_live_patch("{\"copy_on_select\":false}") else { assert false; return }
+        assert ch1
+        assert !lc.copy_on_select
+        assert lc.smart_ctrl_c
+
+        // Patch smart_ctrl_c -> false + pane_radius -> 12.
+        let .Ok(ch2) = lc.apply_override_json("{\"smart_ctrl_c\":false,\"pane_radius\":12}") else { assert false; return }
+        assert ch2
+        assert !lc.copy_on_select
+        assert !lc.smart_ctrl_c
+        assert lc.theme.pane_radius == 12.0
+
+        // Serialized JSON reflects live toggles and reloads cleanly from disk.
+        let saved_json: str = lc.to_json()
+        assert saved_json.contains("\"copy_on_select\": false")
+        assert saved_json.contains("\"smart_ctrl_c\": false")
+
+        let _ = try std.sys.Fs.make_dir_all("/tmp/vein-live-config-unit-test")
+        let _ = try std.sys.Fs.write(cfg_path, std.bytes.of_str(saved_json))
+        let lc2: VeinLiveConfig = VeinLiveConfig.open_path(cfg_path, 2_000_000_000u64)
+        assert lc2.file_present
+        assert !lc2.copy_on_select
+        assert !lc2.smart_ctrl_c
+        assert lc2.theme.pane_radius == 12.0
+
+        let _ = try std.sys.Fs.remove_tree("/tmp/vein-live-config-unit-test")
+    }
+}
+
+test "VeinThemeConfig.terminal_theme uses high-contrast 78% selection tint" {
+    let obs: VeinThemeConfig = VeinThemeConfig.defaults()
+    let tt: ui.terminal.Theme = obs.terminal_theme()
+    // 78% blend of #111118 -> #D92648 yields R=173 (0xAD), clearly legible over dark obsidian.
+    assert tt.selection_bg.r >= 165u8 && tt.selection_bg.r <= 180u8
+    assert tt.selection_bg.r > tt.bg.r + 140u8
+}

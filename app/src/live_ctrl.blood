@@ -1,0 +1,1674 @@
+/// Non-blocking Unix-domain control socket (`$XDG_RUNTIME_DIR/vein/control.sock`)
+/// for live introspection (`state`, `inspect`), event-routing trace ring (`trace`),
+/// programmatic input injection (`inject`), theme/config hot-reload (`reload`, `set`, `theme`),
+/// screenshots (`screenshot`), and state-preserving binary hot-swap (`restart` -> exit code 42).
+namespace vein
+
+/// Exit code emitted by Vein on `restart` so `dev.sh` immediately relaunches the new binary.
+pub const VEIN_RESTART_EXIT_CODE: u8 = 42u8
+
+/// Maximum retained entries in `EventTraceRing`.
+pub const CTRL_TRACE_CAP: u64 = 64u64
+
+priv const CTRL_MAX_CONNS: u64 = 16u64
+priv const CTRL_MAX_LINE_BYTES: u64 = 16_384u64
+priv const CTRL_READ_CHUNK: u64 = 1_024u64
+priv const CTRL_CONN_TIMEOUT_NS: u64 = 2_000_000_000u64
+
+/// Resolves `$XDG_RUNTIME_DIR/vein/control.sock`.
+pub fn default_vein_control_socket_path() -> str needs { std.sys.Env } {
+    "${vein_runtime_dir()}/control.sock"
+}
+
+// ---------------------------------------------------------------------------
+// Command types: trace, inject, inspect, and control-socket dispatch
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum LiveTraceOp {
+    On,
+    Off,
+    Dump,
+    Clear,
+}
+
+/// Programmatic input event decoded from `inject ...` control commands or scripted tests.
+pub enum LiveInjectAction {
+    Key { code: i32, mods: u32 },
+    Text { text: str },
+    Click { x: f32, y: f32, mods: u32 },
+    Down { x: f32, y: f32, mods: u32 },
+    Move { x: f32, y: f32, mods: u32 },
+    Up { x: f32, y: f32, mods: u32 },
+    Scroll { x: f32, y: f32, dx: f32, dy: f32, mods: u32 },
+    Resize { w: f32, h: f32 },
+}
+
+/// Command decoded from a control-socket client line that requires main-loop action.
+/// `ping`, `help`, and malformed lines are answered automatically inside `LiveCtrl.poll`.
+pub enum LiveCtrlCmd {
+    State { conn_fd: i32 },
+    Inspect { conn_fd: i32 },
+    Trace { conn_fd: i32, op: LiveTraceOp },
+    Inject { conn_fd: i32, action: LiveInjectAction },
+    Reload { conn_fd: i32 },
+    Set { conn_fd: i32, json: str },
+    Theme { conn_fd: i32, name: str },
+    Screenshot { conn_fd: i32, path: str },
+    Restart { conn_fd: i32 },
+    View { conn_fd: i32, mode: str },
+    MissionTab { conn_fd: i32, tab: str },
+    CoordPost { conn_fd: i32, kind: str, agent: str, text: str },
+    CoordTask { conn_fd: i32, lane: str, agent: str, title: str },
+    CoordStatus { conn_fd: i32 },
+    LogEmit { conn_fd: i32, level: str, source: str, msg: str },
+    LogsTail { conn_fd: i32, limit: u64 },
+    LayoutSmartSplit { conn_fd: i32 },
+    LayoutRebalance { conn_fd: i32 },
+}
+
+// ---------------------------------------------------------------------------
+// EventTraceRing — bounded 64-entry event routing tracer
+// ---------------------------------------------------------------------------
+
+pub struct EventTraceEntry {
+    pub seq: u64,
+    pub kind: u32,
+    pub mods: u32,
+    pub a: i32,
+    pub b: i32,
+    pub route: str,
+    pub detail: str,
+}
+
+pub struct EventTraceRing {
+    pub enabled: bool,
+    pub next_seq: u64,
+    pub entries: Vec<EventTraceEntry>,
+}
+
+/// Human-readable name for a `ui.engine.EV_*` event kind.
+pub fn live_event_kind_name(kind: u32) -> str {
+    if kind == ui.engine.EV_TICK { return "EV_TICK" }
+    if kind == ui.engine.EV_RESIZE { return "EV_RESIZE" }
+    if kind == ui.engine.EV_MOVE { return "EV_MOVE" }
+    if kind == ui.engine.EV_DOWN { return "EV_DOWN" }
+    if kind == ui.engine.EV_UP { return "EV_UP" }
+    if kind == ui.engine.EV_SCROLL { return "EV_SCROLL" }
+    if kind == ui.engine.EV_KEY { return "EV_KEY" }
+    if kind == ui.engine.EV_TEXT { return "EV_TEXT" }
+    if kind == ui.engine.EV_MENU { return "EV_MENU" }
+    if kind == ui.engine.EV_QUIT { return "EV_QUIT" }
+    if kind == ui.engine.EV_HOTKEY { return "EV_HOTKEY" }
+    if kind == ui.engine.EV_BLUR { return "EV_BLUR" }
+    if kind == ui.engine.EV_FOCUS { return "EV_FOCUS" }
+    if kind == ui.engine.EV_MODS { return "EV_MODS" }
+    if kind == ui.engine.EV_PREEDIT { return "EV_PREEDIT" }
+    if kind == ui.engine.EV_COMMIT { return "EV_COMMIT" }
+    if kind == ui.engine.EV_A11Y_ACTION { return "EV_A11Y_ACTION" }
+    if kind == ui.engine.EV_KEY_UP { return "EV_KEY_UP" }
+    "EV_${kind}"
+}
+
+pub fn EventTraceRing.new() -> EventTraceRing {
+    EventTraceRing {
+        enabled: false,
+        next_seq: 1u64,
+        entries: Vec.with_capacity<EventTraceEntry>(CTRL_TRACE_CAP),
+    }
+}
+
+pub fn EventTraceRing.set_enabled(mut ring: EventTraceRing, on: bool) {
+    ring.enabled = on
+}
+
+pub fn EventTraceRing.clear(mut ring: EventTraceRing) {
+    ring.entries = Vec.with_capacity<EventTraceEntry>(CTRL_TRACE_CAP)
+    ring.next_seq = 1u64
+}
+
+pub fn EventTraceRing.record_raw(
+    mut ring: EventTraceRing,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    route: str,
+    detail: str,
+) {
+    if !ring.enabled {
+        return
+    }
+    let seq: u64 = ring.next_seq
+    ring.next_seq += 1u64
+    if ring.entries.len() >= CTRL_TRACE_CAP {
+        // Shift left by 1 keeping chronological oldest -> newest order.
+        let prev: Vec<EventTraceEntry> = std.mem.replace(mut ring.entries, Vec.with_capacity<EventTraceEntry>(CTRL_TRACE_CAP))
+        for i in 1u64..prev.len() {
+            ring.entries.push(EventTraceEntry {
+                seq: prev[i].seq,
+                kind: prev[i].kind,
+                mods: prev[i].mods,
+                a: prev[i].a,
+                b: prev[i].b,
+                route: prev[i].route.clone(),
+                detail: prev[i].detail.clone(),
+            })
+        }
+    }
+    ring.entries.push(EventTraceEntry {
+        seq,
+        kind,
+        mods,
+        a,
+        b,
+        route: route.clone(),
+        detail: detail.clone(),
+    })
+}
+
+pub fn EventTraceRing.record(mut ring: EventTraceRing, ev: ui.engine.HostEvent, route: str, detail: str) {
+    ring.record_raw(ev.kind, ev.mods, ev.a, ev.b, route, detail)
+}
+
+priv fn ctrl_push_json_str(mut out: std.bytes.Bytes, s: str) {
+    let opts: std.json.PutStrOptions = std.json.PutStrOptions {
+        escape_del: false,
+        escape_non_ascii: false,
+    }
+    std.json.push_str_with(mut out, s, opts)
+}
+
+priv fn ctrl_push_f32(mut out: std.bytes.Bytes, v: f32) {
+    let s: str = ""
+    let clean: f64 = if std.f32.is_finite(v) { v.to_f64() } else { 0.0 }
+    std.text.push_f64_trimmed(mut s, clean, 2u8)
+    out.push_str(s)
+}
+
+priv fn ctrl_push_rect(mut out: std.bytes.Bytes, r: RexRect) {
+    out.push_str("{\"x\":")
+    ctrl_push_f32(mut out, r.x)
+    out.push_str(",\"y\":")
+    ctrl_push_f32(mut out, r.y)
+    out.push_str(",\"w\":")
+    ctrl_push_f32(mut out, r.w)
+    out.push_str(",\"h\":")
+    ctrl_push_f32(mut out, r.h)
+    out.push_str("}")
+}
+
+/// Serializes the trace ring to a single-line JSON object.
+pub fn EventTraceRing.to_json(ring: EventTraceRing) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + ring.entries.len() * 96u64)
+    b.push_str("{\"enabled\":")
+    b.push_str(if ring.enabled { "true" } else { "false" })
+    b.push_str(",\"count\":")
+    b.push_u64(ring.entries.len())
+    b.push_str(",\"cap\":")
+    b.push_u64(CTRL_TRACE_CAP)
+    b.push_str(",\"entries\":[")
+    for i in 0u64..ring.entries.len() {
+        if i > 0u64 { b.push_str(",") }
+        let e = ring.entries[i]
+        b.push_str("{\"seq\":")
+        b.push_u64(e.seq)
+        b.push_str(",\"kind\":")
+        b.push_u64(e.kind.to_u64())
+        b.push_str(",\"kind_name\":")
+        ctrl_push_json_str(mut b, live_event_kind_name(e.kind))
+        b.push_str(",\"mods\":")
+        b.push_u64(e.mods.to_u64())
+        b.push_str(",\"a\":")
+        b.push_i64(e.a.to_i64())
+        b.push_str(",\"b\":")
+        b.push_i64(e.b.to_i64())
+        b.push_str(",\"route\":")
+        ctrl_push_json_str(mut b, e.route)
+        b.push_str(",\"detail\":")
+        ctrl_push_json_str(mut b, e.detail)
+        b.push_str("}")
+    }
+    b.push_str("]}")
+    b.to_str() catch { _ => "{}" }
+}
+
+// ---------------------------------------------------------------------------
+// LiveInspectSnapshot — rich JSON serializer for the `inspect` command
+// ---------------------------------------------------------------------------
+
+pub struct LiveInspectPane {
+    pub block_id: str,
+    pub label: str,
+    pub title: str,
+    pub card_rect: RexRect,
+    pub term_rect: RexRect,
+    pub term_cols: u64,
+    pub term_rows: u64,
+    pub rex_cols: u64,
+    pub rex_rows: u64,
+    pub scrollback_lines: u64,
+    pub scroll_offset: u64,
+    pub alt_screen: bool,
+    pub mouse_mode: str,
+    pub focused: bool,
+    pub cursor_row: u64,
+    pub cursor_col: u64,
+    pub hydrated: bool,
+    pub data_open: bool,
+    pub top_line: str,
+    pub bottom_line: str,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub cwd: str = "",
+    pub hovered_link: str = "",
+}
+
+pub struct LiveInspectSnapshot {
+    pub connected: bool,
+    pub session_id: str,
+    pub window_id: str,
+    pub focused_block_id: str,
+    pub zoomed_block_id: str,
+    pub win_w: f32,
+    pub win_h: f32,
+    pub sidebar_w: f32,
+    pub topbar_h: f32,
+    pub workspace_rect: RexRect,
+    pub show_sidebar: bool,
+    pub watch_mode: bool,
+    pub is_focused: bool,
+    pub font_pt: f32,
+    pub theme_preset: str,
+    pub palette_open: bool,
+    pub palette_query: str,
+    pub prompt_kind: str,
+    pub split_dragging: bool,
+    pub term_drag_block: str,
+    pub ptr_x: f32,
+    pub ptr_y: f32,
+    pub trace_enabled: bool,
+    pub trace_count: u64,
+    pub panes: Vec<LiveInspectPane>,
+    pub workspace_mode: str = "terminals",
+    pub mission_tab: str = "topology",
+    pub log_count: u64 = 0u64,
+    pub coord_count: u64 = 0u64,
+    pub lua_action_count: u64 = 0u64,
+    pub active_prompt_open: bool = false,
+}
+
+/// Top-level convenience alias for `LiveInspectSnapshot.to_json`.
+pub fn format_inspect_json(snap: LiveInspectSnapshot) -> str {
+    snap.to_json()
+}
+
+/// Serializes a full `LiveInspectSnapshot` to a single-line JSON string.
+pub fn LiveInspectSnapshot.to_json(snap: LiveInspectSnapshot) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64 + snap.panes.len() * 320u64)
+    b.push_str("{\"connected\":")
+    b.push_str(if snap.connected { "true" } else { "false" })
+    b.push_str(",\"session_id\":")
+    ctrl_push_json_str(mut b, snap.session_id)
+    b.push_str(",\"window_id\":")
+    ctrl_push_json_str(mut b, snap.window_id)
+    b.push_str(",\"focused_block_id\":")
+    ctrl_push_json_str(mut b, snap.focused_block_id)
+    b.push_str(",\"zoomed_block_id\":")
+    ctrl_push_json_str(mut b, snap.zoomed_block_id)
+    b.push_str(",\"workspace_mode\":")
+    ctrl_push_json_str(mut b, snap.workspace_mode)
+    b.push_str(",\"mission_tab\":")
+    ctrl_push_json_str(mut b, snap.mission_tab)
+    b.push_str(",\"log_count\":")
+    b.push_u64(snap.log_count)
+    b.push_str(",\"coord_count\":")
+    b.push_u64(snap.coord_count)
+    b.push_str(",\"lua_action_count\":")
+    b.push_u64(snap.lua_action_count)
+    b.push_str(",\"active_prompt_open\":")
+    b.push_str(if snap.active_prompt_open { "true" } else { "false" })
+    b.push_str(",\"window\":{\"w\":")
+    ctrl_push_f32(mut b, snap.win_w)
+    b.push_str(",\"h\":")
+    ctrl_push_f32(mut b, snap.win_h)
+    b.push_str(",\"sidebar_w\":")
+    ctrl_push_f32(mut b, snap.sidebar_w)
+    b.push_str(",\"topbar_h\":")
+    ctrl_push_f32(mut b, snap.topbar_h)
+    b.push_str(",\"workspace_rect\":")
+    ctrl_push_rect(mut b, snap.workspace_rect)
+    b.push_str(",\"show_sidebar\":")
+    b.push_str(if snap.show_sidebar { "true" } else { "false" })
+    b.push_str(",\"watch_mode\":")
+    b.push_str(if snap.watch_mode { "true" } else { "false" })
+    b.push_str(",\"is_focused\":")
+    b.push_str(if snap.is_focused { "true" } else { "false" })
+    b.push_str(",\"font_pt\":")
+    ctrl_push_f32(mut b, snap.font_pt)
+    b.push_str(",\"theme_preset\":")
+    ctrl_push_json_str(mut b, snap.theme_preset)
+    b.push_str("},\"overlays\":{\"palette_open\":")
+    b.push_str(if snap.palette_open { "true" } else { "false" })
+    b.push_str(",\"palette_query\":")
+    ctrl_push_json_str(mut b, snap.palette_query)
+    b.push_str(",\"prompt_kind\":")
+    ctrl_push_json_str(mut b, snap.prompt_kind)
+    b.push_str("},\"drag\":{\"split_dragging\":")
+    b.push_str(if snap.split_dragging { "true" } else { "false" })
+    b.push_str(",\"term_drag_block\":")
+    ctrl_push_json_str(mut b, snap.term_drag_block)
+    b.push_str(",\"ptr_x\":")
+    ctrl_push_f32(mut b, snap.ptr_x)
+    b.push_str(",\"ptr_y\":")
+    ctrl_push_f32(mut b, snap.ptr_y)
+    b.push_str("},\"trace\":{\"enabled\":")
+    b.push_str(if snap.trace_enabled { "true" } else { "false" })
+    b.push_str(",\"count\":")
+    b.push_u64(snap.trace_count)
+    b.push_str("},\"panes\":[")
+
+    for i in 0u64..snap.panes.len() {
+        if i > 0u64 { b.push_str(",") }
+        let p = snap.panes[i]
+        b.push_str("{\"block_id\":")
+        ctrl_push_json_str(mut b, p.block_id)
+        b.push_str(",\"label\":")
+        ctrl_push_json_str(mut b, p.label)
+        b.push_str(",\"title\":")
+        ctrl_push_json_str(mut b, p.title)
+        b.push_str(",\"card_rect\":")
+        ctrl_push_rect(mut b, p.card_rect)
+        b.push_str(",\"term_rect\":")
+        ctrl_push_rect(mut b, p.term_rect)
+        b.push_str(",\"term_cols\":")
+        b.push_u64(p.term_cols)
+        b.push_str(",\"term_rows\":")
+        b.push_u64(p.term_rows)
+        b.push_str(",\"rex_cols\":")
+        b.push_u64(p.rex_cols)
+        b.push_str(",\"rex_rows\":")
+        b.push_u64(p.rex_rows)
+        b.push_str(",\"scrollback_lines\":")
+        b.push_u64(p.scrollback_lines)
+        b.push_str(",\"scroll_offset\":")
+        b.push_u64(p.scroll_offset)
+        b.push_str(",\"alt_screen\":")
+        b.push_str(if p.alt_screen { "true" } else { "false" })
+        b.push_str(",\"mouse_mode\":")
+        ctrl_push_json_str(mut b, p.mouse_mode)
+        b.push_str(",\"focused\":")
+        b.push_str(if p.focused { "true" } else { "false" })
+        b.push_str(",\"cursor_row\":")
+        b.push_u64(p.cursor_row)
+        b.push_str(",\"cursor_col\":")
+        b.push_u64(p.cursor_col)
+        b.push_str(",\"hydrated\":")
+        b.push_str(if p.hydrated { "true" } else { "false" })
+        b.push_str(",\"data_open\":")
+        b.push_str(if p.data_open { "true" } else { "false" })
+        b.push_str(",\"top_line\":")
+        ctrl_push_json_str(mut b, p.top_line)
+        b.push_str(",\"bottom_line\":")
+        ctrl_push_json_str(mut b, p.bottom_line)
+        b.push_str(",\"rx_bytes\":")
+        b.push_u64(p.rx_bytes)
+        b.push_str(",\"tx_bytes\":")
+        b.push_u64(p.tx_bytes)
+        b.push_str(",\"cwd\":")
+        ctrl_push_json_str(mut b, p.cwd)
+        b.push_str(",\"hovered_link\":")
+        ctrl_push_json_str(mut b, p.hovered_link)
+        b.push_str("}")
+    }
+
+    b.push_str("]}")
+    b.to_str() catch { _ => "{}" }
+}
+
+// ---------------------------------------------------------------------------
+// Input injection parsing & HostEvent synthesis
+// ---------------------------------------------------------------------------
+
+priv fn ctrl_pt_to_fx(v: f32) -> i32 {
+    if !std.f32.is_finite(v) { return 0i32 }
+    let s: f32 = v * 16.0
+    if s >= 0.0 { (s + 0.5).to_i32() } else { (s - 0.5).to_i32() }
+}
+
+priv fn ctrl_parse_hex_u64(raw: str) -> Option<u64> {
+    let bytes: Vec<u8> = std.bytes.of_str(raw)
+    if bytes.is_empty() || bytes.len() > 16u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..bytes.len() {
+        let ch: u8 = bytes[i]
+        let d: i32 = if ch >= '0' && ch <= '9' {
+            (ch - '0').to_i32()
+        } else if ch >= 'a' && ch <= 'f' {
+            (ch - 'a').to_i32() + 10i32
+        } else if ch >= 'A' && ch <= 'F' {
+            (ch - 'A').to_i32() + 10i32
+        } else {
+            -1i32
+        }
+        if d < 0i32 { return .None }
+        acc = (acc << 4u64) | d.to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn ctrl_parse_i32_arg(raw: str) -> Option<i32> {
+    let s: str = std.text.trim(raw)
+    if s.is_empty() { return .None }
+    if std.text.starts_with(s, "0x") || std.text.starts_with(s, "0X") {
+        let hex: str = std.text.strip_prefix(s, if std.text.starts_with(s, "0x") { "0x" } else { "0X" }) catch { _ => "" }
+        let .Some(u) = ctrl_parse_hex_u64(hex) else { return .None }
+        return .Some(u.to_i32())
+    }
+    let parsed: Option<i64> = try { .Some(std.num.parse_i64(s)?) } catch { _ => .None }
+    match parsed {
+        .Some(v) => .Some(v.to_i32()),
+        .None => .None,
+    }
+}
+
+priv fn ctrl_parse_u32_arg(raw: str) -> Option<u32> {
+    let s: str = std.text.trim(raw)
+    if s.is_empty() { return .None }
+    if std.text.starts_with(s, "0x") || std.text.starts_with(s, "0X") {
+        let hex: str = std.text.strip_prefix(s, if std.text.starts_with(s, "0x") { "0x" } else { "0X" }) catch { _ => "" }
+        let .Some(u) = ctrl_parse_hex_u64(hex) else { return .None }
+        return .Some(u.to_u32())
+    }
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(s)?) } catch { _ => .None }
+    match parsed {
+        .Some(v) => .Some(v.to_u32()),
+        .None => .None,
+    }
+}
+
+priv fn ctrl_parse_f32_arg(raw: str) -> Option<f32> {
+    let s: str = std.text.trim(raw)
+    if s.is_empty() { return .None }
+    let parsed: Option<f64> = try { .Some(std.num.parse_f64(s)?) } catch { _ => .None }
+    match parsed {
+        .Some(v) => if std.f64.is_finite(v) { .Some(v.to_f32()) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Parses an injection spec (either `"key 13 0"` or `"inject key 13 0"`).
+/// Reusable for both the live control socket and scripted headless harnesses.
+pub fn parse_live_inject_line(spec: str) -> Result<LiveInjectAction, str> {
+    let s: str = std.text.trim_start(spec)
+    if s.is_empty() {
+        return .Err("usage: inject <key|text|click|down|move|up|scroll|resize> ...")
+    }
+    let (first_raw, rest_raw) = match try std.text.split_once(s, " ") {
+        .Ok(p) => (p.before, p.after),
+        .Err(_) => (s.clone(), ""),
+    }
+    let first: str = std.text.ascii_lower_str(first_raw)
+    let (sub, arg_raw) = if first == "inject" {
+        let s2: str = std.text.trim_start(rest_raw)
+        match try std.text.split_once(s2, " ") {
+            .Ok(p2) => (std.text.ascii_lower_str(p2.before), p2.after),
+            .Err(_) => (std.text.ascii_lower_str(s2), ""),
+        }
+    } else {
+        (first, rest_raw)
+    }
+
+    if sub == "text" {
+        if arg_raw.is_empty() {
+            return .Err("usage: inject text <utf8>")
+        }
+        return .Ok(.Text { text: arg_raw.clone() })
+    }
+
+    let toks: Vec<str> = std.text.split_whitespace(arg_raw)
+    if sub == "key" {
+        if toks.len() < 1u64 || toks.len() > 2u64 {
+            return .Err("usage: inject key <code_i32> [mods_u32]")
+        }
+        let .Some(code) = ctrl_parse_i32_arg(toks[0u64]) else {
+            return .Err("invalid key code '${toks[0u64]}'")
+        }
+        let mods: u32 = if toks.len() >= 2u64 {
+            let .Some(m) = ctrl_parse_u32_arg(toks[1u64]) else {
+                return .Err("invalid mods '${toks[1u64]}'")
+            }
+            m
+        } else {
+            0u32
+        }
+        return .Ok(.Key { code, mods })
+    }
+
+    if sub == "click" || sub == "down" || sub == "move" || sub == "up" {
+        if toks.len() < 2u64 || toks.len() > 3u64 {
+            return .Err("usage: inject ${sub} <x> <y> [mods_u32]")
+        }
+        let .Some(x) = ctrl_parse_f32_arg(toks[0u64]) else {
+            return .Err("invalid x '${toks[0u64]}'")
+        }
+        let .Some(y) = ctrl_parse_f32_arg(toks[1u64]) else {
+            return .Err("invalid y '${toks[1u64]}'")
+        }
+        let mods: u32 = if toks.len() >= 3u64 {
+            let .Some(m) = ctrl_parse_u32_arg(toks[2u64]) else {
+                return .Err("invalid mods '${toks[2u64]}'")
+            }
+            m
+        } else {
+            0u32
+        }
+        if sub == "click" { return .Ok(.Click { x, y, mods }) }
+        if sub == "down" { return .Ok(.Down { x, y, mods }) }
+        if sub == "move" { return .Ok(.Move { x, y, mods }) }
+        return .Ok(.Up { x, y, mods })
+    }
+
+    if sub == "scroll" {
+        if toks.len() < 4u64 || toks.len() > 5u64 {
+            return .Err("usage: inject scroll <x> <y> <dx> <dy> [mods_u32]")
+        }
+        let .Some(x) = ctrl_parse_f32_arg(toks[0u64]) else {
+            return .Err("invalid x '${toks[0u64]}'")
+        }
+        let .Some(y) = ctrl_parse_f32_arg(toks[1u64]) else {
+            return .Err("invalid y '${toks[1u64]}'")
+        }
+        let .Some(dx) = ctrl_parse_f32_arg(toks[2u64]) else {
+            return .Err("invalid dx '${toks[2u64]}'")
+        }
+        let .Some(dy) = ctrl_parse_f32_arg(toks[3u64]) else {
+            return .Err("invalid dy '${toks[3u64]}'")
+        }
+        let mods: u32 = if toks.len() >= 5u64 {
+            let .Some(m) = ctrl_parse_u32_arg(toks[4u64]) else {
+                return .Err("invalid mods '${toks[4u64]}'")
+            }
+            m
+        } else {
+            0u32
+        }
+        return .Ok(.Scroll { x, y, dx, dy, mods })
+    }
+
+    if sub == "resize" {
+        if toks.len() != 2u64 {
+            return .Err("usage: inject resize <w> <h>")
+        }
+        let .Some(w) = ctrl_parse_f32_arg(toks[0u64]) else {
+            return .Err("invalid width '${toks[0u64]}'")
+        }
+        let .Some(h) = ctrl_parse_f32_arg(toks[1u64]) else {
+            return .Err("invalid height '${toks[1u64]}'")
+        }
+        if w < 100.0 || h < 100.0 || w > 16384.0 || h > 16384.0 {
+            return .Err("resize dimensions out of range (100..16384)")
+        }
+        return .Ok(.Resize { w, h })
+    }
+
+    .Err("unknown inject subcommand '${sub}' (expected key|text|click|down|move|up|scroll|resize)")
+}
+
+/// Translates a `LiveInjectAction` into the exact sequence of `ui.engine.HostEvent`s
+/// expected by Vein's main event dispatcher (using 1/16 pt fixed-point coordinates/deltas).
+pub fn live_inject_to_host_events(action: LiveInjectAction, now_ns: u64) -> Vec<ui.engine.HostEvent> {
+    let out: Vec<ui.engine.HostEvent> = []
+    match action {
+        .Key { code, mods } => {
+            out.push(ui.engine.HostEvent {
+                kind: ui.engine.EV_KEY,
+                mods,
+                a: code,
+                b: 0i32,
+                t_ns: now_ns,
+            })
+        }
+        .Text { text } => {
+            let step: u64 = 0u64
+            for cp: u32 in text.chars() {
+                out.push(ui.engine.HostEvent {
+                    kind: ui.engine.EV_TEXT,
+                    mods: 0u32,
+                    a: 0i32,
+                    b: cp.to_i32(),
+                    t_ns: now_ns + step * 1_000u64,
+                })
+                step += 1u64
+            }
+        }
+        .Click { x, y, mods } => {
+            let fx: i32 = ctrl_pt_to_fx(x)
+            let fy: i32 = ctrl_pt_to_fx(y)
+            out.push(ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods, a: fx, b: fy, t_ns: now_ns })
+            out.push(ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods, a: fx, b: fy, t_ns: now_ns + 1_000_000u64 })
+            out.push(ui.engine.HostEvent { kind: ui.engine.EV_UP, mods, a: fx, b: fy, t_ns: now_ns + 2_000_000u64 })
+        }
+        .Down { x, y, mods } => {
+            let fx: i32 = ctrl_pt_to_fx(x)
+            let fy: i32 = ctrl_pt_to_fx(y)
+            out.push(ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods, a: fx, b: fy, t_ns: now_ns })
+            out.push(ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods, a: fx, b: fy, t_ns: now_ns + 1_000u64 })
+        }
+        .Move { x, y, mods } => {
+            out.push(ui.engine.HostEvent {
+                kind: ui.engine.EV_MOVE,
+                mods,
+                a: ctrl_pt_to_fx(x),
+                b: ctrl_pt_to_fx(y),
+                t_ns: now_ns,
+            })
+        }
+        .Up { x, y, mods } => {
+            let fx: i32 = ctrl_pt_to_fx(x)
+            let fy: i32 = ctrl_pt_to_fx(y)
+            out.push(ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods, a: fx, b: fy, t_ns: now_ns })
+            out.push(ui.engine.HostEvent { kind: ui.engine.EV_UP, mods, a: fx, b: fy, t_ns: now_ns + 1_000u64 })
+        }
+        .Scroll { x, y, dx, dy, mods } => {
+            out.push(ui.engine.HostEvent {
+                kind: ui.engine.EV_MOVE,
+                mods: 0u32,
+                a: ctrl_pt_to_fx(x),
+                b: ctrl_pt_to_fx(y),
+                t_ns: now_ns,
+            })
+            out.push(ui.engine.HostEvent {
+                kind: ui.engine.EV_SCROLL,
+                mods,
+                a: ctrl_pt_to_fx(dx),
+                b: ctrl_pt_to_fx(dy),
+                t_ns: now_ns + 1_000u64,
+            })
+        }
+        .Resize { w, h } => {
+            out.push(ui.engine.HostEvent {
+                kind: ui.engine.EV_RESIZE,
+                mods: 0u32,
+                a: ctrl_pt_to_fx(w),
+                b: ctrl_pt_to_fx(h),
+                t_ns: now_ns,
+            })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Non-blocking Unix control socket server
+// ---------------------------------------------------------------------------
+
+priv struct LiveCtrlConn {
+    fd: i32,
+    buf: Vec<u8>,
+    opened_ns: u64,
+}
+
+/// Non-blocking Unix control socket server.
+/// Gracefully disables itself if another live Vein instance already owns the socket.
+pub struct LiveCtrl {
+    pub path: str,
+    pub listen_fd: i32,
+    pub owns_socket: bool,
+    priv conns: Vec<LiveCtrlConn>,
+}
+
+priv fn ctrl_close_raw(fd: i32) needs { std.os.Libc } {
+    if fd >= 0i32 {
+        let owned: std.os.Fd = std.os.from_raw(fd)
+        std.os.close_quiet(move owned)
+    }
+}
+
+priv fn ctrl_disabled_with_path(path: str) -> LiveCtrl {
+    LiveCtrl {
+        path: path.clone(),
+        listen_fd: -1i32,
+        owns_socket: false,
+        conns: [],
+    }
+}
+
+/// Returns an inactive no-op `LiveCtrl` (e.g. for headless `--screenshot` runs).
+pub fn LiveCtrl.disabled() -> LiveCtrl {
+    ctrl_disabled_with_path("")
+}
+
+/// Opens the default `$XDG_RUNTIME_DIR/vein/control.sock` listener.
+pub fn LiveCtrl.open() -> LiveCtrl needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let path: str = default_vein_control_socket_path()
+    LiveCtrl.open_path(path)
+}
+
+/// Opens a non-blocking Unix control socket at `path`.
+/// Probes for a live listener first so a second Vein instance never unlinks a running
+/// instance's socket; unlinks stale sockets (`ECONNREFUSED`) automatically.
+pub fn LiveCtrl.open_path(path: str) -> LiveCtrl needs { std.sys.Fs, std.os.Libc } {
+    if path.is_empty() {
+        return LiveCtrl.disabled()
+    }
+    let parent_res: Result<str, std.NotFound> = try std.path.parent(path)
+    if parent_res is .Ok(parent) && !parent.is_empty() {
+        let _ = try std.sys.Fs.make_dir_all(parent)
+    }
+
+    // Probe existing socket: only unlink if definitely stale (ECONNREFUSED).
+    let probe: Result<std.os.Fd, std.os.Errno> = try std.os.unix_connect_nonblocking(path)
+    match move probe {
+        .Ok(pfd) => {
+            std.os.close_quiet(move pfd)
+            return ctrl_disabled_with_path(path)
+        }
+        .Err(e) => {
+            if e.code == std.os.ECONNREFUSED {
+                let _ = try std.os.Libc.unlink(path)
+            } else if e.code != std.os.ENOENT {
+                return ctrl_disabled_with_path(path)
+            }
+        }
+    }
+
+    let listen_res: Result<std.os.Fd, std.os.Errno> = try std.os.unix_listen(path, 16i32)
+    let fd: std.os.Fd = match move listen_res {
+        .Ok(f) => move f,
+        .Err(_) => return ctrl_disabled_with_path(path),
+    }
+
+    let nb_res: Result<(), std.os.Errno> = try std.os.set_nonblocking(fd)
+    if nb_res is .Err(_) {
+        std.os.close_quiet(move fd)
+        let _ = try std.os.Libc.unlink(path)
+        return ctrl_disabled_with_path(path)
+    }
+
+    let raw_fd: i32 = std.os.into_raw(move fd)
+    LiveCtrl {
+        path: path.clone(),
+        listen_fd: raw_fd,
+        owns_socket: true,
+        conns: [],
+    }
+}
+
+pub fn LiveCtrl.is_active(ctrl: LiveCtrl) -> bool {
+    ctrl.listen_fd >= 0i32
+}
+
+priv const CTRL_REPLY_POLL_SLICE_MS: i32 = 50i32
+priv const CTRL_REPLY_MAX_WAITS: u64 = 10u64
+
+/// Waits up to `timeout_ms` for `fd` to become writable (`POLLOUT`).
+/// Returns `true` if writable (or interrupted by `EINTR`), `false` on timeout/hangup/error.
+priv fn ctrl_wait_writable(fd: i32, timeout_ms: i32) -> bool needs { std.os.Libc } {
+    let fds: std.os.PollBatch = std.os.poll_batch(fd, std.os.POLLOUT)
+    let ready: i32 = try {
+        std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1u64), timeout_ms)?
+    } catch {
+        e => {
+            if e.code == std.os.EINTR {
+                return true
+            }
+            return false
+        }
+    }
+    if ready <= 0i32 {
+        return false
+    }
+    let rev: i16 = fds.items[0u64].revents
+    if (rev & (std.os.POLLERR | std.os.POLLHUP)) != 0i16 && (rev & std.os.POLLOUT) == 0i16 {
+        return false
+    }
+    true
+}
+
+/// Sends a response line (appending `\n` if missing) and cleanly closes `conn_fd`.
+/// On `EAGAIN`, cooperatively waits via `poll(POLLOUT)` (up to ~500ms total) so large
+/// `inspect` / `trace dump` JSON replies never truncate or busy-spin.
+pub fn LiveCtrl.reply(conn_fd: i32, response: str) needs { std.os.Libc } {
+    if conn_fd < 0i32 {
+        return
+    }
+    let payload: Vec<u8> = std.bytes.of_str(response)
+    if payload.is_empty() || payload[payload.len() - 1u64] != '\n' {
+        payload.push('\n')
+    }
+    let view: [u8] = payload.view_of()
+    let sent: u64 = 0u64
+    let waits: u64 = 0u64
+    while sent < view.len() {
+        let wrote: i64 = try {
+            std.os.Libc.write(conn_fd, view[sent..view.len()])?
+        } catch {
+            e => {
+                if e.code == std.os.EINTR {
+                    continue
+                }
+                if e.code == std.os.EAGAIN {
+                    if waits >= CTRL_REPLY_MAX_WAITS {
+                        break
+                    }
+                    waits += 1u64
+                    if !ctrl_wait_writable(conn_fd, CTRL_REPLY_POLL_SLICE_MS) {
+                        break
+                    }
+                    continue
+                }
+                break
+            }
+        }
+        if wrote <= 0i64 {
+            break
+        }
+        sent += wrote.to_u64()
+    }
+    let _ = try std.os.Libc.shutdown(conn_fd, std.os.SHUT_WR)
+    ctrl_close_raw(conn_fd)
+}
+
+/// Top-level convenience alias for `LiveCtrl.reply`.
+pub fn live_ctrl_reply(conn_fd: i32, response: str) needs { std.os.Libc } {
+    LiveCtrl.reply(conn_fd, response)
+}
+
+priv fn ctrl_find_newline(buf: [u8]) -> Option<u64> {
+    for i in 0u64..buf.len() {
+        if buf[i] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Decodes bytes up to `end`, stripping only trailing `\r` so `inject text ` preserves spaces.
+priv fn ctrl_bytes_to_raw_line(buf: [u8], end: u64) -> str {
+    let eff: u64 = end
+    while eff > 0u64 && buf[eff - 1u64] == '\r' {
+        eff -= 1u64
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(eff)
+    b.push_bytes(buf[0u64..eff])
+    b.to_str() catch { _ => "" }
+}
+
+priv fn ctrl_preset_list_str() -> str {
+    let names: Vec<str> = preset_names()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    for i in 0u64..names.len() {
+        if i > 0u64 { b.push_str(", ") }
+        b.push_str(names[i])
+    }
+    b.to_str() catch { _ => "" }
+}
+
+priv fn ctrl_split_head_tail(s: str) -> (str, str) {
+    let trimmed: str = std.text.trim_start(s)
+    match try std.text.split_once(trimmed, " ") {
+        .Ok(p) => (std.text.trim(p.before), std.text.trim_start(p.after)),
+        .Err(_) => (std.text.trim(trimmed), ""),
+    }
+}
+
+priv fn ctrl_parse_logs_limit(arg: str) -> Result<u64, str> {
+    let s: str = std.text.trim(arg)
+    if s.is_empty() {
+        return .Ok(50u64)
+    }
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(s)?) } catch { _ => .None }
+    match parsed {
+        .Some(n) => {
+            if n == 0u64 { return .Err("logs limit must be >= 1") }
+            if n > 512u64 { return .Ok(512u64) }
+            .Ok(n)
+        }
+        .None => .Err("invalid logs limit '${s}'"),
+    }
+}
+
+priv fn ctrl_dispatch_line(conn_fd: i32, raw_line: str, mut out: Vec<LiveCtrlCmd>) needs { std.os.Libc } {
+    let lead_trimmed: str = std.text.trim_start(raw_line)
+    if lead_trimmed.is_empty() {
+        LiveCtrl.reply(conn_fd, "err empty command")
+        return
+    }
+
+    let (verb_raw, rest_raw) = match try std.text.split_once(lead_trimmed, " ") {
+        .Ok(pair) => (pair.before, pair.after),
+        .Err(_) => (lead_trimmed.clone(), ""),
+    }
+    let verb: str = std.text.ascii_lower_str(std.text.trim(verb_raw))
+    let arg_trimmed: str = std.text.trim(rest_raw)
+
+    if verb == "ping" {
+        LiveCtrl.reply(conn_fd, "ok")
+        return
+    }
+    if verb == "help" {
+        LiveCtrl.reply(
+            conn_fd,
+            "commands: ping, state, inspect, view <terminals|mission|logs>, mission <topology|board>, coord <status|post|task>, log emit <level> <source> <msg>, logs [N], layout <smart-split|rebalance>, trace <on|off|dump|clear>, inject <key|text|click|down|move|up|scroll|resize> ..., reload, set <json>, theme <name>, screenshot <path>, restart",
+        )
+        return
+    }
+    if verb == "state" {
+        out.push(.State { conn_fd })
+        return
+    }
+    if verb == "inspect" {
+        out.push(.Inspect { conn_fd })
+        return
+    }
+    if verb == "view" {
+        let mode: str = std.text.ascii_lower_str(arg_trimmed)
+        if mode == "terminals" || mode == "mission" || mode == "logs" {
+            out.push(.View { conn_fd, mode })
+            return
+        }
+        LiveCtrl.reply(conn_fd, "err usage: view <terminals|mission|logs>")
+        return
+    }
+    if verb == "mission" {
+        let tab: str = std.text.ascii_lower_str(arg_trimmed)
+        if tab == "topology" || tab == "board" {
+            out.push(.MissionTab { conn_fd, tab })
+            return
+        }
+        LiveCtrl.reply(conn_fd, "err usage: mission <topology|board>")
+        return
+    }
+    if verb == "coord" {
+        let (sub_raw, after_sub) = ctrl_split_head_tail(rest_raw)
+        let sub: str = std.text.ascii_lower_str(sub_raw)
+        if sub == "status" {
+            out.push(.CoordStatus { conn_fd })
+            return
+        }
+        if sub == "post" {
+            let (kind_raw, after_kind) = ctrl_split_head_tail(after_sub)
+            let (agent, after_agent) = ctrl_split_head_tail(after_kind)
+            let text: str = std.text.trim(after_agent)
+            if kind_raw.is_empty() || agent.is_empty() || text.is_empty() {
+                LiveCtrl.reply(conn_fd, "err usage: coord post <kind> <agent> <text...>")
+                return
+            }
+            out.push(.CoordPost {
+                conn_fd,
+                kind: std.text.ascii_lower_str(kind_raw),
+                agent,
+                text,
+            })
+            return
+        }
+        if sub == "task" {
+            let (lane_raw, after_lane) = ctrl_split_head_tail(after_sub)
+            let (agent, after_agent) = ctrl_split_head_tail(after_lane)
+            let title: str = std.text.trim(after_agent)
+            if lane_raw.is_empty() || agent.is_empty() || title.is_empty() {
+                LiveCtrl.reply(conn_fd, "err usage: coord task <lane> <agent> <title...>")
+                return
+            }
+            out.push(.CoordTask {
+                conn_fd,
+                lane: std.text.ascii_lower_str(lane_raw),
+                agent,
+                title,
+            })
+            return
+        }
+        LiveCtrl.reply(conn_fd, "err usage: coord <status|post <kind> <agent> <text...>|task <lane> <agent> <title...>>")
+        return
+    }
+    if verb == "log" {
+        let (sub_raw, after_sub) = ctrl_split_head_tail(rest_raw)
+        let sub: str = std.text.ascii_lower_str(sub_raw)
+        if sub == "emit" {
+            let (level_raw, after_level) = ctrl_split_head_tail(after_sub)
+            let (source, after_source) = ctrl_split_head_tail(after_level)
+            let msg: str = std.text.trim(after_source)
+            if level_raw.is_empty() || source.is_empty() || msg.is_empty() {
+                LiveCtrl.reply(conn_fd, "err usage: log emit <level> <source> <msg...>")
+                return
+            }
+            out.push(.LogEmit {
+                conn_fd,
+                level: std.text.ascii_lower_str(level_raw),
+                source,
+                msg,
+            })
+            return
+        }
+        if sub == "tail" {
+            match ctrl_parse_logs_limit(after_sub) {
+                .Ok(limit) => out.push(.LogsTail { conn_fd, limit }),
+                .Err(err) => LiveCtrl.reply(conn_fd, "err ${err}"),
+            }
+            return
+        }
+        LiveCtrl.reply(conn_fd, "err usage: log <emit <level> <source> <msg...>|tail [N]>")
+        return
+    }
+    if verb == "logs" {
+        match ctrl_parse_logs_limit(arg_trimmed) {
+            .Ok(limit) => out.push(.LogsTail { conn_fd, limit }),
+            .Err(err) => LiveCtrl.reply(conn_fd, "err ${err}"),
+        }
+        return
+    }
+    if verb == "layout" {
+        let sub: str = std.text.ascii_lower_str(arg_trimmed)
+        if sub == "smart-split" || sub == "smart_split" {
+            out.push(.LayoutSmartSplit { conn_fd })
+            return
+        }
+        if sub == "rebalance" {
+            out.push(.LayoutRebalance { conn_fd })
+            return
+        }
+        LiveCtrl.reply(conn_fd, "err usage: layout <smart-split|rebalance>")
+        return
+    }
+    if verb == "trace" {
+        let sub: str = std.text.ascii_lower_str(arg_trimmed)
+        if sub == "on" {
+            out.push(.Trace { conn_fd, op: .On })
+            return
+        }
+        if sub == "off" {
+            out.push(.Trace { conn_fd, op: .Off })
+            return
+        }
+        if sub == "dump" || sub.is_empty() {
+            out.push(.Trace { conn_fd, op: .Dump })
+            return
+        }
+        if sub == "clear" {
+            out.push(.Trace { conn_fd, op: .Clear })
+            return
+        }
+        LiveCtrl.reply(conn_fd, "err usage: trace <on|off|dump|clear>")
+        return
+    }
+    if verb == "inject" {
+        match parse_live_inject_line(rest_raw) {
+            .Ok(action) => {
+                out.push(.Inject { conn_fd, action: move action })
+            }
+            .Err(msg) => {
+                LiveCtrl.reply(conn_fd, "err ${msg}")
+            }
+        }
+        return
+    }
+    if verb == "reload" {
+        out.push(.Reload { conn_fd })
+        return
+    }
+    if verb == "restart" {
+        out.push(.Restart { conn_fd })
+        return
+    }
+    if verb == "set" {
+        if arg_trimmed.is_empty() {
+            LiveCtrl.reply(conn_fd, "err usage: set <json>")
+            return
+        }
+        out.push(.Set { conn_fd, json: arg_trimmed })
+        return
+    }
+    if verb == "theme" {
+        if arg_trimmed.is_empty() {
+            LiveCtrl.reply(conn_fd, "presets: ${ctrl_preset_list_str()}")
+            return
+        }
+        out.push(.Theme { conn_fd, name: arg_trimmed })
+        return
+    }
+    if verb == "screenshot" {
+        if arg_trimmed.is_empty() {
+            LiveCtrl.reply(conn_fd, "err usage: screenshot <path>")
+            return
+        }
+        out.push(.Screenshot { conn_fd, path: arg_trimmed })
+        return
+    }
+
+    LiveCtrl.reply(conn_fd, "err unknown command '${verb}'")
+}
+
+/// Non-blocking poll: accepts incoming connections, reads pending command lines,
+/// auto-answers `ping`/`help`/errors, and returns main-loop commands to handle.
+pub fn LiveCtrl.poll(mut ctrl: LiveCtrl, now_ns: u64) -> Vec<LiveCtrlCmd> needs { std.os.Libc } {
+    let cmds: Vec<LiveCtrlCmd> = []
+    if ctrl.listen_fd < 0i32 {
+        return cmds
+    }
+
+    // 1. Accept any waiting connections without blocking.
+    let accept_iters: u64 = 0u64
+    while accept_iters < 16u64 {
+        accept_iters += 1u64
+        let lfd: std.os.Fd = std.os.from_raw(ctrl.listen_fd)
+        let acc_res: Result<std.os.Fd, std.os.Errno> = try std.os.unix_accept(lfd)
+        let _ = std.os.into_raw(move lfd)
+
+        match move acc_res {
+            .Ok(cfd) => {
+                if ctrl.conns.len() >= CTRL_MAX_CONNS {
+                    std.os.close_quiet(move cfd)
+                    continue
+                }
+                let nb_res: Result<(), std.os.Errno> = try std.os.set_nonblocking(cfd)
+                if nb_res is .Err(_) {
+                    std.os.close_quiet(move cfd)
+                    continue
+                }
+                let raw_c: i32 = std.os.into_raw(move cfd)
+                ctrl.conns.push(LiveCtrlConn {
+                    fd: raw_c,
+                    buf: Vec.with_capacity<u8>(256u64),
+                    opened_ns: now_ns,
+                })
+            }
+            .Err(e) => {
+                if e.code == std.os.EINTR {
+                    continue
+                }
+                break
+            }
+        }
+    }
+
+    if ctrl.conns.is_empty() {
+        return cmds
+    }
+
+    // 2. Drain non-blocking reads on all pending connections and emit completed commands.
+    let rx: Vec<u8> = Vec.filled<u8>(CTRL_READ_CHUNK, 0u8)
+    let pending: Vec<LiveCtrlConn> = std.mem.replace(mut ctrl.conns, [])
+    let keep: Vec<LiveCtrlConn> = Vec.with_capacity<LiveCtrlConn>(pending.len())
+
+    for i in 0u64..pending.len() {
+        let fd: i32 = pending[i].fd
+        let opened_ns: u64 = pending[i].opened_ns
+        let cbuf: Vec<u8> = std.mem.replace(mut pending[i].buf, [])
+        let hit_eof: bool = false
+        let hit_err: bool = false
+        let r_iters: u64 = 0u64
+
+        while r_iters < 16u64 && cbuf.len() < CTRL_MAX_LINE_BYTES {
+            r_iters += 1u64
+            let n: i64 = try {
+                std.os.Libc.read(fd, mut rx.items.slice_mut(0u64, CTRL_READ_CHUNK))?
+            } catch {
+                e => {
+                    if e.code == std.os.EINTR {
+                        continue
+                    }
+                    if e.code == std.os.EAGAIN {
+                        break
+                    }
+                    hit_err = true
+                    break
+                }
+            }
+            if n == 0i64 {
+                hit_eof = true
+                break
+            }
+            if n < 0i64 {
+                hit_err = true
+                break
+            }
+            let n_u64: u64 = n.to_u64()
+            for bi in 0u64..n_u64 {
+                if cbuf.len() < CTRL_MAX_LINE_BYTES {
+                    cbuf.push(rx[bi])
+                }
+            }
+            if ctrl_find_newline(cbuf.view_of()) is .Some(_) {
+                break
+            }
+            if n_u64 < CTRL_READ_CHUNK {
+                break
+            }
+        }
+
+        if hit_err {
+            ctrl_close_raw(fd)
+            continue
+        }
+
+        if ctrl_find_newline(cbuf.view_of()) is .Some(nl_idx) {
+            let line: str = ctrl_bytes_to_raw_line(cbuf.view_of(), nl_idx)
+            ctrl_dispatch_line(fd, line, mut cmds)
+            continue
+        }
+
+        if hit_eof {
+            if !cbuf.is_empty() {
+                let line: str = ctrl_bytes_to_raw_line(cbuf.view_of(), cbuf.len())
+                ctrl_dispatch_line(fd, line, mut cmds)
+            } else {
+                ctrl_close_raw(fd)
+            }
+            continue
+        }
+
+        if cbuf.len() >= CTRL_MAX_LINE_BYTES {
+            LiveCtrl.reply(fd, "err command too long")
+            continue
+        }
+
+        if now_ns >= opened_ns && (now_ns - opened_ns) > CTRL_CONN_TIMEOUT_NS {
+            ctrl_close_raw(fd)
+            continue
+        }
+
+        keep.push(LiveCtrlConn {
+            fd,
+            buf: move cbuf,
+            opened_ns,
+        })
+    }
+
+    ctrl.conns = move keep
+    cmds
+}
+
+/// Closes all pending client descriptors, closes the listening socket, and unlinks
+/// the socket file if owned by this instance.
+pub fn LiveCtrl.close(mut ctrl: LiveCtrl) needs { std.os.Libc } {
+    for i in 0u64..ctrl.conns.len() {
+        ctrl_close_raw(ctrl.conns[i].fd)
+    }
+    ctrl.conns = []
+
+    if ctrl.listen_fd >= 0i32 {
+        ctrl_close_raw(ctrl.listen_fd)
+        ctrl.listen_fd = -1i32
+    }
+    if ctrl.owns_socket && !ctrl.path.is_empty() {
+        let _ = try std.os.Libc.unlink(ctrl.path)
+        ctrl.owns_socket = false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests for EventTraceRing, LiveInspectSnapshot, inject parser & socket
+// ---------------------------------------------------------------------------
+
+test "EventTraceRing caps at 64 entries and serializes JSON cleanly" {
+    let ring: EventTraceRing = EventTraceRing.new()
+    assert !ring.enabled
+    ring.record_raw(ui.engine.EV_SCROLL, 0u32, 0i32, 960i32, "pane", "ignored while off")
+    assert ring.entries.is_empty()
+
+    ring.set_enabled(true)
+    for i in 0u64..70u64 {
+        ring.record_raw(ui.engine.EV_SCROLL, 0u32, 0i32, (i.to_i32()) * 16i32, "pane", "step ${i}")
+    }
+    assert ring.entries.len() == CTRL_TRACE_CAP
+    assert ring.entries[0u64].seq == 7u64
+    assert ring.entries[63u64].seq == 70u64
+
+    let json: str = ring.to_json()
+    assert json.contains("\"enabled\":true")
+    assert json.contains("\"count\":64")
+    assert json.contains("\"kind_name\":\"EV_SCROLL\"")
+    assert json.contains("\"route\":\"pane\"")
+    assert json.contains("\"detail\":\"step 69\"")
+
+    ring.clear()
+    assert ring.entries.is_empty()
+    assert ring.next_seq == 1u64
+}
+
+test "parse_live_inject_line and live_inject_to_host_events cover all actions" {
+    let .Ok(k) = parse_live_inject_line("key 0xF700 2") else { assert false; return }
+    let kevs = live_inject_to_host_events(k, 100u64)
+    assert kevs.len() == 1u64
+    assert kevs[0u64].kind == ui.engine.EV_KEY && kevs[0u64].a == 0xF700i32 && kevs[0u64].mods == 2u32
+
+    let .Ok(t) = parse_live_inject_line("inject text hi!") else { assert false; return }
+    let tevs = live_inject_to_host_events(t, 200u64)
+    assert tevs.len() == 3u64
+    assert tevs[0u64].kind == ui.engine.EV_TEXT && tevs[0u64].b == 104i32
+    assert tevs[2u64].b == 33i32
+
+    let .Ok(sc) = parse_live_inject_line("scroll 400 300 0 -60 0") else { assert false; return }
+    let scevs = live_inject_to_host_events(sc, 300u64)
+    assert scevs.len() == 2u64
+    assert scevs[0u64].kind == ui.engine.EV_MOVE && scevs[0u64].a == 6400i32 && scevs[0u64].b == 4800i32
+    assert scevs[1u64].kind == ui.engine.EV_SCROLL && scevs[1u64].a == 0i32 && scevs[1u64].b == -960i32
+
+    let .Ok(cl) = parse_live_inject_line("click 120 45") else { assert false; return }
+    let clevs = live_inject_to_host_events(cl, 400u64)
+    assert clevs.len() == 3u64
+    assert clevs[0u64].kind == ui.engine.EV_MOVE && clevs[1u64].kind == ui.engine.EV_DOWN && clevs[2u64].kind == ui.engine.EV_UP
+
+    let .Ok(rs) = parse_live_inject_line("resize 1680 960") else { assert false; return }
+    let rsevs = live_inject_to_host_events(rs, 500u64)
+    assert rsevs.len() == 1u64
+    assert rsevs[0u64].kind == ui.engine.EV_RESIZE && rsevs[0u64].a == 26880i32 && rsevs[0u64].b == 15360i32
+
+    assert parse_live_inject_line("scroll 10 20") is .Err(_)
+    assert parse_live_inject_line("resize 10 20") is .Err(_)
+}
+
+test "LiveInspectSnapshot serializes all required inspect fields to valid JSON" {
+    let pane: LiveInspectPane = LiveInspectPane {
+        block_id: "block:1",
+        label: "shell",
+        title: "bash",
+        card_rect: RexRect { x: 244.0, y: 8.0, w: 800.0, h: 600.0 },
+        term_rect: RexRect { x: 245.0, y: 39.0, w: 798.0, h: 568.0 },
+        term_cols: 96u64,
+        term_rows: 32u64,
+        rex_cols: 96u64,
+        rex_rows: 32u64,
+        scrollback_lines: 420u64,
+        scroll_offset: 12u64,
+        alt_screen: false,
+        mouse_mode: "none",
+        focused: true,
+        cursor_row: 31u64,
+        cursor_col: 4u64,
+        hydrated: true,
+        data_open: true,
+        top_line: "line 1",
+        bottom_line: "prompt$ ",
+        rx_bytes: 8192u64,
+        tx_bytes: 256u64,
+    }
+    let snap: LiveInspectSnapshot = LiveInspectSnapshot {
+        connected: true,
+        session_id: "session:1",
+        window_id: "window:1",
+        focused_block_id: "block:1",
+        zoomed_block_id: "",
+        win_w: 1320.0,
+        win_h: 840.0,
+        sidebar_w: 236.0,
+        topbar_h: 0.0,
+        workspace_rect: RexRect { x: 236.0, y: 0.0, w: 1084.0, h: 840.0 },
+        show_sidebar: true,
+        watch_mode: false,
+        is_focused: true,
+        font_pt: 13.0,
+        theme_preset: "vein-obsidian",
+        palette_open: false,
+        palette_query: "",
+        prompt_kind: "none",
+        split_dragging: false,
+        term_drag_block: "",
+        ptr_x: 400.0,
+        ptr_y: 300.0,
+        trace_enabled: true,
+        trace_count: 5u64,
+        panes: [move pane],
+    }
+    let json: str = snap.to_json()
+    let bytes: Vec<u8> = std.bytes.of_str(json)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    assert (cur.bool_or("connected", false) catch { _ => false })
+    assert (cur.str_or("session_id", "") catch { _ => "" }) == "session:1"
+    let .Some(panes_cur) = (cur.opt_field("panes") catch { _ => .None }) else { assert false; return }
+    let arr = panes_cur
+    let .Some(p0) = (arr.next_elem() catch { _ => .None }) else { assert false; return }
+    assert (p0.str_or("block_id", "") catch { _ => "" }) == "block:1"
+    assert (p0.u64_or("scrollback_lines", 0u64) catch { _ => 0u64 }) == 420u64
+    assert (p0.u64_or("scroll_offset", 0u64) catch { _ => 0u64 }) == 12u64
+    assert (p0.u64_or("rx_bytes", 0u64) catch { _ => 0u64 }) == 8192u64
+    assert (p0.str_or("top_line", "") catch { _ => "" }) == "line 1"
+    assert (p0.str_or("bottom_line", "") catch { _ => "" }) == "prompt$ "
+}
+
+test "LiveCtrl dispatches inspect, trace, and inject commands over Unix socket" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let sock: str = "/tmp/vein-ctrl-unit-test.sock"
+        let _ = try std.os.Libc.unlink(sock)
+        let ctrl: LiveCtrl = LiveCtrl.open_path(sock)
+        assert ctrl.is_active()
+        defer { ctrl.close() }
+
+        // Send `inspect`, `trace on`, `inject scroll 500 300 0 48`
+        let c1_res: Result<std.os.Fd, std.os.Errno> = try std.os.unix_connect(sock)
+        let .Ok(c1) = move c1_res else { assert false; return }
+        let fd1: i32 = std.os.into_raw(move c1)
+        let _ = try std.os.Libc.write(fd1, std.bytes.of_str("inspect\n").view_of())
+
+        let c2_res: Result<std.os.Fd, std.os.Errno> = try std.os.unix_connect(sock)
+        let .Ok(c2) = move c2_res else { assert false; return }
+        let fd2: i32 = std.os.into_raw(move c2)
+        let _ = try std.os.Libc.write(fd2, std.bytes.of_str("trace on\n").view_of())
+
+        let c3_res: Result<std.os.Fd, std.os.Errno> = try std.os.unix_connect(sock)
+        let .Ok(c3) = move c3_res else { assert false; return }
+        let fd3: i32 = std.os.into_raw(move c3)
+        let _ = try std.os.Libc.write(fd3, std.bytes.of_str("inject scroll 500 300 0 48\n").view_of())
+
+        let cmds: Vec<LiveCtrlCmd> = ctrl.poll(1_000_000_000u64)
+        assert cmds.len() == 3u64
+        match cmds[0u64] {
+            .Inspect { conn_fd } => LiveCtrl.reply(conn_fd, "{}"),
+            _ => { assert false }
+        }
+        match cmds[1u64] {
+            .Trace { conn_fd, op } => {
+                assert op is .On
+                LiveCtrl.reply(conn_fd, "ok")
+            }
+            _ => { assert false }
+        }
+        match cmds[2u64] {
+            .Inject { conn_fd, action } => {
+                match action {
+                    .Scroll { x, y, dx, dy, mods } => {
+                        assert x == 500.0 && y == 300.0 && dx == 0.0 && dy == 48.0 && mods == 0u32
+                    }
+                    _ => { assert false }
+                }
+                LiveCtrl.reply(conn_fd, "ok")
+            }
+            _ => { assert false }
+        }
+        ctrl_close_raw(fd1)
+        ctrl_close_raw(fd2)
+        ctrl_close_raw(fd3)
+    }
+}
+
+test "LiveCtrl.reply sends large JSON payloads completely with POLLOUT readiness" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let sock: str = "/tmp/vein-ctrl-large-reply-test.sock"
+        let _ = try std.os.Libc.unlink(sock)
+        let ctrl: LiveCtrl = LiveCtrl.open_path(sock)
+        assert ctrl.is_active()
+        defer { ctrl.close() }
+
+        let c_res: Result<std.os.Fd, std.os.Errno> = try std.os.unix_connect(sock)
+        let .Ok(c_fd) = move c_res else { assert false; return }
+        let client_raw: i32 = std.os.into_raw(move c_fd)
+        defer { ctrl_close_raw(client_raw) }
+
+        assert ctrl_wait_writable(client_raw, 50i32)
+        let _ = try std.os.Libc.write(client_raw, std.bytes.of_str("inspect\n").view_of())
+
+        let cmds: Vec<LiveCtrlCmd> = ctrl.poll(1_000_000_000u64)
+        assert cmds.len() == 1u64
+
+        // Build a ~48 KiB reply payload to verify multi-chunk write + clean EOF delivery.
+        let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(50_000u64)
+        big.push_str("{\"blob\":\"")
+        for _ in 0u64..1500u64 {
+            big.push_str("0123456789abcdef0123456789abcdef")
+        }
+        big.push_str("\"}")
+        let payload_str: str = big.to_str() catch { _ => "" }
+        let expected_len: u64 = payload_str.len() + 1u64 // + trailing '\n'
+
+        match cmds[0u64] {
+            .Inspect { conn_fd } => LiveCtrl.reply(conn_fd, payload_str),
+            _ => { assert false }
+        }
+
+        let total: u64 = 0u64
+        let chunk: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+        while true {
+            let n: i64 = try {
+                std.os.Libc.read(client_raw, mut chunk.items.slice_mut(0u64, 4096u64))?
+            } catch {
+                _ => -1i64,
+            }
+            if n <= 0i64 { break }
+            total += n.to_u64()
+        }
+        assert total == expected_len
+    }
+}
+
+test "format_inspect_json includes Wave 2 mode, mission_tab, counts, and prompt fields" {
+    let snap: LiveInspectSnapshot = LiveInspectSnapshot {
+        connected: true,
+        session_id: "session:w2",
+        window_id: "window:1",
+        focused_block_id: "block:1",
+        zoomed_block_id: "",
+        win_w: 1680.0,
+        win_h: 960.0,
+        sidebar_w: 236.0,
+        topbar_h: 38.0,
+        workspace_rect: RexRect { x: 236.0, y: 38.0, w: 1444.0, h: 922.0 },
+        show_sidebar: true,
+        watch_mode: false,
+        is_focused: true,
+        font_pt: 13.0,
+        theme_preset: "vein-obsidian",
+        palette_open: false,
+        palette_query: "",
+        prompt_kind: "none",
+        split_dragging: false,
+        term_drag_block: "",
+        ptr_x: 0.0,
+        ptr_y: 0.0,
+        trace_enabled: false,
+        trace_count: 0u64,
+        panes: [],
+        workspace_mode: "mission",
+        mission_tab: "board",
+        log_count: 42u64,
+        coord_count: 7u64,
+        lua_action_count: 3u64,
+        active_prompt_open: true,
+    }
+    let json: str = format_inspect_json(snap)
+    let bytes: Vec<u8> = std.bytes.of_str(json)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    assert (cur.str_or("workspace_mode", "") catch { _ => "" }) == "mission"
+    assert (cur.str_or("mission_tab", "") catch { _ => "" }) == "board"
+    assert (cur.u64_or("log_count", 0u64) catch { _ => 0u64 }) == 42u64
+    assert (cur.u64_or("coord_count", 0u64) catch { _ => 0u64 }) == 7u64
+    assert (cur.u64_or("lua_action_count", 0u64) catch { _ => 0u64 }) == 3u64
+    assert (cur.bool_or("active_prompt_open", false) catch { _ => false })
+}
+
+test "LiveCtrl parses Wave 2 view, mission, coord, log, logs, and layout commands" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let sock: str = "/tmp/vein-ctrl-wave2-test.sock"
+        let _ = try std.os.Libc.unlink(sock)
+        let ctrl: LiveCtrl = LiveCtrl.open_path(sock)
+        assert ctrl.is_active()
+        defer { ctrl.close() }
+
+        let lines: Vec<str> = [
+            "view mission\n",
+            "mission board\n",
+            "coord post handoff codex finished parsing proto\n",
+            "coord task in_flight ui build topology view\n",
+            "coord status\n",
+            "log emit warn runtime slow resize detected\n",
+            "logs\n",
+            "logs 25\n",
+            "layout smart-split\n",
+            "layout rebalance\n",
+            "view invalid\n",
+        ]
+        let fds: Vec<i32> = []
+        for i in 0u64..lines.len() {
+            let c_res: Result<std.os.Fd, std.os.Errno> = try std.os.unix_connect(sock)
+            let .Ok(c_fd) = move c_res else { assert false; return }
+            let raw: i32 = std.os.into_raw(move c_fd)
+            let _ = try std.os.Libc.write(raw, std.bytes.of_str(lines[i]).view_of())
+            fds.push(raw)
+        }
+
+        let cmds: Vec<LiveCtrlCmd> = ctrl.poll(1_000_000_000u64)
+        // 10 valid commands dispatched, 11th ("view invalid") auto-replied with error.
+        assert cmds.len() == 10u64
+
+        match cmds[0u64] {
+            .View { conn_fd, mode } => { assert mode == "mission"; LiveCtrl.reply(conn_fd, "ok") }
+            _ => { assert false }
+        }
+        match cmds[1u64] {
+            .MissionTab { conn_fd, tab } => { assert tab == "board"; LiveCtrl.reply(conn_fd, "ok") }
+            _ => { assert false }
+        }
+        match cmds[2u64] {
+            .CoordPost { conn_fd, kind, agent, text } => {
+                assert kind == "handoff" && agent == "codex" && text == "finished parsing proto"
+                LiveCtrl.reply(conn_fd, "ok")
+            }
+            _ => { assert false }
+        }
+        match cmds[3u64] {
+            .CoordTask { conn_fd, lane, agent, title } => {
+                assert lane == "in_flight" && agent == "ui" && title == "build topology view"
+                LiveCtrl.reply(conn_fd, "ok")
+            }
+            _ => { assert false }
+        }
+        match cmds[4u64] {
+            .CoordStatus { conn_fd } => LiveCtrl.reply(conn_fd, "{}"),
+            _ => { assert false }
+        }
+        match cmds[5u64] {
+            .LogEmit { conn_fd, level, source, msg } => {
+                assert level == "warn" && source == "runtime" && msg == "slow resize detected"
+                LiveCtrl.reply(conn_fd, "ok")
+            }
+            _ => { assert false }
+        }
+        match cmds[6u64] {
+            .LogsTail { conn_fd, limit } => { assert limit == 50u64; LiveCtrl.reply(conn_fd, "[]") }
+            _ => { assert false }
+        }
+        match cmds[7u64] {
+            .LogsTail { conn_fd, limit } => { assert limit == 25u64; LiveCtrl.reply(conn_fd, "[]") }
+            _ => { assert false }
+        }
+        match cmds[8u64] {
+            .LayoutSmartSplit { conn_fd } => LiveCtrl.reply(conn_fd, "ok"),
+            _ => { assert false }
+        }
+        match cmds[9u64] {
+            .LayoutRebalance { conn_fd } => LiveCtrl.reply(conn_fd, "ok"),
+            _ => { assert false }
+        }
+
+        // Verify the 11th connection received an error response automatically.
+        let rbuf: Vec<u8> = Vec.filled<u8>(128u64, 0u8)
+        let rn: i64 = try { std.os.Libc.read(fds[10u64], mut rbuf.items.slice_mut(0u64, 128u64))? } catch { _ => -1i64 }
+        assert rn > 3i64 && rbuf[0u64] == 'e' && rbuf[1u64] == 'r' && rbuf[2u64] == 'r'
+
+        for i in 0u64..fds.len() {
+            ctrl_close_raw(fds[i])
+        }
+    }
+}

@@ -1,0 +1,16 @@
+/// Vein: native Linux GPU client for the Rex terminal multiplexer, built in Blood.
+Package {
+    name: "vein"
+    version: "0.1.0"
+    src: "src"
+    entry: "vein.main"
+    deps: [
+        Dep { name: "ui.terminal", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.desktop", allow_ffi: true }
+        Dep { name: "ui.tokens" }
+        Dep { name: "vt" }
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    ffi: Ffi {}
+}

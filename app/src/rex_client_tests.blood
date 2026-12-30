@@ -1,0 +1,253 @@
+/// Live integration test verifying RexClient against the local Rex server socket:
+/// connects, creates an isolated temporary session, queries metadata, hydrates VT after sizing,
+/// streams live PTY output into `PaneState`, and destroys ONLY the temporary session cleanly.
+namespace vein
+
+priv fn find_pane_for_session(rc: RexClient, session_id: str) -> Option<u64> {
+    for i in 0u64..rc.panes.len() {
+        if rc.panes[i].session_id == session_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn session_still_listed(rc: RexClient, session_id: str) -> bool {
+    for i in 0u64..rc.sessions.len() {
+        if rc.sessions[i].session_id == session_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn active_test_session_id(rc: RexClient, expected_label: str, initial_sid: Option<str>) -> Option<str> {
+    let .Some(view) = rc.active_view else { return .None }
+    if view.label != expected_label || view.session_id.is_empty() {
+        return .None
+    }
+    if initial_sid is .Some(prev) && prev == view.session_id {
+        return .None
+    }
+    .Some(view.session_id.clone())
+}
+
+test "RexClient end-to-end connect, metadata, hydrate, stream, write, split, and destroy" {
+    provide { std.sys.Host, std.os.Libc } {
+        let sock: str = default_rex_socket_path()
+        if !(std.sys.Fs.exists(sock) ?? false) {
+            return
+        }
+        let rc: RexClient = RexClient.connect(sock, .None)
+        defer rc.close_all()
+        let style: TermFontStyle = TermFontStyle.default_style()
+
+        // 1. Wait for handshake + bootstrap to settle so any pre-existing session is recorded.
+        let start_ns: u64 = std.sys.Clock.now()
+        while (!rc.connected || !rc.pending.is_empty()) && (std.sys.Clock.now() - start_ns) < 2_000_000_000u64 {
+            let _ = rc.poll(std.sys.Clock.now(), style)
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert rc.connected
+        assert rc.api_revision >= 1u64
+
+        let initial_sid: Option<str> = rc.active_session_id()
+        let test_label: str = "vein-live-test"
+
+        // 2. Create an isolated temporary session and wait specifically for THAT session + its pane.
+        rc.create_session(.Some(test_label.clone()), .None, .None)
+        let wait_start: u64 = std.sys.Clock.now()
+        let test_sid: str = ""
+        let pane_idx_opt: Option<u64> = .None
+        while (std.sys.Clock.now() - wait_start) < 3_000_000_000u64 {
+            let _ = rc.poll(std.sys.Clock.now(), style)
+            if active_test_session_id(rc, test_label, initial_sid) is .Some(sid) {
+                if find_pane_for_session(rc, sid) is .Some(pi) {
+                    test_sid = sid
+                    pane_idx_opt = .Some(pi)
+                    break
+                }
+            }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert !test_sid.is_empty()
+        if initial_sid is .Some(prev) {
+            assert test_sid != prev
+        }
+        let .Some(pane_idx) = pane_idx_opt else {
+            assert false
+            return
+        }
+        assert rc.panes[pane_idx].session_id == test_sid
+
+        // Destroy ONLY the verified "vein-live-test" session and wait for confirmation.
+        defer {
+            let confirmed_test_session: bool = false
+            for i in 0u64..rc.sessions.len() {
+                if rc.sessions[i].session_id == test_sid && rc.sessions[i].label == test_label {
+                    confirmed_test_session = true
+                    break
+                }
+            }
+            if !confirmed_test_session {
+                if rc.active_view is .Some(av) && av.session_id == test_sid && av.label == test_label {
+                    confirmed_test_session = true
+                }
+            }
+            if confirmed_test_session {
+                rc.destroy_session(test_sid)
+                let t0: u64 = std.sys.Clock.now()
+                while session_still_listed(rc, test_sid) && (std.sys.Clock.now() - t0) < 2_000_000_000u64 {
+                    let _ = rc.poll(std.sys.Clock.now(), style)
+                    std.sys.Clock.sleep(std.time.millis(5))
+                }
+            }
+        }
+
+        // 3. Verify format is NOT auto-requested before runtime sizes the pane.
+        let bid: str = rc.panes[pane_idx].block_id.clone()
+        assert !rc.panes[pane_idx].format_requested
+        rc.resize_block(bid, 100u64, 30u64)
+        rc.request_format_hydration(bid)
+        assert rc.panes[pane_idx].format_requested
+
+        // 4. Wait for data stream welcome frame, then send a command and observe output!
+        let t_ws: u64 = std.sys.Clock.now()
+        while !rc.panes[pane_idx].seen_welcome && (std.sys.Clock.now() - t_ws) < 2_000_000_000u64 {
+            let _ = rc.poll(std.sys.Clock.now(), style)
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert rc.panes[pane_idx].seen_welcome
+
+        let cmd_bytes: Vec<u8> = std.bytes.of_str("echo VEIN_LIVE_STREAM_OK\n")
+        rc.send_terminal_bytes(bid, cmd_bytes.view_of())
+        let t_out: u64 = std.sys.Clock.now()
+        let saw_marker: bool = false
+        while !saw_marker && (std.sys.Clock.now() - t_out) < 2_000_000_000u64 {
+            let _ = rc.poll(std.sys.Clock.now(), style)
+            let snap_text: str = rc.panes[pane_idx].pane.term.format_plain(0u64)
+            if snap_text.contains("VEIN_LIVE_STREAM_OK") {
+                saw_marker = true
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert saw_marker
+        assert !rc.session_views.is_empty()
+        assert !rc.host_label.is_empty()
+        assert !rc.host_id.is_empty()
+        assert rc.last_error is .None
+        assert !rc.panes[pane_idx].pwd.is_empty()
+        assert rc.panes[pane_idx].rx_bytes > 0u64
+        assert rc.panes[pane_idx].tx_bytes > 0u64
+
+        // Verify sparkline tick & pane_tail_lines extraction
+        rc.tick_sparklines(1798559400u64)
+        assert rc.panes[pane_idx].rx_spark.len() == 24u64
+        assert rc.panes[pane_idx].rx_spark[23u64] > 0u32
+        let tail: Vec<str> = rc.pane_tail_lines(bid, 5u64)
+        assert !tail.is_empty()
+    }
+}
+
+test "RexClient chunked format + blob_read hydrates >512 KiB terminal without 413 too_large" {
+    provide { std.sys.Host, std.os.Libc } {
+        let sock: str = default_rex_socket_path()
+        if !(std.sys.Fs.exists(sock) ?? false) {
+            return
+        }
+        let rc: RexClient = RexClient.connect(sock, .None)
+        defer rc.close_all()
+        let style: TermFontStyle = TermFontStyle.default_style()
+
+        let start_ns: u64 = std.sys.Clock.now()
+        while (!rc.connected || !rc.pending.is_empty()) && (std.sys.Clock.now() - start_ns) < 2_000_000_000u64 {
+            let _ = rc.poll(std.sys.Clock.now(), style)
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert rc.connected
+
+        let initial_sid: Option<str> = rc.active_session_id()
+        let test_label: str = "vein-blob-test"
+        rc.create_session(.Some(test_label.clone()), .Some("/tmp"), .None)
+
+        let wait_start: u64 = std.sys.Clock.now()
+        let test_sid: str = ""
+        let pane_idx_opt: Option<u64> = .None
+        while (std.sys.Clock.now() - wait_start) < 3_000_000_000u64 {
+            let _ = rc.poll(std.sys.Clock.now(), style)
+            if active_test_session_id(rc, test_label, initial_sid) is .Some(sid) {
+                if find_pane_for_session(rc, sid) is .Some(pi) {
+                    test_sid = sid
+                    pane_idx_opt = .Some(pi)
+                    break
+                }
+            }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert !test_sid.is_empty()
+        let .Some(pane_idx) = pane_idx_opt else {
+            assert false
+            return
+        }
+        defer {
+            let confirmed: bool = false
+            for i in 0u64..rc.sessions.len() {
+                if rc.sessions[i].session_id == test_sid && rc.sessions[i].label == test_label {
+                    confirmed = true
+                    break
+                }
+            }
+            if !confirmed {
+                if rc.active_view is .Some(av) && av.session_id == test_sid && av.label == test_label {
+                    confirmed = true
+                }
+            }
+            if confirmed {
+                rc.destroy_session(test_sid)
+                let t0: u64 = std.sys.Clock.now()
+                while session_still_listed(rc, test_sid) && (std.sys.Clock.now() - t0) < 2_000_000_000u64 {
+                    let _ = rc.poll(std.sys.Clock.now(), style)
+                    std.sys.Clock.sleep(std.time.millis(5))
+                }
+            }
+        }
+
+        // Wait for data stream welcome before generating >600 KiB scrollback + OSC 7 cwd + marker.
+        let bid: str = rc.panes[pane_idx].block_id.clone()
+        let t_ws: u64 = std.sys.Clock.now()
+        while !rc.panes[pane_idx].seen_welcome && (std.sys.Clock.now() - t_ws) < 2_000_000_000u64 {
+            let _ = rc.poll(std.sys.Clock.now(), style)
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert rc.panes[pane_idx].seen_welcome
+
+        let gen_cmd: Vec<u8> = std.bytes.of_str("seq -f 'LINE_%06g_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' 1 9500; printf '\\033]7;file://localhost/tmp\\007BLOB_TAIL_%s\\n' MARKER_OK\n")
+        rc.send_terminal_bytes(bid, gen_cmd.view_of())
+        let t_gen: u64 = std.sys.Clock.now()
+        let saw_live_tail: bool = false
+        while !saw_live_tail && (std.sys.Clock.now() - t_gen) < 4_000_000_000u64 {
+            let _ = rc.poll(std.sys.Clock.now(), style)
+            if rc.panes[pane_idx].pane.term.format_plain(0u64).contains("BLOB_TAIL_MARKER_OK") {
+                saw_live_tail = true
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert saw_live_tail
+
+        // Now trigger chunked format + blob_read hydration (>512 KiB) and verify it completes cleanly with marker + pwd intact!
+        rc.resize_block_with_cell(bid, 100u64, 30u64, 16u64, 32u64)
+        rc.request_format_hydration(bid)
+        let t_hyd: u64 = std.sys.Clock.now()
+        while !rc.panes[pane_idx].hydrated && (std.sys.Clock.now() - t_hyd) < 4_000_000_000u64 {
+            let _ = rc.poll(std.sys.Clock.now(), style)
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert rc.panes[pane_idx].hydrated
+        assert !rc.panes[pane_idx].format_in_flight
+        let hydrated_text: str = rc.panes[pane_idx].pane.term.format_plain(0u64)
+        assert hydrated_text.contains("BLOB_TAIL_MARKER_OK")
+        assert rc.panes[pane_idx].pane.published_cwd() == "/tmp"
+    }
+}

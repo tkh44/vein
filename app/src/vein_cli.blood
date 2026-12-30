@@ -1,0 +1,900 @@
+/// Native headless CLI subcommands for Vein:
+///   - `vein skill [status|setup|print|remove]`
+///   - `vein ctl <cmd...>`
+///   - `vein layout apply <file.json> | export [session]`
+///   - `vein coord status | post <kind> <agent> <msg...> | task <lane> <agent> <title...>`
+///   - `vein log emit <level> <source> <msg...> | tail [N]`
+namespace vein
+
+priv fn cli_stdout(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())
+}
+
+priv fn cli_stderr(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(text).view_of())
+}
+
+priv fn cli_epoch_secs() -> u64 needs { std.sys.Clock } {
+    let s: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    if s > 0i64 { s.to_u64() } else { 0u64 }
+}
+
+priv fn cli_join_args(args: [str], start: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    for i in start..args.len() {
+        if i > start { b.push_byte(' ') }
+        b.push_str(args[i])
+    }
+    b.to_str() catch { _ => "" }
+}
+
+priv fn cli_push_json_str(mut out: std.bytes.Bytes, s: str) {
+    let opts: std.json.PutStrOptions = std.json.PutStrOptions {
+        escape_del: false,
+        escape_non_ascii: false,
+    }
+    std.json.push_str_with(mut out, s, opts)
+}
+
+/// Returns the embedded companion Vein agent skill markdown (`SKILL.md`).
+pub fn vein_agent_skill_md() -> str {
+    """
+---
+name: vein
+description: Control Vein (native Linux GPU Rex client), orchestrate multi-agent Rex panes, apply declarative layouts, emit OSC 7501 status updates, and post live Mission/Log coordination entries.
+---
+
+# Vein + Rex Agent Workflow
+
+Vein is a native Linux Wayland/Vulkan client for the Superlogical Rex multiplexer. Every pane runs inside Rex (`$$REX_BLOCK`, `BROWSER=rex-open`, `TERM=xterm-rex`), and the live Vein window exposes a local Unix control socket (`$$XDG_RUNTIME_DIR/vein/control.sock`) plus native CLI commands.
+
+## 1. Rex Pane & Layout Operations
+
+Prefer `rex` for session/tab/pane lifecycle (keeps full compatibility with macOS & headless Rex):
+
+```sh
+rex window new "logs" --json
+rex split -b "$$REX_BLOCK" --split=right --ratio 62 --json
+rex capture -b "$$BLOCK_ID" --trim
+rex open https://example.com
+rex -C vein do pane.zoom
+```
+
+### Burst-Paste Submit Safety (Ratatui / Codex / Interactive TUIs)
+When sending prompts to an interactive TUI pane, send the text first, pause briefly (`0.15s`), then send Enter separately so burst-paste detection never swallows submit:
+
+```sh
+rex send -b "$$BLOCK_ID" "Run the test suite and report results"
+sleep 0.15
+rex send-key -b "$$BLOCK_ID" enter
+```
+
+## 2. Live OSC 7501 Status Reporting (Watch & Mission Views)
+
+Emit OSC 7501 sequences so Vein's Sidebar, Watch View, and Mission Topology highlight working, blocked, or done state in real time:
+
+```sh
+printf '\\033]7501;state=working;app=codex;title=Auth Refactor;msg=Running unit tests;progress=60\\033\\\\'
+printf '\\033]7501;state=blocked;app=codex;kind=permission;msg=Approve db:migrate?\\033\\\\'
+printf '\\033]7501;state=done;app=codex;msg=All tests green\\033\\\\'
+```
+
+## 3. Vein Live Control (`vein ctl`)
+
+Drive or inspect the live Vein window without restarting terminals:
+
+```sh
+vein ctl ping
+vein ctl inspect
+vein ctl view terminals          # Terminals | Mission | Logs
+vein ctl view mission
+vein ctl mission topology        # Topology | Board
+vein ctl view logs
+vein ctl layout smart-split      # Krex 38/62 coordinator + right worker grid
+vein ctl layout rebalance        # Rebalance splits to 38/62 + balanced grid
+vein ctl theme tokyo-night       # Switch theme preset live
+vein ctl set '{"pane_radius":12,"pane_gap":8}'
+```
+
+## 4. Declarative Workspace Layouts (`vein layout`)
+
+Apply or export reproducible multi-window, multi-pane JSON layouts:
+
+```sh
+vein layout apply ./workspace.json
+vein layout export my-project > ./workspace.json
+```
+
+Layout JSON schema:
+```json
+{
+  "session": "my-project",
+  "cwd": "/path/to/repo",
+  "windows": [
+    {
+      "label": "agents",
+      "layout": {
+        "type": "split",
+        "direction": "horizontal",
+        "ratio": 0.38,
+        "before": { "type": "pane", "label": "coordinator", "command": "codex" },
+        "after": {
+          "type": "split",
+          "direction": "vertical",
+          "ratio": 0.5,
+          "before": { "type": "pane", "label": "worker-1" },
+          "after":  { "type": "pane", "label": "worker-2" }
+        }
+      }
+    }
+  ]
+}
+```
+
+## 5. Agent Coordination & Structured Logs (`vein coord` / `vein log`)
+
+Post structured claims, handoffs, blockers, or kanban tasks directly to Vein's Mission Board and Logs view:
+
+```sh
+vein coord post claim worker-1 "Owning parser refactor in src/proto"
+vein coord post blocker worker-2 "Need schema decision on auth token"
+vein coord post done worker-1 "Parser tests 18/18 passing"
+vein coord task in_flight worker-1 "Wire WebSocket reconnect"
+vein coord status
+
+vein log emit info build "Release binary built (4.3 MB)"
+vein log emit warn tests "Retrying flaky integration test"
+vein log tail 40
+```
+"""
+}
+
+// ---------------------------------------------------------------------------
+// Direct Unix control-socket client (`vein ctl`)
+// ---------------------------------------------------------------------------
+
+/// Sends one command line to `$XDG_RUNTIME_DIR/vein/control.sock` and returns the full response.
+pub fn send_vein_ctl(cmd_line: str) -> Result<str, str> needs { std.os.Libc, std.sys.Env } {
+    let sock_path: str = default_vein_control_socket_path()
+    let fd_res: Result<std.os.Fd, std.os.Errno> = try std.os.unix_connect(sock_path)
+    let fd: std.os.Fd = match move fd_res {
+        .Ok(f) => move f,
+        .Err(e) => return .Err("cannot connect to ${sock_path} (errno ${e.code})"),
+    }
+    let raw_fd: i32 = std.os.into_raw(move fd)
+    defer std.os.close_quiet(std.os.from_raw(raw_fd))
+
+    let req: Vec<u8> = std.bytes.of_str("${cmd_line}\n")
+    let sent: u64 = 0u64
+    while sent < req.len() {
+        let n: i64 = try {
+            std.os.Libc.write(raw_fd, req.view_of()[sent..req.len()])?
+        } catch {
+            e => {
+                if e.code == std.os.EINTR { continue }
+                return .Err("write failed (errno ${e.code})")
+            }
+        }
+        if n <= 0i64 { break }
+        sent += n.to_u64()
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    let buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    while true {
+        let n: i64 = try {
+            std.os.Libc.read(raw_fd, mut buf.items.slice_mut(0u64, 4096u64))?
+        } catch {
+            e => {
+                if e.code == std.os.EINTR { continue }
+                break
+            }
+        }
+        if n <= 0i64 { break }
+        out.push_bytes(buf.view_of()[0u64..n.to_u64()])
+        if out.len() >= 1_048_576u64 { break }
+    }
+    let resp: str = out.to_str() catch { _ => "" }
+    .Ok(resp)
+}
+
+// ---------------------------------------------------------------------------
+// Declarative Layout JSON parser & exporter (`vein layout apply | export`)
+// ---------------------------------------------------------------------------
+
+priv fn convert_layout_node_to_rex(
+    node: std.json.Cursor,
+    default_cwd: str,
+    depth: u64,
+    mut out: std.bytes.Bytes,
+) -> Result<(), str> {
+    if depth > 32u64 {
+        return .Err("layout tree exceeds maximum depth 32")
+    }
+    let ntype: str = node.str_or("type", "") catch { _ => "" }
+    let has_split: bool = ntype == "split" || ((node.opt_field("before") catch { _ => .None }) is .Some(_))
+    if has_split {
+        let dir: str = node.str_or("direction", "horizontal") catch { _ => "horizontal" }
+        let eff_dir: str = if dir == "vertical" { "vertical" } else { "horizontal" }
+        let ratio: f32 = (node.f64_or("ratio", 0.5) catch { _ => 0.5 }).to_f32()
+        let .Some(bf) = (node.opt_field("before") catch { _ => .None }) else {
+            return .Err("split node missing 'before'")
+        }
+        let .Some(af) = (node.opt_field("after") catch { _ => .None }) else {
+            return .Err("split node missing 'after'")
+        }
+        out.push_str("{\"split\":{\"direction\":")
+        cli_push_json_str(mut out, eff_dir)
+        out.push_str(",\"ratio\":")
+        let clamped: f32 = clamp_ratio(ratio)
+        let scaled: u64 = (clamped * 10000.0 + 0.5).to_u64()
+        let rv: u64 = if scaled < 1u64 { 1u64 } else if scaled > 9999u64 { 9999u64 } else { scaled }
+        out.push_str("0.")
+        if rv < 1000u64 { out.push_byte('0') }
+        if rv < 100u64 { out.push_byte('0') }
+        if rv < 10u64 { out.push_byte('0') }
+        out.push_u64(rv)
+        out.push_str(",\"before\":")
+        match convert_layout_node_to_rex(bf, default_cwd, depth + 1u64, mut out) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e),
+        }
+        out.push_str(",\"after\":")
+        match convert_layout_node_to_rex(af, default_cwd, depth + 1u64, mut out) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e),
+        }
+        out.push_str("}}")
+        return .Ok(())
+    }
+
+    // Leaf pane node
+    let label: str = node.str_or("label", "") catch { _ => "" }
+    let cwd: str = node.str_or("cwd", "") catch { _ => "" }
+    let eff_cwd: str = if !cwd.is_empty() { cwd } else { default_cwd.clone() }
+    let cmd: str = node.str_or("command", "") catch { _ => "" }
+    out.push_str("{\"block\":{\"flavor\":")
+    cli_push_json_str(mut out, REX_TERMINAL_FLAVOR)
+    if !label.is_empty() {
+        out.push_str(",\"label\":")
+        cli_push_json_str(mut out, label)
+    }
+    if !eff_cwd.is_empty() || !cmd.is_empty() {
+        out.push_str(",\"options\":{")
+        let comma: bool = false
+        if !eff_cwd.is_empty() {
+            out.push_str("\"cwd\":")
+            cli_push_json_str(mut out, eff_cwd)
+            comma = true
+        }
+        if !cmd.is_empty() {
+            if comma { out.push_str(",") }
+            out.push_str("\"command\":[")
+            cli_push_json_str(mut out, "/bin/sh")
+            out.push_str(",")
+            cli_push_json_str(mut out, "-lc")
+            out.push_str(",")
+            cli_push_json_str(mut out, cmd)
+            out.push_str("]")
+        }
+        out.push_str("}")
+    }
+    out.push_str("}}")
+    .Ok(())
+}
+
+/// Parses a declarative Vein layout JSON spec into a ready-to-send Rex `session.create` payload JSON.
+pub fn parse_layout_spec_to_rex_create(spec_json: str) -> Result<str, str> {
+    let bytes: Vec<u8> = std.bytes.of_str(spec_json)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let session_label: str = cur.str_or("session", "") catch { _ => "" }
+    let default_cwd: str = cur.str_or("cwd", "") catch { _ => "" }
+    let .Some(warr_c) = (cur.opt_field("windows") catch { _ => .None }) else {
+        return .Err("layout JSON missing 'windows' array")
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{")
+    if !session_label.is_empty() {
+        out.push_str("\"label\":")
+        cli_push_json_str(mut out, session_label)
+        out.push_str(",")
+    }
+    out.push_str("\"initial_windows\":[")
+    let warr: std.json.Cursor = warr_c
+    let wcount: u64 = 0u64
+    while true {
+        let next: Option<std.json.Cursor> = warr.next_elem() catch { _ => .None }
+        let .Some(wc) = next else { break }
+        if wcount > 0u64 { out.push_str(",") }
+        let wlabel: str = wc.str_or("label", "") catch { _ => "" }
+        let wcwd: str = wc.str_or("cwd", "") catch { _ => "" }
+        let eff_cwd: str = if !wcwd.is_empty() { wcwd } else { default_cwd.clone() }
+        out.push_str("{")
+        if !wlabel.is_empty() {
+            out.push_str("\"window_label\":")
+            cli_push_json_str(mut out, wlabel)
+            out.push_str(",")
+        }
+        out.push_str("\"layout\":")
+        match wc.opt_field("layout") catch { _ => .None } {
+            .Some(lcur) => {
+                match convert_layout_node_to_rex(lcur, eff_cwd, 0u64, mut out) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(e),
+                }
+            }
+            .None => {
+                // Default single pane if window omitted layout
+                out.push_str("{\"block\":{\"flavor\":")
+                cli_push_json_str(mut out, REX_TERMINAL_FLAVOR)
+                if !eff_cwd.is_empty() {
+                    out.push_str(",\"options\":{\"cwd\":")
+                    cli_push_json_str(mut out, eff_cwd)
+                    out.push_str("}")
+                }
+                out.push_str("}}")
+            }
+        }
+        out.push_str("}")
+        wcount += 1u64
+    }
+    if wcount == 0u64 {
+        return .Err("layout JSON 'windows' array is empty")
+    }
+    out.push_str("]}")
+    let res: str = out.to_str() catch { _ => return .Err("UTF-8 encoding error") }
+    .Ok(res)
+}
+
+priv fn find_block_label(blocks: [RexBlockInfo], bid: str) -> str {
+    for i in 0u64..blocks.len() {
+        if blocks[i].block_id == bid {
+            return blocks[i].label.clone()
+        }
+    }
+    "shell"
+}
+
+priv fn find_block_cwd(cwds: [(str, str)], bid: str) -> str {
+    for i in 0u64..cwds.len() {
+        if cwds[i].0 == bid {
+            return cwds[i].1.clone()
+        }
+    }
+    ""
+}
+
+priv fn export_layout_node_json(
+    nodes: [RexLayoutNode],
+    idx: u64,
+    blocks: [RexBlockInfo],
+    cwds: [(str, str)],
+    depth: u64,
+    mut out: std.bytes.Bytes,
+) {
+    if depth > 32u64 || idx >= nodes.len() {
+        out.push_str("{\"type\":\"pane\",\"label\":\"shell\"}")
+        return
+    }
+    match nodes[idx] {
+        .Leaf { block_id } => {
+            let lbl: str = find_block_label(blocks, block_id)
+            let cwd: str = find_block_cwd(cwds, block_id)
+            out.push_str("{\"type\":\"pane\",\"label\":")
+            cli_push_json_str(mut out, lbl)
+            if !cwd.is_empty() {
+                out.push_str(",\"cwd\":")
+                cli_push_json_str(mut out, cwd)
+            }
+            out.push_str("}")
+        }
+        .Split { split_id: _, horizontal, ratio, before_idx, after_idx } => {
+            out.push_str("{\"type\":\"split\",\"direction\":")
+            cli_push_json_str(mut out, if horizontal { "horizontal" } else { "vertical" })
+            out.push_str(",\"ratio\":")
+            let clamped: f32 = clamp_ratio(ratio)
+            let scaled: u64 = (clamped * 10000.0 + 0.5).to_u64()
+            let rv: u64 = if scaled < 1u64 { 1u64 } else if scaled > 9999u64 { 9999u64 } else { scaled }
+            out.push_str("0.")
+            if rv < 1000u64 { out.push_byte('0') }
+            if rv < 100u64 { out.push_byte('0') }
+            if rv < 10u64 { out.push_byte('0') }
+            out.push_u64(rv)
+            out.push_str(",\"before\":")
+            export_layout_node_json(nodes, before_idx, blocks, cwds, depth + 1u64, mut out)
+            out.push_str(",\"after\":")
+            export_layout_node_json(nodes, after_idx, blocks, cwds, depth + 1u64, mut out)
+            out.push_str("}")
+        }
+    }
+}
+
+/// Exports a `RexSessionView` + optional `(block_id, cwd)` pairs into a reproducible Vein layout JSON spec.
+pub fn export_session_layout_json(view: RexSessionView, cwds: [(str, str)]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"session\":")
+    cli_push_json_str(mut out, view.label)
+    out.push_str(",\"windows\":[")
+    for wi in 0u64..view.windows.len() {
+        if wi > 0u64 { out.push_str(",") }
+        let w = view.windows[wi]
+        out.push_str("{\"label\":")
+        cli_push_json_str(mut out, w.label)
+        out.push_str(",\"layout\":")
+        if w.root_node is .Some(root) {
+            export_layout_node_json(w.nodes.view_of(), root, w.blocks.view_of(), cwds, 0u64, mut out)
+        } else {
+            out.push_str("{\"type\":\"pane\",\"label\":\"shell\"}")
+        }
+        out.push_str("}")
+    }
+    out.push_str("]}")
+    out.to_str() catch { _ => "{}" }
+}
+
+// ---------------------------------------------------------------------------
+// Headless Rex RPC helper for `vein layout apply | export`
+// ---------------------------------------------------------------------------
+
+priv fn rex_cli_rpc_roundtrip(
+    mut ws: RexWs,
+    req_id: str,
+    method: str,
+    payload_json: str,
+) -> Result<str, str> needs { std.os.Libc, std.sys.Random, std.sys.Clock } {
+    let frame: str = build_request_json(req_id, method, payload_json)
+    if !ws.send_text(frame) {
+        return .Err("failed to send ${method}")
+    }
+    let start: u64 = std.sys.Clock.now()
+    while (std.sys.Clock.now() - start) < 5_000_000_000u64 {
+        let evs: Vec<http.WsEvent> = []
+        let _ = ws.poll(mut evs)
+        for i in 0u64..evs.len() {
+            if evs[i] is .Message(.Text(txt)) {
+                if parse_control_msg(txt) is .Response { id, payload_raw, error_msg } {
+                    if id == req_id {
+                        if error_msg is .Some(err) {
+                            return .Err(err)
+                        }
+                        return .Ok(payload_raw)
+                    }
+                }
+            }
+        }
+        if !ws.is_alive() {
+            return .Err("control connection closed")
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    .Err("timeout waiting for ${method}")
+}
+
+priv fn rex_cli_connect_and_hello() -> Result<RexWs, str>
+    needs { std.os.Libc, std.sys.Env, std.sys.Random, std.sys.Clock }
+{
+    let sock: str = default_rex_socket_path()
+    let ws: RexWs = match RexWs.connect(sock, "/api/control", REX_CONTROL_PROTOCOL) {
+        .Ok(w) => move w,
+        .Err(e) => return .Err(e),
+    }
+    let sent_hello: bool = false
+    let start: u64 = std.sys.Clock.now()
+    while (std.sys.Clock.now() - start) < 3_000_000_000u64 {
+        let evs: Vec<http.WsEvent> = []
+        let _ = ws.poll(mut evs)
+        if ws.is_open() && !sent_hello {
+            sent_hello = true
+            let _ = ws.send_text(build_hello_json(VEIN_VERSION))
+        }
+        for i in 0u64..evs.len() {
+            if evs[i] is .Message(.Text(txt)) {
+                if parse_control_msg(txt) is .Welcome { .. } {
+                    return .Ok(move ws)
+                }
+            }
+        }
+        if !ws.is_alive() {
+            ws.close()
+            return .Err("rex control handshake failed")
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    ws.close()
+    .Err("timeout connecting to Rex server")
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand runners
+// ---------------------------------------------------------------------------
+
+priv fn run_external_rex_skill(sub: str) needs { std.sys.Process, std.sys.Stdio } {
+    let cmd: std.sys.Command = std.sys.command("rex")
+    std.sys.arg(mut cmd, "skill")
+    std.sys.arg(mut cmd, sub)
+    let res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    if res is .Ok(out) {
+        if !out.stdout.is_empty() {
+            cli_stdout(out.stdout)
+        }
+        if !out.stderr.is_empty() {
+            cli_stderr(out.stderr)
+        }
+    }
+}
+
+priv fn run_skill_cmd(args: [str]) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let sub: str = if args.len() >= 2u64 { args[1u64].clone() } else { "status" }
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    if sub == "print" || sub == "show" {
+        cli_stdout(vein_agent_skill_md())
+        return 0i32
+    }
+    let agents_dir: str = "${home}/.agents/skills/vein"
+    let agents_path: str = "${agents_dir}/SKILL.md"
+    let claude_dir: str = "${home}/.claude/skills/vein"
+    let claude_path: str = "${claude_dir}/SKILL.md"
+
+    if sub == "status" {
+        run_external_rex_skill("status")
+        let a_ok: bool = std.sys.Fs.exists(agents_path) catch { _ => false }
+        let c_ok: bool = std.sys.Fs.exists(claude_path) catch { _ => false }
+        let a_st: str = if a_ok { "installed" } else { "missing  " }
+        let c_st: str = if c_ok { "installed" } else { "missing  " }
+        cli_stdout("\nVein Companion Skill\n")
+        cli_stdout("  agents  ${a_st}    ~/.agents/skills/vein/SKILL.md\n")
+        cli_stdout("  claude  ${c_st}    ~/.claude/skills/vein/SKILL.md\n")
+        return 0i32
+    }
+    if sub == "setup" {
+        if home.is_empty() {
+            cli_stderr("vein skill setup: HOME is not set\n")
+            return 1i32
+        }
+        run_external_rex_skill("setup")
+        let md: str = vein_agent_skill_md()
+        let _ = try std.sys.Fs.make_dir_all(agents_dir)
+        let _ = try std.sys.Fs.make_dir_all(claude_dir)
+        let w1: Result<(), std.sys.IoError> = try std.sys.Fs.write(agents_path, std.bytes.of_str(md))
+        let w2: Result<(), std.sys.IoError> = try std.sys.Fs.write(claude_path, std.bytes.of_str(md))
+        if w1 is .Err(_) || w2 is .Err(_) {
+            cli_stderr("vein skill setup: failed to write SKILL.md\n")
+            return 1i32
+        }
+        cli_stdout("Installed Vein companion skill:\n  ${agents_path}\n  ${claude_path}\n")
+        return 0i32
+    }
+    if sub == "remove" {
+        run_external_rex_skill("remove")
+        let _ = try std.sys.Fs.remove(agents_path)
+        let _ = try std.sys.Fs.remove(claude_path)
+        cli_stdout("Removed Vein companion skill.\n")
+        return 0i32
+    }
+    cli_stderr("Usage: vein skill [status|setup|print|remove]\n")
+    1i32
+}
+
+priv fn run_ctl_cmd(args: [str]) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        cli_stderr("Usage: vein ctl <command> [args...]\n")
+        return 1i32
+    }
+    let line: str = cli_join_args(args, 1u64)
+    match send_vein_ctl(line) {
+        .Ok(resp) => {
+            cli_stdout(resp)
+            if !resp.is_empty() && !std.text.ends_with(resp, "\n") {
+                cli_stdout("\n")
+            }
+            if std.text.starts_with(resp, "err ") { 1i32 } else { 0i32 }
+        }
+        .Err(err) => {
+            cli_stderr("vein ctl: ${err}\n")
+            1i32
+        }
+    }
+}
+
+priv fn run_layout_cmd(args: [str]) -> i32
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio }
+{
+    if args.len() < 2u64 {
+        cli_stderr("Usage: vein layout apply <file.json> | vein layout export [session]\n")
+        return 1i32
+    }
+    let sub: str = args[1u64]
+    if sub == "apply" {
+        if args.len() < 3u64 {
+            cli_stderr("Usage: vein layout apply <file.json>\n")
+            return 1i32
+        }
+        let path: str = args[2u64]
+        let txt_opt: Option<str> = try std.sys.Fs.read_text(path)
+        let .Some(txt) = txt_opt else {
+            cli_stderr("vein layout apply: cannot read ${path}\n")
+            return 1i32
+        }
+        let create_payload: str = match parse_layout_spec_to_rex_create(txt) {
+            .Ok(p) => p,
+            .Err(e) => {
+                cli_stderr("vein layout apply: ${e}\n")
+                return 1i32
+            }
+        }
+        let ws: RexWs = match rex_cli_connect_and_hello() {
+            .Ok(w) => move w,
+            .Err(e) => {
+                cli_stderr("vein layout apply: ${e}\n")
+                return 1i32
+            }
+        }
+        defer ws.close()
+        match rex_cli_rpc_roundtrip(mut ws, "1", "session.create", create_payload) {
+            .Ok(resp) => {
+                cli_stdout("${resp}\n")
+                return 0i32
+            }
+            .Err(e) => {
+                cli_stderr("vein layout apply: ${e}\n")
+                return 1i32
+            }
+        }
+    }
+    if sub == "export" {
+        let target: str = if args.len() >= 3u64 { args[2u64].clone() } else { "" }
+        let ws: RexWs = match rex_cli_connect_and_hello() {
+            .Ok(w) => move w,
+            .Err(e) => {
+                cli_stderr("vein layout export: ${e}\n")
+                return 1i32
+            }
+        }
+        defer ws.close()
+        let _ = rex_cli_rpc_roundtrip(mut ws, "1", "session.attach_all", "{\"event_scope\":\"session\"}")
+        let list_raw: str = match rex_cli_rpc_roundtrip(mut ws, "2", "session.list", "{}") {
+            .Ok(r) => r,
+            .Err(e) => {
+                cli_stderr("vein layout export: ${e}\n")
+                return 1i32
+            }
+        }
+        let sessions: Vec<RexSessionSummary> = parse_session_list_payload(list_raw)
+        if sessions.is_empty() {
+            cli_stderr("vein layout export: no Rex sessions found\n")
+            return 1i32
+        }
+        let sid: str = sessions[0u64].session_id.clone()
+        if !target.is_empty() {
+            let found: bool = false
+            for i in 0u64..sessions.len() {
+                if sessions[i].session_id == target || sessions[i].label == target {
+                    sid = sessions[i].session_id.clone()
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                cli_stderr("vein layout export: session '${target}' not found\n")
+                return 1i32
+            }
+        }
+        let view_raw: str = match rex_cli_rpc_roundtrip(mut ws, "3", "session.view", build_session_id_payload(sid)) {
+            .Ok(r) => r,
+            .Err(e) => {
+                cli_stderr("vein layout export: ${e}\n")
+                return 1i32
+            }
+        }
+        let .Some(view) = parse_session_view_payload(view_raw) else {
+            cli_stderr("vein layout export: failed to parse session.view\n")
+            return 1i32
+        }
+        let cwds: Vec<(str, str)> = []
+        let req_seq: u64 = 4u64
+        for wi in 0u64..view.windows.len() {
+            let w = view.windows[wi]
+            for bi in 0u64..w.blocks.len() {
+                let bid: str = w.blocks[bi].block_id.clone()
+                if rex_cli_rpc_roundtrip(mut ws, "${req_seq}", "com.superlogical.terminal.process", build_terminal_process_payload(sid, bid)) is .Ok(pr) {
+                    let proc: RexTerminalProcess = parse_terminal_process_payload(pr)
+                    let c: str = if !proc.fg_cwd.is_empty() { proc.fg_cwd } else { proc.child_cwd }
+                    if !c.is_empty() {
+                        cwds.push((bid, c))
+                    }
+                }
+                req_seq += 1u64
+            }
+        }
+        let exported: str = export_session_layout_json(view, cwds.view_of())
+        cli_stdout("${exported}\n")
+        return 0i32
+    }
+    cli_stderr("Usage: vein layout apply <file.json> | vein layout export [session]\n")
+    1i32
+}
+
+priv fn append_offline_coord(kind: str, lane: str, agent: str, text: str)
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock }
+{
+    let path: str = default_vein_coord_path()
+    let dir: str = if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(d) && !d.is_empty() {
+        "${d}/vein"
+    } else {
+        let uid: u32 = std.os.current_euid() ?? 0u32
+        "/run/user/${uid}/vein"
+    }
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let existing: str = std.sys.Fs.read_text(path) catch { _ => "" }
+    let next_id: u64 = 1u64
+    let raw: Vec<u8> = std.bytes.of_str(existing)
+    let start: u64 = 0u64
+    for i in 0u64..raw.len() {
+        if raw[i] == '\n' {
+            let line: str = std.text.from_utf8_slice(raw.view_of()[start..i]) catch { _ => "" }
+            if parse_coord_item_json(line) is .Some(it) && it.id >= next_id {
+                next_id = it.id + 1u64
+            }
+            start = i + 1u64
+        }
+    }
+    let item: RexCoordItem = RexCoordItem {
+        id: next_id,
+        ts_secs: cli_epoch_secs(),
+        kind: kind.clone(),
+        lane: norm_coord_lane(kind, lane),
+        agent: agent.clone(),
+        target: "",
+        block_id: std.sys.Env.var("REX_BLOCK") ?? "",
+        text: text.clone(),
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(existing.len() + 200u64)
+    b.push_str(existing)
+    if !existing.is_empty() && !std.text.ends_with(existing, "\n") {
+        b.push_byte('\n')
+    }
+    b.push_str(format_coord_item_json(item))
+    b.push_byte('\n')
+    let full: str = b.to_str() catch { _ => return }
+    let _ = try std.sys.Fs.write(path, std.bytes.of_str(full))
+}
+
+priv fn run_coord_cmd(args: [str]) -> i32
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    let sub: str = if args.len() >= 2u64 { args[1u64].clone() } else { "status" }
+    if sub == "status" {
+        if send_vein_ctl("coord status") is .Ok(resp) && !std.text.starts_with(resp, "err ") {
+            cli_stdout(resp)
+            if !std.text.ends_with(resp, "\n") { cli_stdout("\n") }
+            return 0i32
+        }
+        // Fallback: read offline coord.jsonl
+        let path: str = default_vein_coord_path()
+        let txt: str = std.sys.Fs.read_text(path) catch { _ => "" }
+        let items: Vec<RexCoordItem> = []
+        let raw: Vec<u8> = std.bytes.of_str(txt)
+        let start: u64 = 0u64
+        for i in 0u64..raw.len() {
+            if raw[i] == '\n' {
+                let line: str = std.text.from_utf8_slice(raw.view_of()[start..i]) catch { _ => "" }
+                if parse_coord_item_json(line) is .Some(it) { items.push(move it) }
+                start = i + 1u64
+            }
+        }
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64 + items.len() * 140u64)
+        b.push_str("{\"count\":")
+        b.push_u64(items.len())
+        b.push_str(",\"items\":[")
+        for i in 0u64..items.len() {
+            if i > 0u64 { b.push_str(",") }
+            b.push_str(format_coord_item_json(items[i]))
+        }
+        b.push_str("]}\n")
+        cli_stdout(b.to_str() catch { _ => "{\"count\":0,\"items\":[]}\n" })
+        return 0i32
+    }
+    if sub == "post" {
+        if args.len() < 5u64 {
+            cli_stderr("Usage: vein coord post <kind> <agent> <message...>\n")
+            return 1i32
+        }
+        let kind: str = args[2u64]
+        let agent: str = args[3u64]
+        let msg: str = cli_join_args(args, 4u64)
+        if send_vein_ctl("coord post ${kind} ${agent} ${msg}") is .Ok(resp) && !std.text.starts_with(resp, "err ") {
+            cli_stdout(resp)
+            if !std.text.ends_with(resp, "\n") { cli_stdout("\n") }
+            return 0i32
+        }
+        append_offline_coord(kind, "", agent, msg)
+        cli_stdout("ok (saved offline)\n")
+        return 0i32
+    }
+    if sub == "task" {
+        if args.len() < 5u64 {
+            cli_stderr("Usage: vein coord task <lane> <agent> <title...>\n")
+            return 1i32
+        }
+        let lane: str = args[2u64]
+        let agent: str = args[3u64]
+        let title: str = cli_join_args(args, 4u64)
+        if send_vein_ctl("coord task ${lane} ${agent} ${title}") is .Ok(resp) && !std.text.starts_with(resp, "err ") {
+            cli_stdout(resp)
+            if !std.text.ends_with(resp, "\n") { cli_stdout("\n") }
+            return 0i32
+        }
+        append_offline_coord("task", lane, agent, title)
+        cli_stdout("ok (saved offline)\n")
+        return 0i32
+    }
+    cli_stderr("Usage: vein coord status | post <kind> <agent> <msg...> | task <lane> <agent> <title...>\n")
+    1i32
+}
+
+priv fn run_log_cmd(args: [str]) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Stdio } {
+    let sub: str = if args.len() >= 2u64 { args[1u64].clone() } else { "tail" }
+    if sub == "emit" {
+        if args.len() < 5u64 {
+            cli_stderr("Usage: vein log emit <level> <source> <message...>\n")
+            return 1i32
+        }
+        let level: str = args[2u64]
+        let source: str = args[3u64]
+        let msg: str = cli_join_args(args, 4u64)
+        match send_vein_ctl("log emit ${level} ${source} ${msg}") {
+            .Ok(resp) => {
+                cli_stdout(resp)
+                if !std.text.ends_with(resp, "\n") { cli_stdout("\n") }
+                return if std.text.starts_with(resp, "err ") { 1i32 } else { 0i32 }
+            }
+            .Err(err) => {
+                cli_stderr("vein log emit: ${err}\n")
+                return 1i32
+            }
+        }
+    }
+    if sub == "tail" {
+        let count: str = if args.len() >= 3u64 { args[2u64].clone() } else { "50" }
+        match send_vein_ctl("logs ${count}") {
+            .Ok(resp) => {
+                cli_stdout(resp)
+                if !std.text.ends_with(resp, "\n") { cli_stdout("\n") }
+                return if std.text.starts_with(resp, "err ") { 1i32 } else { 0i32 }
+            }
+            .Err(err) => {
+                cli_stderr("vein log tail: ${err}\n")
+                return 1i32
+            }
+        }
+    }
+    cli_stderr("Usage: vein log emit <level> <source> <msg...> | vein log tail [N]\n")
+    1i32
+}
+
+/// Entrypoint for headless `vein` CLI subcommands (`skill`, `ctl`, `layout`, `coord`, `log`).
+/// Returns `.Some(exit_code)` if a CLI subcommand executed, or `.None` to launch the Vein GUI.
+pub fn try_run_cli(args: Vec<str>) -> Option<i32>
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
+{
+    if args.is_empty() {
+        return .None
+    }
+    let cmd: str = args[0u64]
+    if cmd == "skill" {
+        return .Some(run_skill_cmd(args.view_of()))
+    }
+    if cmd == "ctl" {
+        return .Some(run_ctl_cmd(args.view_of()))
+    }
+    if cmd == "layout" {
+        return .Some(run_layout_cmd(args.view_of()))
+    }
+    if cmd == "coord" {
+        return .Some(run_coord_cmd(args.view_of()))
+    }
+    if cmd == "log" {
+        return .Some(run_log_cmd(args.view_of()))
+    }
+    .None
+}

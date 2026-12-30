@@ -1,0 +1,668 @@
+/// Unit tests for Rex protocol encoding, decoding, metadata events, and layout/divider math.
+namespace vein
+
+test "base64url ticket decodes into 17-byte HELLO frame" {
+    let hello_opt = build_data_hello("gCkq3K-hvfik2g6t29M5Qg")
+    assert hello_opt is .Some(_)
+    let .Some(hello) = hello_opt else { return }
+    assert hello.len() == 17u64
+    assert hello[0u64] == 0x01u8
+    assert hello[1u64] == 0x80u8
+    assert hello[2u64] == 0x29u8
+}
+
+test "classify_terminal_frame separates welcome, GHOSTSNP, and raw VT" {
+    let w32: Vec<u8> = Vec.filled<u8>(32u64, 0xaa)
+    assert classify_terminal_frame(false, w32.view_of()) is .Welcome
+    assert classify_terminal_frame(true, w32.view_of()) is .LiveVt
+
+    let snap: Vec<u8> = std.bytes.of_str("GHOSTSNP\x01\x00\x01\x00")
+    assert classify_terminal_frame(true, snap.view_of()) is .GhostSnapshot
+
+    let vt_out: Vec<u8> = std.bytes.of_str("\x1b[1;36mhello\x1b[0m")
+    assert classify_terminal_frame(true, vt_out.view_of()) is .LiveVt
+}
+
+test "parse nested split layout view, split_id, zoom fields, and divider geometry" {
+    let sample = """
+    {
+      "view": {
+        "revision": 3,
+        "session_id": "session:abc",
+        "label": "iron-crossing",
+        "active_window_id": "window:1",
+        "windows": [
+          {
+            "window_id": "window:1",
+            "label": "main",
+            "focused_block_id": "block:b",
+            "zoomed_block_id": null,
+            "tiled_zoomed_block_id": null,
+            "layers": [
+              {
+                "kind": "tiled",
+                "layout": {
+                  "rect": [0, 0, 1, 1],
+                  "split": {
+                    "split_id": "split:1",
+                    "direction": "horizontal",
+                    "ratio": 0.5,
+                    "before": {
+                      "rect": [0, 0, 0.5, 1],
+                      "block_id": "block:a"
+                    },
+                    "after": {
+                      "rect": [0.5, 0, 0.5, 1],
+                      "split": {
+                        "split_id": "split:2",
+                        "direction": "vertical",
+                        "ratio": 0.5,
+                        "before": { "rect": [0.5, 0, 0.5, 0.5], "block_id": "block:b" },
+                        "after":  { "rect": [0.5, 0.5, 0.5, 0.5], "block_id": "block:c" }
+                      }
+                    }
+                  }
+                },
+                "blocks": [
+                  { "block_id": "block:a", "label": "codex", "creator_name": "com.superlogical.terminal", "flavor": "com.superlogical.terminal.shell" },
+                  { "block_id": "block:b", "label": "agy",   "creator_name": "com.superlogical.terminal", "flavor": "com.superlogical.terminal.shell" },
+                  { "block_id": "block:c", "label": "logs",  "creator_name": "com.superlogical.terminal", "flavor": "com.superlogical.terminal.shell" }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+    """
+    let view_opt = parse_session_view_payload(sample)
+    assert view_opt is .Some(_)
+    let .Some(view) = view_opt else { return }
+    assert view.session_id == "session:abc"
+    assert view.label == "iron-crossing"
+    assert view.windows.len() == 1u64
+    let w = view.windows[0u64]
+    assert w.zoomed_block_id is .None
+    assert w.tiled_zoomed_block_id is .None
+    assert w.slots.len() == 3u64
+    assert w.dividers.len() == 2u64
+    assert w.slots[0u64].block_id == "block:a"
+    assert w.slots[1u64].block_id == "block:b"
+    assert w.slots[2u64].block_id == "block:c"
+    assert w.blocks.len() == 3u64
+
+    let .Some(root) = w.root_node else {
+        assert false
+        return
+    }
+    assert first_leaf_block(w.nodes.view_of(), root) == .Some("block:a")
+
+    let rects = compute_window_pane_rects(w, 10.0, 20.0, 1006.0, 606.0, 6.0)
+    assert rects.len() == 3u64
+    assert rects[0u64].block_id == "block:a"
+    assert rects[0u64].w == 500.0
+    assert rects[1u64].block_id == "block:b"
+    assert rects[1u64].x == 516.0
+    assert rects[1u64].h == 300.0
+
+    let divs = compute_window_split_dividers(w, 10.0, 20.0, 1006.0, 606.0, 6.0)
+    assert divs.len() == 2u64
+    assert divs[0u64].split_id == "split:1"
+    assert divs[0u64].horizontal
+    assert divs[0u64].before_block_id == "block:a"
+    assert divs[0u64].after_block_id == "block:b"
+    assert divs[0u64].rect.x == 510.0
+    assert divs[0u64].rect.w == 6.0
+    assert divs[1u64].split_id == "split:2"
+    assert !divs[1u64].horizontal
+    assert divs[1u64].before_block_id == "block:b"
+    assert divs[1u64].after_block_id == "block:c"
+}
+
+test "zoomed window computes single full-workspace rect and no dividers" {
+    let sample = """
+    {
+      "revision": 4,
+      "session_id": "session:z",
+      "label": "zoom",
+      "active_window_id": "window:1",
+      "windows": [
+        {
+          "window_id": "window:1",
+          "label": "main",
+          "focused_block_id": "block:b",
+          "tiled_zoomed_block_id": "block:b",
+          "layers": [
+            {
+              "kind": "tiled",
+              "layout": {
+                "rect": [0, 0, 1, 1],
+                "split": {
+                  "split_id": "split:1",
+                  "direction": "horizontal",
+                  "ratio": 0.5,
+                  "before": { "rect": [0, 0, 0.5, 1], "block_id": "block:a" },
+                  "after":  { "rect": [0.5, 0, 0.5, 1], "block_id": "block:b" }
+                }
+              },
+              "blocks": [
+                { "block_id": "block:a", "label": "a", "creator_name": "com.superlogical.terminal", "flavor": "com.superlogical.terminal.shell" },
+                { "block_id": "block:b", "label": "b", "creator_name": "com.superlogical.terminal", "flavor": "com.superlogical.terminal.shell" }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+    """
+    let .Some(view) = parse_session_view_payload(sample) else {
+        assert false
+        return
+    }
+    let w = view.windows[0u64]
+    assert window_zoomed_block_id(w) == .Some("block:b")
+    let rects = compute_window_pane_rects(w, 0.0, 0.0, 800.0, 600.0, 6.0)
+    assert rects.len() == 1u64
+    assert rects[0u64].block_id == "block:b"
+    assert rects[0u64].w == 800.0
+    assert rects[0u64].h == 600.0
+    let divs = compute_window_split_dividers(w, 0.0, 0.0, 800.0, 600.0, 6.0)
+    assert divs.is_empty()
+}
+
+test "payload builders for zoom, resize_pane, and terminal metadata" {
+    let zp = build_zoom_block_payload("session:1", "block:2")
+    assert zp == "{\"session_id\":\"session:1\",\"block_id\":\"block:2\"}"
+
+    let rp = build_resize_pane_payload("session:1", true, "block:a", "block:b", 0.35)
+    assert rp.contains("\"direction\":\"horizontal\"")
+    assert rp.contains("\"before_block_id\":\"block:a\"")
+    assert rp.contains("\"after_block_id\":\"block:b\"")
+    assert rp.contains("\"ratio\":0.3500")
+
+    let tp = build_terminal_title_payload("session:1", "block:2")
+    assert tp == "{\"session_id\":\"session:1\",\"block_id\":\"block:2\",\"args\":{}}"
+    assert build_terminal_pwd_payload("session:1", "block:2") == tp
+    assert build_terminal_program_status_payload("session:1", "block:2") == tp
+
+    assert build_set_session_label_payload("session:1", "work") == "{\"session_id\":\"session:1\",\"label\":\"work\"}"
+    assert build_set_window_label_payload("session:1", "window:1", "editor") == "{\"session_id\":\"session:1\",\"window_id\":\"window:1\",\"label\":\"editor\"}"
+    assert build_focus_direction_payload("session:1", "right") == "{\"session_id\":\"session:1\",\"direction\":\"right\",\"wrap\":false}"
+    assert build_undo_close_payload() == "{}"
+}
+
+test "parse live block_event messages and metadata responses" {
+    let title_ev = """
+    {"type":"event","payload":{"type":"session_event","payload":{"session_id":"session:1","event":{"type":"block_event","payload":{"block_id":"block:a","creator_name":"com.superlogical.terminal","name":"title_changed","payload":{"title":"Assess game | tkh","owner":{"pid":42,"name":"codex"}}}}}}}
+    """
+    match parse_control_msg(title_ev) {
+        .BlockTitleChanged { session_id, block_id, title, owner_name } => {
+            assert session_id == "session:1"
+            assert block_id == "block:a"
+            assert title == "Assess game | tkh"
+            assert owner_name == "codex"
+        }
+        _ => { assert false }
+    }
+
+    let pwd_ev = """
+    {"type":"event","payload":{"type":"session_event","payload":{"session_id":"session:1","event":{"type":"block_event","payload":{"block_id":"block:a","creator_name":"com.superlogical.terminal","name":"pwd_changed","payload":{"pwd":"file://myhost/home/tkh/Work/my%20app","owner":{"pid":42,"name":"bash"}}}}}}}
+    """
+    match parse_control_msg(pwd_ev) {
+        .BlockPwdChanged { session_id, block_id, pwd, owner_name } => {
+            assert session_id == "session:1"
+            assert block_id == "block:a"
+            assert pwd == "/home/tkh/Work/my app"
+            assert owner_name == "bash"
+        }
+        _ => { assert false }
+    }
+
+    let ps_resp = """
+    {"records":[{"state":"idle","app":"antigravity","effective_app":"antigravity","title":"Check Blender"},{"state":"blocked","effective_app":"antigravity","msg":"Approve tool call","kind":"permission"}]}
+    """
+    let ps = parse_program_status_payload(ps_resp)
+    assert ps.state == "blocked"
+    assert ps.app == "antigravity"
+    assert ps.title == "Check Blender"
+    assert ps.msg == "Approve tool call"
+    assert ps.kind == "permission"
+}
+
+test "terminal write escapes control sequences cleanly" {
+    let payload = build_terminal_write_payload("session:1", "block:1", "\x1b[A\r\n")
+    assert payload.contains("\"data\":\"\\u001b[A\\r\\n\"")
+}
+
+test "format payload sets max_bytes and rich extra flags without extra_palette" {
+    let fp = build_terminal_format_payload("session:1", "block:1")
+    assert fp.contains("\"max_bytes\":524288")
+    assert fp.contains("\"extra_pwd\":true")
+    assert fp.contains("\"extra_hyperlink\":true")
+    assert fp.contains("\"extra_kitty_keyboard\":true")
+    assert fp.contains("\"extra_keyboard\":true")
+    assert fp.contains("\"extra_style\":true")
+    assert fp.contains("\"extra_charsets\":true")
+    assert fp.contains("\"extra_tabstops\":true")
+    assert !fp.contains("extra_palette")
+
+    let bp = build_terminal_blob_read_payload("session:1", "block:1", 42u64, 524288u64, 524288u64)
+    assert bp == "{\"session_id\":\"session:1\",\"block_id\":\"block:1\",\"args\":{\"id\":42,\"offset\":524288,\"max_bytes\":524288}}"
+
+    let .Some(fc) = parse_format_chunk("{\"content\":\"abc\",\"id\":7,\"eof\":false,\"total\":7300000}") else {
+        assert false
+        return
+    }
+    assert fc.content == "abc"
+    assert fc.blob_id == .Some(7u64)
+    assert !fc.eof
+    assert fc.total == 7300000u64
+
+    let .Some(bc) = parse_blob_read_chunk("{\"id\":7,\"data\":\"xyz\",\"eof\":true,\"total\":6}") else {
+        assert false
+        return
+    }
+    assert bc.blob_id == 7u64
+    assert bc.data == "xyz"
+    assert bc.eof
+    assert bc.total == 6u64
+}
+
+test "resize payload with cell_px, non-UTF8 mouse bytes, and divider center math" {
+    let r0 = build_terminal_resize_payload("s", "b", 80u64, 24u64)
+    assert !r0.contains("cell_width_px")
+    let r1 = build_terminal_resize_payload_with_cell("s", "b", 80u64, 24u64, 16u64, 34u64)
+    assert r1.contains("\"cell_width_px\":16")
+    assert r1.contains("\"cell_height_px\":34")
+
+    // Legacy X10 mouse bytes (> col 95) contain raw 0x80..0xFF bytes: must not be dropped.
+    let raw_x10: Vec<u8> = [0x1bu8, '[', 'M', 0x20u8, 0x90u8, 0xa5u8]
+    let converted: str = bytes_to_valid_utf8_str(raw_x10.view_of())
+    assert !converted.is_empty()
+    assert converted.contains("\x1b[M ")
+
+    // Divider center at ratio=0.5 with container_start=10, span=1006, gap=6 -> rect.x=510, center=513.
+    let div = ComputedSplitDivider {
+        split_id: "split:1",
+        before_block_id: "b1",
+        after_block_id: "b2",
+        horizontal: true,
+        rect: RexRect { x: 510.0, y: 20.0, w: 6.0, h: 600.0 },
+        container_start: 10.0,
+        container_span: 1006.0,
+    }
+    assert divider_ratio_for_pointer(div, 513.0, 100.0) == 0.5
+}
+
+test "extract_leading_vt_setup_prefix preserves extra_modes before first visible line" {
+    let raw: str = "\x1b[?2004h\x1b[?2031h\x1b[?1000h\x1b[?1006h\x1b[3g\x1b[9G\x1bH\x1b[H\r\nhello world\n"
+    let prefix: Vec<u8> = extract_leading_vt_setup_prefix(raw)
+    let pstr: str = std.text.from_utf8_slice(prefix.view_of()) catch { _ => "" }
+    assert pstr == "\x1b[?2004h\x1b[?2031h\x1b[?1000h\x1b[?1006h\x1b[3g\x1b[9G\x1bH\x1b[H"
+    assert !pstr.contains("hello")
+}
+
+test "generic shell title detection, RFC 3339 timestamp, process, ports, hosts, and client_perform" {
+    assert is_generic_shell_title("tkh@tkh-asus-roggm700tz:~")
+    assert is_generic_shell_title("root@prod:/var/log")
+    assert !is_generic_shell_title("Assess game prototype quality | tkh")
+    assert !is_generic_shell_title("Check For Blender 3D Software")
+
+    // 2026-12-29T09:49:12.003691633-06:00 == 2026-12-29T15:49:12Z == 1798559352
+    assert parse_rfc3339_epoch_secs("2026-12-29T15:49:12Z") == .Some(1798559352u64)
+    assert parse_rfc3339_epoch_secs("2026-12-29T09:49:12.003691633-06:00") == .Some(1798559352u64)
+
+    let ps = parse_program_status_payload("{\"records\":[{\"state\":\"working\",\"effective_app\":\"codex\",\"title\":\"Refactor\",\"msg\":\"Running tests\",\"progress\":65,\"updated_at\":\"2026-12-29T15:49:12Z\"}]}")
+    assert ps.progress == .Some(65u8)
+    assert ps.updated_at == .Some(1798559352u64)
+
+    let proc = parse_terminal_process_payload("{\"foreground\":{\"pid\":42,\"name\":\"agy\",\"cwd\":\"/home/tkh/Work\"},\"child\":{\"pid\":40,\"name\":\"bash\",\"cwd\":\"/home/tkh\"},\"home\":\"/home/tkh\",\"last_exit\":0}")
+    assert proc.fg_name == "agy"
+    assert proc.fg_cwd == "/home/tkh/Work"
+    assert proc.last_exit == .Some(0i32)
+
+    let ports = parse_terminal_ports_payload("{\"ports\":[{\"port\":3000,\"address\":\"127.0.0.1\",\"protocol\":\"tcp\",\"first_seen_at\":\"2026-12-29T15:00:00Z\"},{\"port\":8080,\"address\":\"::1\",\"protocol\":\"tcp\",\"first_seen_at\":\"2026-12-29T15:00:00Z\"}]}")
+    assert ports.len() == 2u64
+    assert ports[0u64] == 3000u16
+    assert ports[1u64] == 8080u16
+
+    let hosts = parse_hosts_list_payload("{\"hosts\":[{\"id\":\"host:1\",\"label\":\"studio\",\"endpoints\":[\"studio.tail.ts.net\"],\"icon\":\"desktop\"}]}")
+    assert hosts.len() == 1u64
+    assert hosts[0u64].label == "studio"
+    assert hosts[0u64].endpoint == "studio.tail.ts.net"
+
+    let cpr = """
+    {"type":"event","payload":{"type":"client_perform_requested","payload":{"call_id":"call-9","action":"client.url.open","args":{"url":"https://example.com"},"session_id":"session:1","block_id":"block:1"}}}
+    """
+    match parse_control_msg(cpr) {
+        .ClientPerformRequested { req } => {
+            assert req.call_id == "call-9"
+            assert req.action == "client.url.open"
+            assert req.args_json.contains("https://example.com")
+        }
+        _ => { assert false }
+    }
+
+    assert build_client_keymap_register_payload().contains("\"client.url.open\"")
+    assert build_client_reply_payload("call-9", true, "") == "{\"call_id\":\"call-9\",\"result\":null}"
+    assert build_client_reply_payload("call-9", false, "nope").contains("\"code\":\"refused\"")
+    assert build_terminal_set_theme_payload("s", "b", "#0d0d12", "#eceef4", "").contains("\"background\":\"#0d0d12\"")
+    assert build_move_window_payload("s", "w1", .Some("w2")).contains("\"before_window_id\":\"w2\"")
+    assert build_swap_blocks_payload("s", "b1", "b2").contains("\"other_block_id\":\"b2\"")
+}
+
+test "Wave 2: sparkline shift, Lua actions, client_prompt, layout JSON, and SKILL.md" {
+    // 1. 24-bucket sparkline ring
+    let s0: Vec<u32> = Vec.filled<u32>(24u64, 0u32)
+    let s1: Vec<u32> = extract_spark_step(s0.view_of(), 512u64)
+    assert s1.len() == 24u64
+    assert s1[23u64] == 512u32
+    let s2: Vec<u32> = extract_spark_step(s1.view_of(), 1024u64)
+    assert s2[22u64] == 512u32
+    assert s2[23u64] == 1024u32
+
+    // 2. Lua actions parser from client.keymap
+    let km = """
+    {"actions":[
+      {"name":"krex_rebalance","kind":"lua","title":"Rebalance Coordinator Grid","category":"Layouts","description":"Resize 38/62"},
+      {"name":"pane.split","kind":"client","title":"Split Pane"},
+      {"name":"com.superlogical.terminal.reset","kind":"block","title":"Reset Terminal"}
+    ]}
+    """
+    let lua_acts = parse_lua_actions_payload(km)
+    assert lua_acts.len() == 1u64
+    assert lua_acts[0u64].name == "krex_rebalance"
+    assert lua_acts[0u64].title == "Rebalance Coordinator Grid"
+    assert lua_acts[0u64].category == "Layouts"
+
+    // 3. client_prompt_requested & client_prompt_ended events + reply builders
+    let pr_ev = """
+    {"type":"event","payload":{"type":"client_prompt_requested","payload":{"call_id":"p-42","action":"krex_focus_worker","prompt":{"kind":"pick","title":"Pick Worker","placeholder":"Filter workers...","multiple":false,"allow_other":true,"items":[{"id":"b1","title":"Codex Auth","subtitle":"~/Work","detail":"working"},{"id":"b2","title":"OMP Tests","subtitle":"/tmp","detail":"done"}]}}}}
+    """
+    match parse_control_msg(pr_ev) {
+        .ClientPromptRequested { prompt } => {
+            assert prompt.call_id == "p-42"
+            assert prompt.kind == "pick"
+            assert prompt.title == "Pick Worker"
+            assert prompt.allow_other
+            assert prompt.items.len() == 2u64
+            assert prompt.items[0u64].id == "b1"
+            assert prompt.items[1u64].detail == "done"
+        }
+        _ => { assert false }
+    }
+    let pe_ev = "{\"type\":\"event\",\"payload\":{\"type\":\"client_prompt_ended\",\"payload\":{\"call_id\":\"p-42\",\"reason\":\"answered\"}}}"
+    match parse_control_msg(pe_ev) {
+        .ClientPromptEnded { call_id, reason } => {
+            assert call_id == "p-42"
+            assert reason == "answered"
+        }
+        _ => { assert false }
+    }
+    let km_ev = "{\"type\":\"event\",\"payload\":{\"type\":\"keymap_changed\",\"payload\":{\"generation\":5,\"hash\":\"abc\"}}}"
+    match parse_control_msg(km_ev) {
+        .KeymapChanged { generation, hash } => {
+            assert generation == 5u64
+            assert hash == "abc"
+        }
+        _ => { assert false }
+    }
+    assert build_client_prompt_text_reply("p-42", "hello") == "{\"call_id\":\"p-42\",\"result\":{\"text\":\"hello\"}}"
+    let pick_ids: Vec<str> = ["b1", "b2"]
+    assert build_client_prompt_pick_reply("p-42", pick_ids.view_of()) == "{\"call_id\":\"p-42\",\"result\":{\"ids\":[\"b1\",\"b2\"]}}"
+    assert build_client_prompt_cancel_reply("p-42") == "{\"call_id\":\"p-42\",\"result\":{\"cancelled\":true}}"
+    assert build_client_action_payload("krex_rebalance", "{}", .Some("s1"), .Some("b1")).contains("\"origin\":\"palette\"")
+
+    // 4. Coord item JSON roundtrip
+    let c0 = RexCoordItem {
+        id: 7u64,
+        ts_secs: 1798559352u64,
+        kind: "claim",
+        lane: "in_flight",
+        agent: "codex-1",
+        target: "main",
+        block_id: "block:1",
+        text: "Owning parser refactor",
+    }
+    let cjson: str = format_coord_item_json(c0)
+    let .Some(c1) = parse_coord_item_json(cjson) else {
+        assert false
+        return
+    }
+    assert c1.id == 7u64
+    assert c1.kind == "claim"
+    assert c1.lane == "in_flight"
+    assert c1.agent == "codex-1"
+    assert c1.text == "Owning parser refactor"
+
+    // 5. Layout JSON apply parser + exporter + embedded SKILL.md
+    let layout_spec = """
+    {
+      "session": "swarm-demo",
+      "cwd": "/home/tkh/Work",
+      "windows": [
+        {
+          "label": "agents",
+          "layout": {
+            "type": "split",
+            "direction": "horizontal",
+            "ratio": 0.38,
+            "before": { "type": "pane", "label": "coord", "command": "codex" },
+            "after":  { "type": "pane", "label": "worker-1", "cwd": "/tmp" }
+          }
+        }
+      ]
+    }
+    """
+    let rex_create = match parse_layout_spec_to_rex_create(layout_spec) {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert rex_create.contains("\"label\":\"swarm-demo\"")
+    assert rex_create.contains("\"window_label\":\"agents\"")
+    assert rex_create.contains("\"ratio\":0.3800")
+    assert rex_create.contains("\"cwd\":\"/tmp\"")
+
+    let sample_view_json = """
+    {"revision":1,"session_id":"session:exp","label":"exp","active_window_id":"window:1","windows":[{"window_id":"window:1","label":"main","layers":[{"kind":"tiled","layout":{"rect":[0,0,1,1],"split":{"split_id":"s1","direction":"horizontal","ratio":0.38,"before":{"rect":[0,0,0.38,1],"block_id":"b1"},"after":{"rect":[0.38,0,0.62,1],"block_id":"b2"}}},"blocks":[{"block_id":"b1","label":"coord","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell"},{"block_id":"b2","label":"worker","creator_name":"com.superlogical.terminal","flavor":"com.superlogical.terminal.shell"}]}]}]}
+    """
+    let .Some(exp_view) = parse_session_view_payload(sample_view_json) else {
+        assert false
+        return
+    }
+    let cwds: Vec<(str, str)> = [("b1", "/home/tkh/Work"), ("b2", "/tmp")]
+    let exported = export_session_layout_json(exp_view, cwds.view_of())
+    assert exported.contains("\"session\":\"exp\"")
+    assert exported.contains("\"type\":\"split\"")
+    assert exported.contains("\"ratio\":0.3800")
+    assert exported.contains("\"cwd\":\"/tmp\"")
+    assert parse_layout_spec_to_rex_create(exported) is .Ok(_)
+
+    let skill_md: str = vein_agent_skill_md()
+    assert skill_md.contains("name: vein")
+    assert skill_md.contains("vein ctl")
+    assert skill_md.contains("vein layout apply")
+    assert skill_md.contains("vein coord")
+    assert skill_md.contains("OSC 7501")
+
+    // 6. Nested session_created event format
+    let sc_ev = "{\"type\":\"event\",\"payload\":{\"type\":\"session_created\",\"payload\":{\"session\":{\"session_id\":\"session:new1\",\"label\":\"vein-layout-qa\"}}}}"
+    match parse_control_msg(sc_ev) {
+        .SessionCreated { session_id, label } => {
+            assert session_id == "session:new1"
+            assert label == "vein-layout-qa"
+        }
+        _ => { assert false }
+    }
+
+    // 7. Braille spinner stripping + clipboard_written / selection_copied events
+    assert strip_title_spinner("⠋ Working on auth | tkh") == "Working on auth | tkh"
+    assert strip_title_spinner("⠙ Working on auth | tkh") == "Working on auth | tkh"
+    assert strip_title_spinner("⠹   ") == ""
+
+    let cw_ev = "{\"type\":\"event\",\"payload\":{\"type\":\"session_event\",\"payload\":{\"session_id\":\"session:1\",\"event\":{\"type\":\"block_event\",\"payload\":{\"block_id\":\"block:a\",\"name\":\"clipboard_written\",\"payload\":{\"id\":99}}}}}}"
+    match parse_control_msg(cw_ev) {
+        .BlockClipboardWritten { session_id, block_id, text, copy_id, use_blob_read } => {
+            assert session_id == "session:1"
+            assert block_id == "block:a"
+            assert text.is_empty()
+            assert copy_id == .Some(99u64)
+            assert !use_blob_read
+        }
+        _ => { assert false }
+    }
+    let sc2_ev = "{\"type\":\"event\",\"payload\":{\"type\":\"session_event\",\"payload\":{\"session_id\":\"session:1\",\"event\":{\"type\":\"block_event\",\"payload\":{\"block_id\":\"block:a\",\"name\":\"selection_copied\",\"payload\":{\"text\":\"copied text\"}}}}}}"
+    match parse_control_msg(sc2_ev) {
+        .BlockClipboardWritten { text, use_blob_read, .. } => {
+            assert text == "copied text"
+            assert use_blob_read
+        }
+        _ => { assert false }
+    }
+    assert build_terminal_clipboard_read_payload("s1", "b1", 99u64, 0u64, 524288u64).contains("\"id\":99")
+}
+
+test "RexDataStream skips multi-chunk GHOSTSNP binary snapshots and syncs on channel nonce APC" {
+    // Build a real 32-byte WELCOME frame (0x81 + 16B token + 3 zeros + u32 grace + LE u64 nonce 9399249888919342517).
+    // 9399249888919342517 == 0x8270d7f9802acdb5 -> LE bytes: b5 cd 2a 80 f9 d7 70 82
+    let wel: Vec<u8> = Vec.filled<u8>(32u64, 0u8)
+    wel[0u64] = 0x81u8
+    wel[24u64] = 0xb5u8
+    wel[25u64] = 0xcdu8
+    wel[26u64] = 0x2au8
+    wel[27u64] = 0x80u8
+    wel[28u64] = 0xf9u8
+    wel[29u64] = 0xd7u8
+    wel[30u64] = 0x70u8
+    wel[31u64] = 0x82u8
+
+    let st: RexDataStream = RexDataStream.new()
+    match st.feed_frame(wel.view_of()) {
+        .Welcome { channel_nonce } => {
+            assert channel_nonce == 9399249888919342517u64
+        }
+        _ => { assert false }
+    }
+
+    // Frame 1: GHOSTSNP header + binary RGBA pixel data (reproducing f83a91 64 KiB chunk 1)
+    let c1: Vec<u8> = std.bytes.of_str("GHOSTSNP\x01\x00\x01\x00Ii")
+    c1.push(0xe9u8)
+    c1.push(0xffu8)
+    c1.push('#')
+    c1.push('#')
+    c1.push('9')
+    c1.push(0xffu8)
+    assert st.feed_frame(c1.view_of()) is .GhostSnapshot
+
+    // Frame 2: continuation chunk with RGBA pixels (no GHOSTSNP prefix!) + partial split marker at tail!
+    let c2: Vec<u8> = [
+        'I', 'i', 0xe9u8, 0xffu8, '#', '#', '9', 0xffu8, '0', '0', '/', '7', 0xffu8, 0u8, 0u8, 0u8,
+    ]
+    let split_head: Vec<u8> = std.bytes.of_str("\x1b_rex1;93992498")
+    for i in 0u64..split_head.len() {
+        c2.push(split_head[i])
+    }
+    assert st.feed_frame(c2.view_of()) is .GhostSnapshot
+
+    // Frame 3: completes the split channel-nonce APC marker across the chunk boundary + live VT!
+    let c3: Vec<u8> = std.bytes.of_str("88919342517;{\"type\":\"resize\",\"cols\":75,\"rows\":36}\x1b\\hello live")
+    match st.feed_frame(c3.view_of()) {
+        .LiveVt(bytes) => {
+            let s: str = std.text.from_utf8_slice(bytes.view_of()) catch { _ => "" }
+            assert s == "\x1b_rex1;9399249888919342517;{\"type\":\"resize\",\"cols\":75,\"rows\":36}\x1b\\hello live"
+            assert !s.contains("Ii")
+            assert !s.contains("##9")
+        }
+        _ => { assert false }
+    }
+
+    // Frame 4: subsequent live VT passes straight through untouched.
+    let c4: Vec<u8> = std.bytes.of_str("\x1b[?2026hnext\x1b[?2026l")
+    match st.feed_frame(c4.view_of()) {
+        .LiveVt(bytes) => {
+            let s: str = std.text.from_utf8_slice(bytes.view_of()) catch { _ => "" }
+            assert s == "\x1b[?2026hnext\x1b[?2026l"
+        }
+        _ => { assert false }
+    }
+
+    // Reject frame before WELCOME is classified as .Reject and never enters VT.
+    let st_rej: RexDataStream = RexDataStream.new()
+    let rej: Vec<u8> = [0x82u8, 0x01u8]
+    match st_rej.feed_frame(rej.view_of()) {
+        .Reject { reason } => { assert reason == 0x01u8 }
+        _ => { assert false }
+    }
+
+    // Non-snapshot plain VT after WELCOME passes through cleanly without dropping bytes.
+    let st_plain: RexDataStream = RexDataStream.new()
+    assert st_plain.feed_frame(wel.view_of()) is .Welcome { .. }
+    let p1: Vec<u8> = std.bytes.of_str("GHO")
+    assert st_plain.feed_frame(p1.view_of()) is .GhostSnapshot
+    let p2: Vec<u8> = std.bytes.of_str("ST text")
+    match st_plain.feed_frame(p2.view_of()) {
+        .LiveVt(bytes) => {
+            let s: str = std.text.from_utf8_slice(bytes.view_of()) catch { _ => "" }
+            assert s == "GHOST text"
+        }
+        _ => { assert false }
+    }
+}
+
+test "resolve_block_display_title formats agent app + cwd basename instead of generic user@host" {
+    // Wingman / skills case: stale bash user@host:cwd title + antigravity app + empty status_title
+    assert resolve_block_display_title(
+        "tkh@tkh-asus-roggm700tz:~/Work/vein",
+        "",
+        "shell",
+        "antigravity",
+        "/home/tkh/Work/vein",
+    ) == "Antigravity · vein"
+
+    assert resolve_block_display_title(
+        "tkh@tkh-asus-roggm700tz:~/Work",
+        "",
+        "",
+        "codex",
+        "/home/tkh/Work/",
+    ) == "Codex · Work"
+
+    // Custom block label wins over generic shell title when status_title is empty
+    assert resolve_block_display_title(
+        "tkh@tkh-asus-roggm700tz:~/Work/vein",
+        "",
+        "wingman",
+        "antigravity",
+        "/home/tkh/Work/vein",
+    ) == "wingman"
+
+    // OSC 7501 status_title still wins over generic shell title and label
+    assert resolve_block_display_title(
+        "tkh@tkh-asus-roggm700tz:~/Work/vein",
+        "Refactor Vulkan glyph atlas",
+        "wingman",
+        "antigravity",
+        "/home/tkh/Work/vein",
+    ) == "Refactor Vulkan glyph atlas"
+
+    // Real non-generic OSC 2 title is preserved as-is
+    assert resolve_block_display_title(
+        "Identify active Codex agents",
+        "",
+        "shell",
+        "antigravity",
+        "/home/tkh/Work",
+    ) == "Identify active Codex agents"
+
+    // Plain shell with no custom label or agent app falls back to raw_title
+    assert resolve_block_display_title(
+        "tkh@tkh-asus-roggm700tz:~/Work/vein",
+        "",
+        "shell",
+        "bash",
+        "/home/tkh/Work/vein",
+    ) == "tkh@tkh-asus-roggm700tz:~/Work/vein"
+}

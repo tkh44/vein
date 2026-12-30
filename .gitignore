@@ -1,0 +1,22 @@
+# Compiled binaries and Blood build artifacts
+/vein
+/vein.dev
+/vein.live
+/vein.tmp
+.blood/
+*.o
+
+# Screenshots outside docs/screenshots/
+*.png
+!docs/screenshots/
+!docs/screenshots/*.png
+
+# Logs, temp files, and editor backups
+/tmp
+/tmp/
+*.log
+*.tmp
+*.swp
+*.swo
+*~
+.DS_Store
