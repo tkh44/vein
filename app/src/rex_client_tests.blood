@@ -236,11 +236,13 @@ test "RexClient chunked format + blob_read hydrates >512 KiB terminal without 41
         }
         assert saw_live_tail
 
-        // Now trigger chunked format + blob_read hydration (>512 KiB) and verify it completes cleanly with marker + pwd intact!
+        // Now trigger fresh chunked format + blob_read re-hydration (>512 KiB) and verify it completes cleanly with marker + pwd intact!
+        assert rc.pane_is_data_live(bid)
         rc.resize_block_with_cell(bid, 100u64, 30u64, 16u64, 32u64)
-        rc.request_format_hydration(bid)
+        rc.rehydrate_block(bid)
+        assert rc.panes[pane_idx].format_in_flight
         let t_hyd: u64 = std.sys.Clock.now()
-        while !rc.panes[pane_idx].hydrated && (std.sys.Clock.now() - t_hyd) < 4_000_000_000u64 {
+        while rc.panes[pane_idx].format_in_flight && (std.sys.Clock.now() - t_hyd) < 4_000_000_000u64 {
             let _ = rc.poll(std.sys.Clock.now(), style)
             std.sys.Clock.sleep(std.time.millis(5))
         }

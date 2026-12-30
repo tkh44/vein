@@ -197,6 +197,7 @@ pub struct VeinModel {
     pub toast_text: str,
     pub home_dir: str,
     pub now_epoch_secs: u64,
+    pub ghost_phase: u64,
     pub collapsed_sessions: Vec<str>,
     pub confirm_destroy_session: Option<u64>,
     pub pending_msgs: Vec<VeinMsg>,
@@ -1235,6 +1236,166 @@ priv fn draw_icon_down_arrow(ink: ui.Color, mut v: ui.View<VeinMsg>) {
     v.decorative()
 }
 
+/// Aggregates 24-bucket `rx_spark` telemetry + semantic agent states across all panes in a session.
+priv fn aggregate_session_ghost(rc: RexClient, session_id: str) -> (Vec<u32>, u32, bool, bool, bool) {
+    let buckets: Vec<u32> = Vec.filled<u32>(24u64, 0u32)
+    let any_working: bool = false
+    let any_blocked: bool = false
+    let any_done: bool = false
+    for i in 0u64..rc.block_meta.len() {
+        let bm = rc.block_meta[i]
+        if bm.session_id != session_id { continue }
+        let st: str = bm.agent_state
+        if st == "working" { any_working = true }
+        else if st == "blocked" || st == "error" { any_blocked = true }
+        else if st == "done" { any_done = true }
+        if rc.find_pane_idx(bm.block_id) is .Some(pi) {
+            let sp = rc.panes[pi].rx_spark.view_of()
+            let lim: u64 = if sp.len() < 24u64 { sp.len() } else { 24u64 }
+            for b in 0u64..lim {
+                let sum: u64 = buckets[b].to_u64() + sp[b].to_u64()
+                buckets[b] = if sum > 1_000_000u64 { 1_000_000u32 } else { sum.to_u32() }
+            }
+        }
+    }
+    let max_spark: u32 = 0u32
+    for b in 0u64..24u64 {
+        if buckets[b] > max_spark { max_spark = buckets[b] }
+    }
+    (buckets, max_spark, any_working, any_blocked, any_done)
+}
+
+/// Aggregates 24-bucket `rx_spark` telemetry + semantic agent states across all panes in a window.
+priv fn aggregate_window_ghost(rc: RexClient, w: RexWindowView) -> (Vec<u32>, u32, bool, bool, bool) {
+    let buckets: Vec<u32> = Vec.filled<u32>(24u64, 0u32)
+    let any_working: bool = false
+    let any_blocked: bool = false
+    let any_done: bool = false
+    for i in 0u64..w.blocks.len() {
+        let bid: str = w.blocks[i].block_id
+        let st: str = rc.block_agent_state(bid)
+        if st == "working" { any_working = true }
+        else if st == "blocked" || st == "error" { any_blocked = true }
+        else if st == "done" { any_done = true }
+        if rc.find_pane_idx(bid) is .Some(pi) {
+            let sp = rc.panes[pi].rx_spark.view_of()
+            let lim: u64 = if sp.len() < 24u64 { sp.len() } else { 24u64 }
+            for b in 0u64..lim {
+                let sum: u64 = buckets[b].to_u64() + sp[b].to_u64()
+                buckets[b] = if sum > 1_000_000u64 { 1_000_000u32 } else { sum.to_u32() }
+            }
+        }
+    }
+    let max_spark: u32 = 0u32
+    for b in 0u64..24u64 {
+        if buckets[b] > max_spark { max_spark = buckets[b] }
+    }
+    (buckets, max_spark, any_working, any_blocked, any_done)
+}
+
+priv fn ghost_activity_rgb(any_working: bool, any_blocked: bool, any_done: bool, max_spark: u32, t: VeinThemeConfig) -> u32 {
+    if any_blocked {
+        return 0xF59E0Bu32
+    }
+    if !any_working && any_done && max_spark > 0u32 {
+        return 0x34D399u32
+    }
+    t.accent_rgb
+}
+
+/// Whisper-quiet oscilloscope Ghost Activity Waveform rendered behind active sidebar rows.
+/// Draws nothing when completely idle (`!any_working && max_spark == 0`), never intercepts clicks.
+priv fn draw_ghost_activity_bg(
+    key: str,
+    buckets: [u32],
+    max_spark: u32,
+    any_working: bool,
+    rgb: u32,
+    w_pt: f32,
+    h_pt: f32,
+    ghost_phase: u64,
+    phase_offset: f32,
+    mut v: ui.View<VeinMsg>,
+) {
+    if !any_working && max_spark == 0u32 {
+        return
+    }
+    if w_pt < 28.0 || h_pt < 10.0 {
+        return
+    }
+    let denom: f32 = if max_spark > 96u32 { max_spark.to_f32() } else { 96.0 }
+    let raw_n: Vec<f32> = Vec.filled<f32>(24u64, 0.0)
+    if max_spark > 0u32 {
+        let lim: u64 = if buckets.len() < 24u64 { buckets.len() } else { 24u64 }
+        for i in 0u64..lim {
+            let val: u32 = buckets[i]
+            if val > 0u32 {
+                let r: f32 = std.f32.sqrt(val.to_f32() / denom)
+                raw_n[i] = if r > 1.0 { 1.0 } else { r }
+            }
+        }
+    }
+
+    let base_y: f32 = h_pt - 1.0
+    let max_amp: f32 = h_pt * 0.62
+    let phase_rad: f32 = (ghost_phase.to_f32() * 0.34) + phase_offset
+    let ys: Vec<f32> = Vec.filled<f32>(24u64, base_y)
+    for i in 0u64..24u64 {
+        let prev_v: f32 = if i > 0u64 { raw_n[i - 1u64] } else { raw_n[0u64] }
+        let cur_v: f32 = raw_n[i]
+        let next_v: f32 = if i + 1u64 < 24u64 { raw_n[i + 1u64] } else { raw_n[23u64] }
+        let sm: f32 = 0.22 * prev_v + 0.56 * cur_v + 0.22 * next_v
+
+        let amp: f32 = if any_working {
+            let xn: f32 = i.to_f32() / 23.0
+            let w1: f32 = 0.5 + 0.5 * std.f32.sin(xn * 5.2 - phase_rad)
+            let w2: f32 = 0.5 + 0.5 * std.f32.sin(xn * 9.8 - phase_rad * 1.45 + 1.1)
+            let breath: f32 = 0.14 + 0.20 * (0.65 * w1 + 0.35 * w2)
+            let combined: f32 = if sm > breath { sm } else { breath + sm * 0.25 }
+            if combined > 1.0 { 1.0 } else { combined }
+        } else {
+            sm
+        }
+        let env: f32 = if i == 0u64 { 0.35 } else if i == 1u64 { 0.72 } else { 1.0 }
+        ys[i] = base_y - (amp * env * max_amp)
+    }
+
+    let base_col: ui.Color = col(rgb)
+    let has_real: bool = max_spark > 0u32
+    let fill_lo: f32 = if has_real { 0.03 } else { 0.02 }
+    let fill_hi: f32 = if has_real { 0.14 } else { 0.085 }
+    let crest_lo: f32 = if has_real { 0.04 } else { 0.03 }
+    let crest_hi: f32 = if has_real { 0.30 } else { 0.22 }
+    let span_x: f32 = w_pt - 8.0
+
+    v.canvas_static(key, ui.Size.new(w_pt, h_pt), |mut c| {
+        let c_bot: ui.Color = base_col.with_alpha(0.0)
+        for i in 0u64..23u64 {
+            let t0: f32 = i.to_f32() / 23.0
+            let t1: f32 = (i + 1u64).to_f32() / 23.0
+            let e0: f32 = t0 * (0.35 + 0.65 * t0)
+            let e1: f32 = t1 * (0.35 + 0.65 * t1)
+            let x0: f32 = 4.0 + t0 * span_x
+            let x1: f32 = 4.0 + t1 * span_x
+            let y0: f32 = ys[i]
+            let y1: f32 = ys[i + 1u64]
+            if y0 < base_y - 0.15 || y1 < base_y - 0.15 {
+                let fa0: f32 = fill_lo + (fill_hi - fill_lo) * e0
+                let fa1: f32 = fill_lo + (fill_hi - fill_lo) * e1
+                let p0: ui.canvas.Pt = ui.canvas.Pt.new(x0, y0)
+                let p1: ui.canvas.Pt = ui.canvas.Pt.new(x1, y1)
+                let b0: ui.canvas.Pt = ui.canvas.Pt.new(x0, base_y)
+                let b1: ui.canvas.Pt = ui.canvas.Pt.new(x1, base_y)
+                c.tri(p0, p1, b1, base_col.with_alpha(fa0), base_col.with_alpha(fa1), c_bot, 0u32)
+                c.tri(p0, b1, b0, base_col.with_alpha(fa0), c_bot, c_bot, 0u32)
+                let ca: f32 = crest_lo + (crest_hi - crest_lo) * ((e0 + e1) * 0.5)
+                c.line(p0, p1, ui.canvas.StrokeStyle { width: 1.0, ink: base_col.with_alpha(ca), caps: ui.CAP_ROUND })
+            }
+        }
+    })
+    v.decorative()
+}
+
 /// GPU 24-bucket PTY throughput sparkline (`rx_spark`), zero CPU overhead.
 priv fn draw_sparkline(key: str, buckets: [u32], w_pt: f32, h_pt: f32, ink: ui.Color, base_ink: ui.Color, mut v: ui.View<VeinMsg>) {
     let max_v: u32 = 1u32
@@ -1619,11 +1780,17 @@ priv fn draw_sidebar_window_row(
     } else {
         infer_program_badge(app_name, w.label, "", raw_title)
     }
-    let has_status: bool = !state.is_empty() || any_bell
+    let (w_buckets, w_max_spark, w_working, w_blocked, w_done) = aggregate_window_ghost(m.rex, w)
+    let show_status_dot: bool = !is_blocked && (
+        state == "error"
+        || state == "done"
+        || (state == "working" && (prog is .Some(_)))
+        || (state.is_empty() && any_bell)
+    )
     let pane_count: u64 = w.blocks.len()
     let primary_text: str = if is_blocked && !blocked_msg.is_empty() { blocked_msg } else { raw_title }
 
-    let right_px: f32 = (if pane_count > 1u64 { 18.0 } else { 0.0 }) + (if has_status && !is_blocked { 20.0 } else { 0.0 })
+    let right_px: f32 = (if pane_count > 1u64 { 18.0 } else { 0.0 }) + (if show_status_dot { 22.0 } else { 0.0 })
     let usable_px: f32 = sb_w - 64.0 - right_px
     let total_budget: u64 = if usable_px > 60.0 { (usable_px / 6.8).to_u64() } else { 10u64 }
     let short_dir: str = if !is_blocked && !pwd_raw.is_empty() && total_budget >= 18u64 {
@@ -1645,7 +1812,6 @@ priv fn draw_sidebar_window_row(
             border: .Some(pill_active_border(t)),
             border_w: 1.0,
             radius: 8.5,
-            pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0, specified: true },
             clip_children: true,
         })
     } else if is_blocked {
@@ -1655,7 +1821,6 @@ priv fn draw_sidebar_window_row(
             border: .Some(col_a(0xF59E0Bu32, 0.35)),
             border_w: 0.75,
             radius: 8.5,
-            pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0, specified: true },
             clip_children: true,
         })
     } else {
@@ -1663,7 +1828,6 @@ priv fn draw_sidebar_window_row(
             bg: .Some(ui.Color.clear()),
             hover_bg: .Some(col(t.surface_rgb)),
             radius: 8.5,
-            pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0, specified: true },
             clip_children: true,
         })
     }
@@ -1693,26 +1857,46 @@ priv fn draw_sidebar_window_row(
         text_trim: .Cap,
     })
 
-    let row_key: u64 = si * 1000u64 + wi + 200u64
-    v.row_ix(row_key, ui.Box {
-        w: .Fill, h: .Fixed { pt: 33.0 }, gap: 7.0, align: .Center, justify: .SpaceBetween, style: row_st,
+    let w_row_w: f32 = if sb_w > 32.0 { sb_w - 16.0 } else { 120.0 }
+    let w_ghost_rgb: u32 = ghost_activity_rgb(w_working, w_blocked || is_blocked, w_done, w_max_spark, t)
+    v.stack("wrow_${si}_${wi}", ui.Box {
+        w: .Fill, h: .Fixed { pt: 33.0 }, style: row_st,
     }) { mut v =>
-        v.row("l", ui.Box {
-            w: .Fill, h: .Fill, gap: 7.0, align: .Center, style: v.style(ui.Style { clip_children: true }),
-        }) { mut v =>
-            draw_program_badge(badge, 18.0, mut v)
-            v.text("ttl", display_title, title_st)
-            if !short_dir.is_empty() {
-                v.text("cwd", short_dir, cwd_st)
-            }
+        if w_working || w_max_spark > 0u32 {
+            draw_ghost_activity_bg(
+                "wg_${si}_${wi}",
+                w_buckets.view_of(),
+                w_max_spark,
+                w_working,
+                w_ghost_rgb,
+                w_row_w,
+                33.0,
+                m.ghost_phase,
+                (si * 7u64 + wi * 3u64).to_f32() * 1.1,
+                mut v,
+            )
         }
-        if (pane_count > 1u64) || (has_status && !is_blocked) {
-            v.row("r", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
-                if pane_count > 1u64 {
-                    v.text("pcnt", "${pane_count}", cnt_st)
+        v.row("fg", ui.Box {
+            w: .Fill, h: .Fill, gap: 7.0, align: .Center, justify: .SpaceBetween,
+            pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0, specified: true },
+        }) { mut v =>
+            v.row("l", ui.Box {
+                w: .Fill, h: .Fill, gap: 7.0, align: .Center, style: v.style(ui.Style { clip_children: true }),
+            }) { mut v =>
+                draw_program_badge(badge, 18.0, mut v)
+                v.text("ttl", display_title, title_st)
+                if !short_dir.is_empty() {
+                    v.text("cwd", short_dir, cwd_st)
                 }
-                if has_status && !is_blocked {
-                    draw_status_indicator(state, prog, any_bell, t, mut v)
+            }
+            if (pane_count > 1u64) || show_status_dot {
+                v.row("r", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                    if pane_count > 1u64 {
+                        v.text("pcnt", "${pane_count}", cnt_st)
+                    }
+                    if show_status_dot {
+                        draw_status_indicator(state, prog, any_bell, t, mut v)
+                    }
                 }
             }
         }
@@ -1776,6 +1960,9 @@ priv fn draw_sidebar_sessions_tree(m: VeinModel, sb_w: f32, mut v: ui.View<VeinM
             let is_collapsed: bool = vein_is_session_collapsed(m, s.session_id)
             let s_label: str = if s.label.is_empty() { s.session_id.clone() } else { s.label.clone() }
             let s_short: str = truncate_str(s_label, 15u64)
+            let (s_buckets, s_max_spark, s_working, s_blocked, s_done) = aggregate_session_ghost(m.rex, s.session_id)
+            let s_ghost_rgb: u32 = ghost_activity_rgb(s_working, s_blocked, s_done, s_max_spark, t)
+            let s_hdr_w: f32 = if sb_w > 32.0 { sb_w - 16.0 } else { 120.0 }
 
             v.col_ix(si + 10u64, ui.Box {
                 w: .Fill, h: .Hug, gap: 2.0,
@@ -1793,69 +1980,91 @@ priv fn draw_sidebar_sessions_tree(m: VeinModel, sb_w: f32, mut v: ui.View<VeinM
                     pad: ui.Insets { left: 4.0, top: 3.0, right: 6.0, bottom: 3.0, specified: true },
                     clip_children: true,
                 })
-                v.row("shdr", ui.Box {
-                    w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween,
-                    pad: ui.Insets { left: 2.0, top: 0.0, right: 2.0, bottom: 2.0, specified: true },
+                let sh_wrap_st: ui.StyleId = v.style(ui.Style {
+                    radius: 6.0,
+                    clip_children: true,
+                })
+                v.stack("shdr_bg_${si}", ui.Box {
+                    w: .Fill, h: .Fixed { pt: 26.0 }, style: sh_wrap_st,
                 }) { mut v =>
-                    v.row("sh_l_wrap", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
-                        v.row("schev", ui.Box {
-                            w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: act_btn_st,
-                        }) { mut v =>
-                            draw_icon_chevron(col(t.text_muted_rgb), is_collapsed, mut v)
-                        }
-                        v.on_click(VeinMsg.ToggleSessionCollapse(si))
-
-                        v.row("sh_l", ui.Box { w: .Fill, h: .Hug, align: .Center, style: sh_click_st }) { mut v =>
-                            v.text("sname", s_short, sh_txt_st)
-                        }
-                        v.on_click(VeinMsg.SelectSession(si))
+                    if s_working || s_max_spark > 0u32 {
+                        draw_ghost_activity_bg(
+                            "sg_${si}",
+                            s_buckets.view_of(),
+                            s_max_spark,
+                            s_working,
+                            s_ghost_rgb,
+                            s_hdr_w,
+                            26.0,
+                            m.ghost_phase,
+                            si.to_f32() * 1.7,
+                            mut v,
+                        )
                     }
-
-                    v.row("sh_r", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
-                        if m.confirm_destroy_session == .Some(si) {
-                            let conf_st: ui.StyleId = v.style(ui.Style {
-                                bg: .Some(accent_soft_bg(t)),
-                                hover_bg: .Some(accent_soft_hover(t)),
-                                border: .Some(card_focus_border(t)),
-                                border_w: 0.75,
-                                color: .Some(col(t.text_rgb)),
-                                radius: 4.0,
-                                pad: ui.Insets { left: 5.0, top: 2.0, right: 5.0, bottom: 2.0, specified: true },
-                                font: ui.Font.sized(9.5, ui.FACE_SEMIBOLD),
-                                text_trim: .Cap,
-                            })
-                            let no_st: ui.StyleId = v.style(ui.Style {
-                                bg: .Some(col(t.surface_rgb)),
-                                hover_bg: .Some(col(t.surface_hover_rgb)),
-                                color: .Some(col(t.text_dim_rgb)),
-                                radius: 4.0,
-                                pad: ui.Insets { left: 4.0, top: 2.0, right: 4.0, bottom: 2.0, specified: true },
-                                font: ui.Font.sized(9.5, ui.FACE_MEDIUM),
-                                text_trim: .Cap,
-                            })
-                            v.button_styled("sconf", "Kill?", conf_st, VeinMsg.DestroySession(si))
-                            v.button_styled("scanc", "No", no_st, VeinMsg.CancelDestroySession)
-                        } else {
-                            v.row("sren", ui.Box {
+                    v.row("shdr", ui.Box {
+                        w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween,
+                        pad: ui.Insets { left: 2.0, top: 0.0, right: 2.0, bottom: 2.0, specified: true },
+                    }) { mut v =>
+                        v.row("sh_l_wrap", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+                            v.row("schev", ui.Box {
                                 w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: act_btn_st,
                             }) { mut v =>
-                                draw_icon_pencil(col(t.text_muted_rgb), mut v)
+                                draw_icon_chevron(col(t.text_muted_rgb), is_collapsed, mut v)
                             }
-                            v.on_click(VeinMsg.OpenRenameSessionAt(si))
+                            v.on_click(VeinMsg.ToggleSessionCollapse(si))
 
-                            v.row("sadd", ui.Box {
-                                w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: act_btn_st,
-                            }) { mut v =>
-                                draw_icon_plus(col(t.text_muted_rgb), 9.0, mut v)
+                            v.row("sh_l", ui.Box { w: .Fill, h: .Hug, align: .Center, style: sh_click_st }) { mut v =>
+                                v.text("sname", s_short, sh_txt_st)
                             }
-                            v.on_click(VeinMsg.NewWindowInSession(si))
+                            v.on_click(VeinMsg.SelectSession(si))
+                        }
 
-                            v.row("sdel", ui.Box {
-                                w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: del_btn_st,
-                            }) { mut v =>
-                                draw_icon_close(col(t.text_muted_rgb), 9.0, mut v)
+                        v.row("sh_r", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                            if m.confirm_destroy_session == .Some(si) {
+                                let conf_st: ui.StyleId = v.style(ui.Style {
+                                    bg: .Some(accent_soft_bg(t)),
+                                    hover_bg: .Some(accent_soft_hover(t)),
+                                    border: .Some(card_focus_border(t)),
+                                    border_w: 0.75,
+                                    color: .Some(col(t.text_rgb)),
+                                    radius: 4.0,
+                                    pad: ui.Insets { left: 5.0, top: 2.0, right: 5.0, bottom: 2.0, specified: true },
+                                    font: ui.Font.sized(9.5, ui.FACE_SEMIBOLD),
+                                    text_trim: .Cap,
+                                })
+                                let no_st: ui.StyleId = v.style(ui.Style {
+                                    bg: .Some(col(t.surface_rgb)),
+                                    hover_bg: .Some(col(t.surface_hover_rgb)),
+                                    color: .Some(col(t.text_dim_rgb)),
+                                    radius: 4.0,
+                                    pad: ui.Insets { left: 4.0, top: 2.0, right: 4.0, bottom: 2.0, specified: true },
+                                    font: ui.Font.sized(9.5, ui.FACE_MEDIUM),
+                                    text_trim: .Cap,
+                                })
+                                v.button_styled("sconf", "Kill?", conf_st, VeinMsg.DestroySession(si))
+                                v.button_styled("scanc", "No", no_st, VeinMsg.CancelDestroySession)
+                            } else {
+                                v.row("sren", ui.Box {
+                                    w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: act_btn_st,
+                                }) { mut v =>
+                                    draw_icon_pencil(col(t.text_muted_rgb), mut v)
+                                }
+                                v.on_click(VeinMsg.OpenRenameSessionAt(si))
+
+                                v.row("sadd", ui.Box {
+                                    w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: act_btn_st,
+                                }) { mut v =>
+                                    draw_icon_plus(col(t.text_muted_rgb), 9.0, mut v)
+                                }
+                                v.on_click(VeinMsg.NewWindowInSession(si))
+
+                                v.row("sdel", ui.Box {
+                                    w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: del_btn_st,
+                                }) { mut v =>
+                                    draw_icon_close(col(t.text_muted_rgb), 9.0, mut v)
+                                }
+                                v.on_click(VeinMsg.DestroySession(si))
                             }
-                            v.on_click(VeinMsg.DestroySession(si))
                         }
                     }
                 }

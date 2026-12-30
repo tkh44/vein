@@ -21,8 +21,8 @@ pub enum PendingKind {
     SessionView { session_id: str },
     CreateSession,
     DataConnect { session_id: str, block_id: str },
-    Format { session_id: str, block_id: str },
-    BlobRead { session_id: str, block_id: str, blob_id: u64, offset: u64 },
+    Format { session_id: str, block_id: str, gen: u64 },
+    BlobRead { session_id: str, block_id: str, blob_id: u64, offset: u64, gen: u64 },
     ClipboardRead { session_id: str, block_id: str, copy_id: u64, offset: u64, use_blob_read: bool },
     TerminalTitle { session_id: str, block_id: str },
     TerminalPwd { session_id: str, block_id: str },
@@ -93,6 +93,8 @@ pub struct RexTermPane {
     pub format_requested: bool,
     pub format_in_flight: bool,
     pub format_skip_first_line: bool,
+    pub format_gen: u64,
+    pub format_retries: u32,
     pub format_buf: Vec<u8>,
     pub pending_live_vt: Vec<u8>,
     pub hydrated: bool,
@@ -1694,8 +1696,88 @@ pub fn RexClient.resize_block(mut rc: RexClient, block_id: str, cols: u64, rows:
     rc.resize_block_with_cell(block_id, cols, rows, 0u64, 0u64)
 }
 
-/// Triggers initial VT screen hydration (`com.superlogical.terminal.format` + `blob_read` chunks) for `block_id`.
-/// Runtime must call this AFTER sizing the pane to its actual viewport so hydration matches the live grid.
+/// Returns true when `block_id`'s `/api/data` stream has finished skipping any initial
+/// `GHOSTSNP` snapshot and is actively streaming post-snapshot live VT bytes.
+pub fn RexClient.pane_is_data_live(rc: RexClient, block_id: str) -> bool {
+    if rc.find_pane_idx(block_id) is .Some(pi) {
+        return rc.panes[pi].data_stream.is_live()
+    }
+    false
+}
+
+/// Forces a fresh `com.superlogical.terminal.format` (+ chunked `blob_read`) hydration for `rc.panes[pi]`,
+/// clearing stale buffers and bumping `format_gen` so overlapping in-flight responses are ignored.
+/// Any live VT arriving on `/api/data` while `format_in_flight` is true buffers into `pending_live_vt`
+/// and replays cleanly on top of the formatted screen (zero dead gap).
+pub fn rehydrate_pane_from_format(mut rc: RexClient, pi: u64)
+    needs { std.os.Libc, std.sys.Random }
+{
+    if !rc.connected || pi >= rc.panes.len() {
+        return
+    }
+    let sid: str = rc.panes[pi].session_id.clone()
+    let bid: str = rc.panes[pi].block_id.clone()
+    if sid.is_empty() || bid.is_empty() {
+        return
+    }
+    rc.panes[pi].format_gen += 1u64
+    let gen: u64 = rc.panes[pi].format_gen
+    rc.panes[pi].format_requested = true
+    rc.panes[pi].format_in_flight = true
+    rc.panes[pi].format_skip_first_line = false
+    rc.panes[pi].format_buf = []
+    rc.panes[pi].pending_live_vt = []
+    let sent: bool = rc.send_req(
+        "com.superlogical.terminal.format",
+        build_terminal_format_payload(sid, bid),
+        .Format { session_id: sid, block_id: bid, gen },
+    )
+    if !sent {
+        rc.panes[pi].format_requested = false
+        rc.panes[pi].format_in_flight = false
+    }
+}
+
+/// Forces a fresh VT screen re-hydration for `block_id`.
+pub fn RexClient.rehydrate_block(mut rc: RexClient, block_id: str)
+    needs { std.os.Libc, std.sys.Random }
+{
+    if !rc.connected || block_id.is_empty() {
+        return
+    }
+    if rc.find_pane_idx(block_id) is .Some(pi) {
+        rc.panes[pi].format_retries = 0u32
+        rehydrate_pane_from_format(mut rc, pi)
+    }
+}
+
+/// Re-hydrates every terminal pane in the currently active window from `com.superlogical.terminal.format`.
+pub fn RexClient.rehydrate_active_window(mut rc: RexClient)
+    needs { std.os.Libc, std.sys.Random }
+{
+    if !rc.connected {
+        return
+    }
+    let bids: Vec<str> = []
+    if rc.active_view is .Some(view) {
+        if rc.active_window_idx() is .Some(wi) {
+            let w = view.windows[wi]
+            for bi in 0u64..w.blocks.len() {
+                let b = w.blocks[bi]
+                if b.creator_name == REX_TERMINAL_CREATOR || b.creator_name.is_empty() {
+                    bids.push(b.block_id.clone())
+                }
+            }
+        }
+    }
+    for i in 0u64..bids.len() {
+        rc.rehydrate_block(bids[i].clone())
+    }
+}
+
+/// Triggers initial VT screen hydration (`com.superlogical.terminal.format` + `blob_read` chunks) for `block_id`
+/// if not already requested. Runtime should gate this on `pane_is_data_live(block_id)` so hydration
+/// never races ahead of `/api/data` `GHOSTSNP` sync.
 pub fn RexClient.request_format_hydration(mut rc: RexClient, block_id: str)
     needs { std.os.Libc, std.sys.Random }
 {
@@ -1706,20 +1788,7 @@ pub fn RexClient.request_format_hydration(mut rc: RexClient, block_id: str)
     if rc.panes[idx].format_requested {
         return
     }
-    let sid: str = rc.panes[idx].session_id.clone()
-    rc.panes[idx].format_requested = true
-    rc.panes[idx].format_in_flight = true
-    rc.panes[idx].format_skip_first_line = false
-    rc.panes[idx].format_buf = []
-    let sent: bool = rc.send_req(
-        "com.superlogical.terminal.format",
-        build_terminal_format_payload(sid, block_id),
-        .Format { session_id: sid, block_id: block_id.clone() },
-    )
-    if !sent {
-        rc.panes[idx].format_requested = false
-        rc.panes[idx].format_in_flight = false
-    }
+    rehydrate_pane_from_format(mut rc, idx)
 }
 
 /// Requests `session.view` for every known Rex session so `session_views` and sidebar trees stay current.
@@ -2170,6 +2239,8 @@ pub fn RexClient.ensure_panes_for_view(mut rc: RexClient, style: TermFontStyle)
                     format_requested: false,
                     format_in_flight: false,
                     format_skip_first_line: false,
+                    format_gen: 0u64,
+                    format_retries: 0u32,
                     format_buf: [],
                     pending_live_vt: [],
                     hydrated: false,
@@ -2361,6 +2432,7 @@ priv fn finish_pane_hydration(mut rc: RexClient, idx: u64, now_ns: u64)
     let live_bytes: Vec<u8> = std.mem.replace(mut rc.panes[idx].pending_live_vt, [])
     rc.panes[idx].format_in_flight = false
     rc.panes[idx].format_skip_first_line = false
+    rc.panes[idx].format_retries = 0u32
     rc.panes[idx].hydrated = true
 
     let actions: Vec<ui.terminal.PaneAction> = []
@@ -2392,12 +2464,33 @@ priv fn finish_pane_hydration(mut rc: RexClient, idx: u64, now_ns: u64)
     rc.view_dirty = true
 }
 
-priv fn abort_pane_hydration_on_error(mut rc: RexClient, block_id: str, now_ns: u64)
+priv fn abort_pane_hydration_on_error(mut rc: RexClient, block_id: str, gen: u64, now_ns: u64)
     needs { std.os.Libc, std.sys.Random }
 {
     let .Some(idx) = rc.find_pane_idx(block_id) else { return }
+    if rc.panes[idx].format_gen != gen {
+        return
+    }
     rc.panes[idx].format_buf = []
-    finish_pane_hydration(mut rc, idx, now_ns)
+    rc.panes[idx].format_in_flight = false
+    rc.panes[idx].format_skip_first_line = false
+    let live_bytes: Vec<u8> = std.mem.replace(mut rc.panes[idx].pending_live_vt, [])
+    if !live_bytes.is_empty() {
+        let actions: Vec<ui.terminal.PaneAction> = []
+        rc.panes[idx].pane.feed(live_bytes.view_of(), now_ns, mut actions)
+        let clip_copies: Vec<str> = []
+        collect_feed_clipboard_copies(actions.view_of(), mut clip_copies)
+        for i in 0u64..clip_copies.len() {
+            push_pending_clipboard_copy(mut rc, clip_copies[i].clone())
+        }
+    }
+    // Never permanently lock a blank pane on a transient format/blob_read error:
+    // allow up to 3 automatic retries when the pane has not yet hydrated.
+    if !rc.panes[idx].hydrated && rc.panes[idx].format_retries < 3u32 {
+        rc.panes[idx].format_retries += 1u32
+        rc.panes[idx].format_requested = false
+    }
+    rc.view_dirty = true
 }
 
 priv fn reset_pane_stream_state(mut p: RexTermPane) needs { std.os.Libc } {
@@ -2414,6 +2507,8 @@ priv fn reset_pane_stream_state(mut p: RexTermPane) needs { std.os.Libc } {
     p.format_requested = false
     p.format_in_flight = false
     p.format_skip_first_line = false
+    p.format_gen += 1u64
+    p.format_retries = 0u32
     p.format_buf = []
     p.pending_live_vt = []
     p.hydrated = false
@@ -2457,12 +2552,12 @@ priv fn handle_control_msg(mut rc: RexClient, move msg: RexControlMsg, now_ns: u
                     | .Some(.HostsList)
                     | .Some(.ClientKeymap)
                     | .Some(.UndoClose) => return,
-                    .Some(.Format { session_id: _, block_id }) => {
-                        abort_pane_hydration_on_error(mut rc, block_id, now_ns)
+                    .Some(.Format { session_id: _, block_id, gen }) => {
+                        abort_pane_hydration_on_error(mut rc, block_id, gen, now_ns)
                         return
                     }
-                    .Some(.BlobRead { session_id: _, block_id, blob_id: _, offset: _ }) => {
-                        abort_pane_hydration_on_error(mut rc, block_id, now_ns)
+                    .Some(.BlobRead { session_id: _, block_id, blob_id: _, offset: _, gen }) => {
+                        abort_pane_hydration_on_error(mut rc, block_id, gen, now_ns)
                         return
                     }
                     .Some(.ClipboardRead { .. }) => {
@@ -2606,8 +2701,11 @@ priv fn handle_control_msg(mut rc: RexClient, move msg: RexControlMsg, now_ns: u
                         }
                     }
                 }
-                .Format { session_id, block_id } => {
+                .Format { session_id, block_id, gen } => {
                     let .Some(idx) = rc.find_pane_idx(block_id) else { return }
+                    if rc.panes[idx].format_gen != gen {
+                        return
+                    }
                     let .Some(chunk) = parse_format_chunk(payload_raw) else {
                         finish_pane_hydration(mut rc, idx, now_ns)
                         return
@@ -2629,6 +2727,7 @@ priv fn handle_control_msg(mut rc: RexClient, move msg: RexControlMsg, now_ns: u
                                     block_id: block_id.clone(),
                                     blob_id,
                                     offset: tail_offset,
+                                    gen,
                                 },
                             )
                             if !sent {
@@ -2648,6 +2747,7 @@ priv fn handle_control_msg(mut rc: RexClient, move msg: RexControlMsg, now_ns: u
                                         block_id: block_id.clone(),
                                         blob_id,
                                         offset: next_offset,
+                                        gen,
                                     },
                                 )
                                 if !sent {
@@ -2660,8 +2760,11 @@ priv fn handle_control_msg(mut rc: RexClient, move msg: RexControlMsg, now_ns: u
                         finish_pane_hydration(mut rc, idx, now_ns)
                     }
                 }
-                .BlobRead { session_id, block_id, blob_id, offset } => {
+                .BlobRead { session_id, block_id, blob_id, offset, gen } => {
                     let .Some(idx) = rc.find_pane_idx(block_id) else { return }
+                    if rc.panes[idx].format_gen != gen {
+                        return
+                    }
                     let .Some(chunk) = parse_blob_read_chunk(payload_raw) else {
                         finish_pane_hydration(mut rc, idx, now_ns)
                         return
@@ -2682,6 +2785,7 @@ priv fn handle_control_msg(mut rc: RexClient, move msg: RexControlMsg, now_ns: u
                                 block_id: block_id.clone(),
                                 blob_id: next_bid,
                                 offset: next_offset,
+                                gen,
                             },
                         )
                         if !sent {
@@ -3152,6 +3256,7 @@ pub fn RexClient.poll(mut rc: RexClient, now_ns: u64, style: TermFontStyle) -> b
                 .Message(msg) => {
                     match msg {
                         .Binary(raw) => {
+                            let was_live: bool = rc.panes[pi].data_stream.is_live()
                             match rc.panes[pi].data_stream.feed_frame(raw.view_of()) {
                                 .Welcome { channel_nonce: _ } => {
                                     rc.panes[pi].seen_welcome = true
@@ -3166,7 +3271,7 @@ pub fn RexClient.poll(mut rc: RexClient, now_ns: u64, style: TermFontStyle) -> b
                                 }
                                 .GhostSnapshot => {
                                     // Multi-chunk GHOSTSNP snapshot is skipped; screen is hydrated cleanly via
-                                    // `com.superlogical.terminal.format` and live VT resumes after `ESC _ rex1;<nonce>;`.
+                                    // `com.superlogical.terminal.format` right as the stream transitions to `.LiveVt`.
                                     rc.panes[pi].seen_welcome = true
                                     rc.panes[pi].data_reconnect_attempts = 0u32
                                     rc.panes[pi].next_data_reconnect_ns = 0u64
@@ -3175,6 +3280,15 @@ pub fn RexClient.poll(mut rc: RexClient, now_ns: u64, style: TermFontStyle) -> b
                                     rc.panes[pi].seen_welcome = true
                                     rc.panes[pi].data_reconnect_attempts = 0u32
                                     rc.panes[pi].next_data_reconnect_ns = 0u64
+                                    // Zero-dead-gap hydration: the exact moment `/api/data` transitions from
+                                    // GHOSTSNP -> LiveVt (both initial connect and every reconnect), trigger a
+                                    // fresh `format` request BEFORE handling this frame's trailing `vt_bytes`
+                                    // so `vt_bytes` (and any in-flight SIGWINCH redraw) buffer into `pending_live_vt`
+                                    // and replay cleanly on top of the formatted screen!
+                                    if !was_live && rc.panes[pi].data_stream.is_live() {
+                                        rc.panes[pi].format_retries = 0u32
+                                        rehydrate_pane_from_format(mut rc, pi)
+                                    }
                                     if !vt_bytes.is_empty() {
                                         rc.panes[pi].rx_bytes += vt_bytes.len()
                                         if rc.panes[pi].format_in_flight {

@@ -478,6 +478,12 @@ pub fn RexDataStream.new() -> RexDataStream {
     }
 }
 
+/// Returns true once the stream has completed handshake and skipped any initial `GHOSTSNP`
+/// snapshot, so live post-snapshot VT output is flowing.
+pub fn RexDataStream.is_live(st: RexDataStream) -> bool {
+    st.phase is .LiveVt
+}
+
 priv fn ghostsnp_magic_byte(idx: u64) -> u8 {
     match idx {
         0u64 => 'G',

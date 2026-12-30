@@ -540,12 +540,14 @@ test "RexDataStream skips multi-chunk GHOSTSNP binary snapshots and syncs on cha
     wel[31u64] = 0x82u8
 
     let st: RexDataStream = RexDataStream.new()
+    assert !st.is_live()
     match st.feed_frame(wel.view_of()) {
         .Welcome { channel_nonce } => {
             assert channel_nonce == 9399249888919342517u64
         }
         _ => { assert false }
     }
+    assert !st.is_live()
 
     // Frame 1: GHOSTSNP header + binary RGBA pixel data (reproducing f83a91 64 KiB chunk 1)
     let c1: Vec<u8> = std.bytes.of_str("GHOSTSNP\x01\x00\x01\x00Ii")
@@ -556,6 +558,7 @@ test "RexDataStream skips multi-chunk GHOSTSNP binary snapshots and syncs on cha
     c1.push('9')
     c1.push(0xffu8)
     assert st.feed_frame(c1.view_of()) is .GhostSnapshot
+    assert !st.is_live()
 
     // Frame 2: continuation chunk with RGBA pixels (no GHOSTSNP prefix!) + partial split marker at tail!
     let c2: Vec<u8> = [
@@ -566,6 +569,7 @@ test "RexDataStream skips multi-chunk GHOSTSNP binary snapshots and syncs on cha
         c2.push(split_head[i])
     }
     assert st.feed_frame(c2.view_of()) is .GhostSnapshot
+    assert !st.is_live()
 
     // Frame 3: completes the split channel-nonce APC marker across the chunk boundary + live VT!
     let c3: Vec<u8> = std.bytes.of_str("88919342517;{\"type\":\"resize\",\"cols\":75,\"rows\":36}\x1b\\hello live")
@@ -578,6 +582,7 @@ test "RexDataStream skips multi-chunk GHOSTSNP binary snapshots and syncs on cha
         }
         _ => { assert false }
     }
+    assert st.is_live()
 
     // Frame 4: subsequent live VT passes straight through untouched.
     let c4: Vec<u8> = std.bytes.of_str("\x1b[?2026hnext\x1b[?2026l")
@@ -588,6 +593,7 @@ test "RexDataStream skips multi-chunk GHOSTSNP binary snapshots and syncs on cha
         }
         _ => { assert false }
     }
+    assert st.is_live()
 
     // Reject frame before WELCOME is classified as .Reject and never enters VT.
     let st_rej: RexDataStream = RexDataStream.new()
@@ -596,12 +602,15 @@ test "RexDataStream skips multi-chunk GHOSTSNP binary snapshots and syncs on cha
         .Reject { reason } => { assert reason == 0x01u8 }
         _ => { assert false }
     }
+    assert !st_rej.is_live()
 
     // Non-snapshot plain VT after WELCOME passes through cleanly without dropping bytes.
     let st_plain: RexDataStream = RexDataStream.new()
     assert st_plain.feed_frame(wel.view_of()) is .Welcome { .. }
+    assert !st_plain.is_live()
     let p1: Vec<u8> = std.bytes.of_str("GHO")
     assert st_plain.feed_frame(p1.view_of()) is .GhostSnapshot
+    assert !st_plain.is_live()
     let p2: Vec<u8> = std.bytes.of_str("ST text")
     match st_plain.feed_frame(p2.view_of()) {
         .LiveVt(bytes) => {
@@ -610,6 +619,7 @@ test "RexDataStream skips multi-chunk GHOSTSNP binary snapshots and syncs on cha
         }
         _ => { assert false }
     }
+    assert st_plain.is_live()
 }
 
 test "resolve_block_display_title formats agent app + cwd basename instead of generic user@host" {

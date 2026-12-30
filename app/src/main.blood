@@ -11,6 +11,7 @@ priv const VEIN_DIVIDER_HIT_MIN_PT: f32 = 10.0
 priv const VEIN_DIVIDER_DRAG_INTERVAL_NS: u64 = 16_000_000u64
 priv const VEIN_INITIAL_RESIZE_OFFSET_NS: u64 = 60_000_000u64
 priv const VEIN_CLOCK_TICK_NS: u64 = 1_000_000_000u64
+priv const VEIN_GHOST_TICK_NS: u64 = 160_000_000u64
 priv const VEIN_TOAST_DURATION_NS: u64 = 1_400_000_000u64
 
 priv struct CliArgs {
@@ -90,6 +91,7 @@ priv struct RuntimeState {
     toast_until_ns: u64,
     rex_theme_synced: bool,
     last_clock_update_ns: u64,
+    last_ghost_tick_ns: u64,
     trace: EventTraceRing,
     running: bool,
     exit_code: u8,
@@ -182,6 +184,36 @@ priv fn prepare_switch_session_mode(
 
 priv fn prepare_jump_to_session_terminals(mut m: VeinModel, mut rt: RuntimeState, target_sid: str) {
     prepare_switch_session_mode(mut m, mut rt, target_sid, .Terminals)
+}
+
+priv fn rex_any_working(rc: RexClient) -> bool {
+    for i in 0u64..rc.panes.len() {
+        if rc.panes[i].agent_state == "working" {
+            return true
+        }
+    }
+    for i in 0u64..rc.block_meta.len() {
+        if rc.block_meta[i].agent_state == "working" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rex_has_nonzero_spark(rc: RexClient) -> bool {
+    for i in 0u64..rc.panes.len() {
+        let sp = rc.panes[i].rx_spark
+        for b in 0u64..sp.len() {
+            if sp[b] > 0u32 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn rex_has_ghost_activity(rc: RexClient) -> bool {
+    rex_any_working(rc) || rex_has_nonzero_spark(rc)
 }
 
 priv fn parse_workspace_mode(raw: str) -> VeinWorkspaceMode {
@@ -1804,8 +1836,10 @@ priv fn sync_pane_sizes_and_themes(
             }
         }
 
-        // 4. Trigger VT screen hydration only AFTER initial pane & Rex sizing has been sent.
-        if !m.rex.panes[pi].format_requested {
+        // 4. Trigger VT screen hydration only AFTER initial pane & Rex sizing has been sent
+        // AND `/api/data` has reached `.LiveVt` (otherwise `.LiveVt` transition right after
+        // `GHOSTSNP` triggers `rehydrate_pane_from_format` automatically with zero dead gap!).
+        if !m.rex.panes[pi].format_requested && m.rex.pane_is_data_live(card.block_id) {
             m.rex.request_format_hydration(card.block_id)
         }
     }
@@ -4382,6 +4416,7 @@ priv fn run_app(args: CliArgs) -> u8
         toast_text: "",
         home_dir,
         now_epoch_secs: init_epoch,
+        ghost_phase: 0u64,
         collapsed_sessions: [],
         confirm_destroy_session: .None,
         pending_msgs: [],
@@ -4413,6 +4448,7 @@ priv fn run_app(args: CliArgs) -> u8
         toast_until_ns: 0u64,
         rex_theme_synced: false,
         last_clock_update_ns: init_ns,
+        last_ghost_tick_ns: init_ns,
         trace: EventTraceRing.new(),
         running: true,
         exit_code: 0u8,
@@ -4466,6 +4502,9 @@ priv fn run_app(args: CliArgs) -> u8
         let now_end: u64 = std.sys.Clock.now()
         model.now_epoch_secs = current_epoch_secs()
         model.rex.tick_sparklines(model.now_epoch_secs)
+        if rex_has_ghost_activity(model.rex) {
+            model.ghost_phase = 3u64
+        }
         for pi in 0u64..model.rex.panes.len() {
             let p_actions: Vec<ui.terminal.PaneAction> = []
             model.rex.panes[pi].pane.flush_snapshot()
@@ -4491,14 +4530,15 @@ priv fn run_app(args: CliArgs) -> u8
     while rt.running && sh.is_open() {
         let now_ns: u64 = std.sys.Clock.now()
 
-        // 0. 1-second wall-clock tick: updates Watch timestamps & 24-bucket GPU sparklines.
+        // 0. 1-second wall-clock tick: updates Watch timestamps & 24-bucket GPU sparklines / ghost drain.
         if now_ns >= rt.last_clock_update_ns && (now_ns - rt.last_clock_update_ns) >= VEIN_CLOCK_TICK_NS {
             rt.last_clock_update_ns = now_ns
             let next_epoch: u64 = current_epoch_secs()
             if next_epoch != model.now_epoch_secs {
+                let had_ghost_spark: bool = rex_has_nonzero_spark(model.rex)
                 model.now_epoch_secs = next_epoch
                 model.rex.tick_sparklines(next_epoch)
-                if (model.show_sidebar && model.watch_mode) || !(model.workspace_mode is .Terminals) {
+                if (model.show_sidebar && (model.watch_mode || had_ghost_spark)) || !(model.workspace_mode is .Terminals) {
                     model.rex.view_dirty = true
                 }
             }
@@ -4509,6 +4549,15 @@ priv fn run_app(args: CliArgs) -> u8
             model.toast_text = ""
             rt.toast_until_ns = 0u64
             model.rex.view_dirty = true
+        }
+
+        // 0c. Ghost Activity Waveform gentle ~160ms (~6fps) breathing tick ONLY while any agent is working.
+        if model.show_sidebar && !model.watch_mode && rex_any_working(model.rex) {
+            if now_ns >= rt.last_ghost_tick_ns && (now_ns - rt.last_ghost_tick_ns) >= VEIN_GHOST_TICK_NS {
+                rt.last_ghost_tick_ns = now_ns
+                model.ghost_phase += 1u64
+                model.rex.view_dirty = true
+            }
         }
 
         // 1. Poll live ~/.config/vein/config.json hot-reload (~200ms stat poll).
