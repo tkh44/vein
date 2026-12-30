@@ -63,12 +63,21 @@ jobs:
 
       - name: Test, build & package tarball
         run: |
-          BLOOD_CC="$PWD/wgpu-clang" blood test app/src/
-          BLOOD_CC="$PWD/wgpu-clang" blood test pkg/ui/terminal/
+          BLOOD_CC="$PWD/wgpu-clang" blood test --slot ci app/src/
+          BLOOD_CC="$PWD/wgpu-clang" blood test --slot ci pkg/ui/terminal/
           ./build.sh release
           ./vein --version
           mkdir -p dist/vein-linux-x86_64
           cp vein README.md LICENSE dist/vein-linux-x86_64/
+          cp -L "$HOME/.local/wgpu-native/lib/libwgpu_native.so" dist/vein-linux-x86_64/
+          readelf -d dist/vein-linux-x86_64/vein | grep -E 'RUNPATH|RPATH' | grep -F '$ORIGIN'
+          ldd dist/vein-linux-x86_64/vein
+          ldd dist/vein-linux-x86_64/vein | grep -F "dist/vein-linux-x86_64/libwgpu_native.so"
+          if ldd dist/vein-linux-x86_64/vein | grep -q 'not found'; then
+            echo "error: unresolved shared library in dist/vein-linux-x86_64/vein" >&2
+            exit 1
+          fi
+          dist/vein-linux-x86_64/vein --version
           tar -czf dist/vein-linux-x86_64.tar.gz -C dist vein-linux-x86_64
 
       - uses: actions/upload-artifact@v4
@@ -93,8 +102,10 @@ jobs:
           ln -sfn "$BLOOD_BIN" "$HOME/.blood/bin/blood"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Build & package tarball
+      - name: Test, build & package tarball
         run: |
+          blood test --slot ci app/src/
+          blood test --slot ci pkg/ui/terminal/
           ./build.sh release
           ./vein --version
           mkdir -p dist/vein-macos-arm64

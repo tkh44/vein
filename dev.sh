@@ -15,7 +15,14 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 SRC_DIR="$ROOT/app/src"
-RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/vein"
+OS="$(uname -s)"
+if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+    RUNTIME_DIR="${XDG_RUNTIME_DIR%/}/vein"
+elif [ "$OS" = "Darwin" ]; then
+    RUNTIME_DIR="$HOME/Library/Caches/vein"
+else
+    RUNTIME_DIR="/run/user/$(id -u)/vein"
+fi
 SOCK="${VEIN_CONTROL_SOCK:-$RUNTIME_DIR/control.sock}"
 LIVE_BIN="$RUNTIME_DIR/vein.live"
 REBUILD_STAMP="$RUNTIME_DIR/dev.rebuilt"
@@ -556,18 +563,60 @@ if [ ! -x "$ROOT/vein" ]; then
 fi
 
 snapshot_source_mtimes() {
-    stat -c '%n:%Y:%s' "$SRC_DIR"/*.blood 2>/dev/null | sort || true
+    if [ "$OS" = "Darwin" ]; then
+        stat -f '%N:%m:%z' "$SRC_DIR"/*.blood 2>/dev/null | sort || true
+    else
+        stat -c '%n:%Y:%s' "$SRC_DIR"/*.blood 2>/dev/null | sort || true
+    fi
+}
+
+now_ms() {
+    if [ "$OS" != "Darwin" ]; then
+        local ms
+        ms="$(date +%s%3N 2>/dev/null || true)"
+        case "$ms" in
+            ''|*[!0-9]*) ;;
+            *)
+                printf '%s\n' "$ms"
+                return
+                ;;
+        esac
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import time; print(int(time.time() * 1000))'
+    else
+        printf '%s000\n' "$(date +%s)"
+    fi
+}
+
+now_ns() {
+    if [ "$OS" != "Darwin" ]; then
+        local ns
+        ns="$(date +%s%N 2>/dev/null || true)"
+        case "$ns" in
+            ''|*[!0-9]*) ;;
+            *)
+                printf '%s\n' "$ns"
+                return
+                ;;
+        esac
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import time; print(time.time_ns())'
+    else
+        printf '%s000000000\n' "$(date +%s)"
+    fi
 }
 
 run_incremental_build_and_swap() {
     local t0 t1 dt
-    t0="$(date +%s%3N)"
+    t0="$(now_ms)"
     echo "[dev] Change detected — running ./build.sh dev..."
     if "$ROOT/build.sh" dev; then
-        t1="$(date +%s%3N)"
+        t1="$(now_ms)"
         dt=$((t1 - t0))
         echo "[dev] Build succeeded in ${dt}ms — requesting state-preserving hot-swap..."
-        date +%s%N > "$REBUILD_STAMP"
+        now_ns > "$REBUILD_STAMP"
         if [ -S "$SOCK" ]; then
             if ! send_ctrl_cmd "restart" >/dev/null 2>&1; then
                 echo "[dev] (control socket unavailable; supervisor will pick up new binary on next launch)"

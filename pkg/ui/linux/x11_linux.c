@@ -1493,11 +1493,47 @@ static inline bool x11_button_code(uint8_t detail, uint32_t *out) {
     }
 }
 
+static void x11_key_up(LinuxShell *s, const xcb_key_release_event_t *kr) {
+    if (!s || s->no_key || !s->xkb_st || !kr) return;
+    uint32_t eff_group = x11_effective_group(kr->state, s->x11_has_xkb, s->x11_mod_mode_switch);
+    xkb_state_update_mask(s->xkb_st, x11_state_mods(s, kr->state), 0, 0, 0, 0, eff_group);
+    xkb_keysym_t xkb_sym = xkb_state_key_get_one_sym(s->xkb_st, kr->detail);
+    bool core_override = false;
+    xkb_keysym_t core_sym = x11_lookup_core_keysym(s, kr->detail, kr->state, xkb_sym, &core_override);
+    xkb_keysym_t sym = core_override ? core_sym : xkb_sym;
+    if (sym == XKB_KEY_NoSymbol) return;
+#ifdef UI_LINUX_SHELL_UNITY
+    if (!core_override) sym = linux_chord_sym(s->xkb_st, kr->detail, sym);
+    int32_t a = named_key_code(sym);
+#else
+    int32_t a = 0;
+#endif
+    if (a == 0) {
+        uint32_t ch = xkb_keysym_to_utf32(sym);
+        if (ch >= 'A' && ch <= 'Z') ch += 32u;
+        if (ch >= 32u && ch != 127u && (ch < 0xD800u || ch > 0xDFFFu)
+            && (ch < 0xF700u || ch > 0xF8FFu) && ch <= 0x10FFFFu) {
+            a = (int32_t)ch;
+        }
+    }
+    if (a != 0) {
+        ui_linux_push(s, (HostEvent){
+            .kind = UI_EV_KEY_UP,
+            .mods = xkb_mods(s->xkb_st),
+            .a = a,
+            .b = (int32_t)kr->detail,
+            .t_ns = mono_ns(),
+        });
+    }
+}
+
 UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
     X11ClipState *cs = x11_clip_find(s);
-    xcb_generic_event_t *ev;
+    xcb_generic_event_t *ev = NULL;
+    xcb_generic_event_t *pending_ev = NULL;
     bool exposed = false;
-    while ((ev = xcb_poll_for_event(s->xcb)) != NULL) {
+    while ((ev = pending_ev ? pending_ev : xcb_poll_for_event(s->xcb)) != NULL) {
+        pending_ev = NULL;
         uint8_t type = ev->response_type & 0x7Fu;
         bool synthetic = (ev->response_type & 0x80u) != 0u;
         if (type == XCB_CLIENT_MESSAGE) {
@@ -1538,6 +1574,21 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
             x11_repeat_record_release(
                 &s->x11_has_rel, &s->x11_last_rel_detail, &s->x11_last_rel_time,
                 s->no_key, synthetic, (uint8_t)kr->detail, (uint32_t)kr->time, (uint32_t)XCB_CURRENT_TIME);
+            bool is_rep_release = false;
+            if (!s->no_key && !synthetic && kr->time != XCB_CURRENT_TIME) {
+                pending_ev = xcb_poll_for_event(s->xcb);
+                if (pending_ev) {
+                    uint8_t ntype = pending_ev->response_type & 0x7Fu;
+                    bool nsyn = (pending_ev->response_type & 0x80u) != 0u;
+                    if (ntype == XCB_KEY_PRESS && !nsyn) {
+                        const xcb_key_press_event_t *nkp = (const xcb_key_press_event_t *)pending_ev;
+                        if (nkp->detail == kr->detail && nkp->time == kr->time) {
+                            is_rep_release = true;
+                        }
+                    }
+                }
+            }
+            if (!is_rep_release) x11_key_up(s, kr);
         } else if (type == XCB_FOCUS_IN || type == XCB_FOCUS_OUT) {
             s->x11_has_rel = false;
             compose_reset(s);
@@ -1582,17 +1633,23 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                 if (x11_button_code(bp->detail, &btn)) {
                     push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, x11_pointer_mods(s, bp->state) | (btn << UI_BUTTON_SHIFT),
                         bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));
-                } else if (type == XCB_BUTTON_PRESS && (bp->detail == 4 || bp->detail == 5)) {
+                } else if (type == XCB_BUTTON_PRESS && bp->detail >= 4u && bp->detail <= 7u) {
                     // EV_SCROLL carries no point; emit EV_MOVE first with the same timestamp so
                     // the wheel hits the event's logical position with no tick in between.
+                    // Discrete wheel notches emit 40 pt (exact 3 lines in ui.terminal, matching Wayland).
                     uint32_t mods = x11_pointer_mods(s, bp->state);
                     float es = effective_scale(s);
                     uint64_t ts = mono_ns();
                     ui_linux_push(s, (HostEvent){ .kind = EV_MOVE, .mods = mods,
                                                   .a = clamp_fp16(bp->event_x / es),
                                                   .b = clamp_fp16(bp->event_y / es), .t_ns = ts });
+                    int32_t da = 0, db = 0;
+                    if (bp->detail == 4u) db = 40 * 16;
+                    else if (bp->detail == 5u) db = -40 * 16;
+                    else if (bp->detail == 6u) da = 40 * 16;
+                    else da = -40 * 16;
                     ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = mods,
-                                                  .b = (bp->detail == 4 ? 24 : -24) * 16, .t_ns = ts });
+                                                  .a = da, .b = db, .t_ns = ts });
                 }
             }
         } else if (type == XCB_SELECTION_CLEAR) {
@@ -1717,6 +1774,7 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
         free(ev);
         if (s->dead) break;
     }
+    free(pending_ev);
     if (s->x11_withdraw_state == X11_WITHDRAW_SHOW_PENDING && !s->dead
         && mono_ns() >= s->x11_withdraw_deadline_ns) {
         x11_finish_withdraw(s);

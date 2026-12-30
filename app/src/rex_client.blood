@@ -208,9 +208,17 @@ pub struct RexClient {
     pub last_process_refresh_ns: u64,
 }
 
-priv fn read_local_hostname() -> str needs { std.os.Libc, std.sys.Env } {
-    // On Linux, always prefer kernel hostname over potentially spoofed/stale `$HOSTNAME`.
-    if !(std.os.target() is .Windows) {
+/// Cross-platform local hostname resolution: prefers `std.sys.Env.hostname()`,
+/// with Linux `/proc/sys/kernel/hostname` + `/etc/hostname` and `$HOSTNAME`/`$COMPUTERNAME` fallbacks.
+pub fn read_local_hostname() -> str needs { std.os.Libc, std.sys.Env } {
+    if (try std.sys.Env.hostname()) is .Ok(h) {
+        let trimmed: str = std.text.trim(h)
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    // Linux fallback via `/proc/sys/kernel/hostname` and `/etc/hostname`.
+    if std.os.target() is .Linux {
         let fd: i32 = try {
             std.os.Libc.open("/proc/sys/kernel/hostname", 0i32, 0u32)?
         } catch {
@@ -241,7 +249,6 @@ priv fn read_local_hostname() -> str needs { std.os.Libc, std.sys.Env } {
             }
         }
     }
-    // Non-Linux fallback (macOS / Windows).
     if std.sys.Env.var("HOSTNAME") is .Some(h) {
         let trimmed: str = std.text.trim(h)
         if !trimmed.is_empty() {
@@ -483,6 +490,39 @@ priv fn find_clipboard_read_idx(reads: [PendingClipboardBuf], block_id: str, cop
         }
     }
     .None
+}
+
+/// Returns the prefix length of `bytes` with any incomplete trailing UTF-8 multibyte
+/// sequence (up to 3 bytes from raw-byte cap truncation) trimmed cleanly.
+pub fn utf8_trim_incomplete_tail_len(bytes: [u8]) -> u64 {
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let i: u64 = n - 1u64
+    let cont: u64 = 0u64
+    while cont < 3u64 && (bytes[i] & 0xC0u8) == 0x80u8 {
+        cont += 1u64
+        if i == 0u64 {
+            return 0u64
+        }
+        i -= 1u64
+    }
+    let lead: u8 = bytes[i]
+    if lead < 0x80u8 {
+        if cont == 0u64 { return n }
+        return i + 1u64
+    }
+    if (lead & 0xE0u8) == 0xC0u8 {
+        return if cont >= 1u64 { i + 2u64 } else { i }
+    }
+    if (lead & 0xF0u8) == 0xE0u8 {
+        return if cont >= 2u64 { i + 3u64 } else { i }
+    }
+    if (lead & 0xF8u8) == 0xF0u8 {
+        return if cont >= 3u64 { i + 4u64 } else { i }
+    }
+    i
 }
 
 priv fn remove_clipboard_read(mut reads: Vec<PendingClipboardBuf>, block_id: str, copy_id: u64) -> Option<Vec<u8>> {
@@ -904,7 +944,27 @@ pub fn default_vein_coord_path() -> str needs { std.sys.Env, std.os.Libc } {
     }
 }
 
+priv fn open_unique_temp_file(path: str, pid: u32) -> Result<(std.os.Fd, str), str>
+    needs { std.sys.Fs }
+{
+    for attempt in 0u64..16u64 {
+        let cand: str = "${path}.${pid}.${attempt}.tmp"
+        let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(cand, .CreateNew)
+        match move opened {
+            .Ok(f) => return .Ok((move f, cand)),
+            .Err(e) => {
+                if e.kind is .Exists {
+                    continue
+                }
+                return .Err("open temp ${cand} failed")
+            }
+        }
+    }
+    .Err("could not create unique temp file for ${path}")
+}
+
 /// Writes `content` atomically to `path` via an exclusive `0600` temp file + `rename` inside a verified private `0700` dir.
+/// Cross-platform: uses `std.sys.Fs` (`CreateNew` + `write_all` + `rename`) plus POSIX `fchmod(0600)`.
 pub fn atomic_write_private_file(dir: str, path: str, content: [u8]) -> Result<(), str>
     needs { std.sys.Fs, std.os.Libc }
 {
@@ -915,69 +975,31 @@ pub fn atomic_write_private_file(dir: str, path: str, content: [u8]) -> Result<(
         return .Err(de)
     }
     let pid: u32 = std.os.current_pid()
-    let flags: i32 = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
-    let raw_fd: i32 = -1i32
-    let tmp_path: str = ""
-    for attempt in 0u64..16u64 {
-        let cand: str = "${path}.${pid}.${attempt}.tmp"
-        let opened: i32 = try {
-            std.os.Libc.open(cand, flags, 0o600u32)?
-        } catch {
-            e => {
-                if e.code == std.os.EEXIST {
-                    continue
-                }
-                return .Err("open temp ${cand} failed (errno ${e.code})")
-            }
-        }
-        raw_fd = opened
-        tmp_path = cand
-        break
-    }
-    if raw_fd < 0i32 {
-        return .Err("could not create unique temp file for ${path}")
-    }
+    let (fd, tmp_path): (std.os.Fd, str) = open_unique_temp_file(path, pid)?
     if !(std.os.target() is .Windows) {
-        let _ = try std.os.fchmod(raw_fd, 0o600u32)
-    }
-    let written: u64 = 0u64
-    let write_err: Option<str> = .None
-    while written < content.len() {
-        let n: i64 = try {
-            std.os.Libc.write(raw_fd, content[written..content.len()])?
-        } catch {
-            e => {
-                if e.code == std.os.EINTR {
-                    continue
-                }
-                write_err = .Some("write failed (errno ${e.code})")
-                break
-            }
+        let chmod_res: Result<(), std.os.Errno> = try std.os.fchmod(fd.borrow().raw_fd(), 0o600u32)
+        if chmod_res is .Err(_) {
+            let _ = try std.sys.Fs.close(move fd)
+            let _ = try std.sys.Fs.remove(tmp_path)
+            return .Err("failed to chmod 0600 ${tmp_path}")
         }
-        if n <= 0i64 {
-            write_err = .Some("short write to temp file")
-            break
-        }
-        written += n.to_u64()
     }
-    std.os.close_quiet(std.os.from_raw(raw_fd))
-    if write_err is .Some(err_s) {
-        let _ = try std.os.Libc.unlink(tmp_path)
-        return .Err(err_s)
+    let write_res: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, content)
+    let _ = try std.sys.Fs.close(move fd)
+    if write_res is .Err(_) {
+        let _ = try std.sys.Fs.remove(tmp_path)
+        return .Err("failed to write ${tmp_path}")
     }
-    let ren: Result<(), std.os.Errno> = try std.os.rename(tmp_path, path)
-    if ren is .Err(e) {
-        let _ = try std.os.Libc.unlink(tmp_path)
-        return .Err("rename ${tmp_path} -> ${path} failed (errno ${e.code})")
+    let ren_res: Result<(), std.sys.IoError> = try std.sys.Fs.rename(tmp_path, path)
+    if ren_res is .Err(_) {
+        let _ = try std.sys.Fs.remove(tmp_path)
+        return .Err("rename ${tmp_path} -> ${path} failed")
     }
     .Ok(())
 }
 
-priv fn persist_coord_ring_file(rc: RexClient) needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
-    let dir: str = match vein_protocol_runtime_dir() {
-        .Ok(d) => d,
-        .Err(_) => return,
-    }
+priv fn persist_coord_ring_file(rc: RexClient) -> Result<(), str> needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let dir: str = vein_protocol_runtime_dir()?
     let path: str = "${dir}/coord.jsonl"
     let n: u64 = rc.coord_items.len()
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 140u64 + 64u64)
@@ -986,9 +1008,9 @@ priv fn persist_coord_ring_file(rc: RexClient) needs { std.sys.Fs, std.sys.Env, 
         b.push_str(format_coord_item_json(rc.coord_items[phys]))
         b.push_byte('\n')
     }
-    let text: str = b.to_str() catch { _ => return }
+    let text: str = b.to_str() catch { _ => return .Err("coord serialization failed") }
     let bytes: Vec<u8> = std.bytes.of_str(text)
-    let _ = atomic_write_private_file(dir, path, bytes.view_of())
+    atomic_write_private_file(dir, path, bytes.view_of())
 }
 
 priv fn append_coord_item_file(item: RexCoordItem) -> Result<(), str>
@@ -1002,18 +1024,47 @@ priv fn append_coord_item_file(item: RexCoordItem) -> Result<(), str>
         return .Err(de)
     }
     let path: str = "${dir}/coord.jsonl"
-    if (try std.sys.Fs.lstat(path)) is .Ok(st) && (st.kind is .Symlink) {
-        return .Err("refusing to append through symlink ${path}")
-    }
     let line: str = "${format_coord_item_json(item)}\n"
     let content: Vec<u8> = std.bytes.of_str(line)
-    let flags: i32 = std.os.O_WRONLY | std.os.O_APPEND | std.os.O_CREAT | std.os.O_CLOEXEC
+    if std.os.target() is .Windows {
+        if (try std.sys.Fs.lstat(path)) is .Ok(st) && !(st.kind is .File) {
+            return .Err("refusing to append to non-regular file ${path}")
+        }
+        let fd_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, .Append)
+        let .Ok(fd) = move fd_res else {
+            return .Err("open append ${path} failed")
+        }
+        let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(fd)
+        let .Ok(st) = st_res else {
+            let _ = try std.sys.Fs.close(move fd)
+            return .Err("stat ${path} failed")
+        }
+        if !(st.kind is .File) {
+            let _ = try std.sys.Fs.close(move fd)
+            return .Err("refusing to append to non-regular file ${path}")
+        }
+        let write_res: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, content.view_of())
+        let _ = try std.sys.Fs.close(move fd)
+        if write_res is .Err(_) {
+            return .Err("append write failed for ${path}")
+        }
+        return .Ok(())
+    }
+    let flags: i32 = std.os.O_WRONLY | std.os.O_APPEND | std.os.O_CREAT | std.os.O_CLOEXEC | std.os.o_nofollow()
     let raw_fd: i32 = std.os.Libc.open(path, flags, 0o600u32) catch {
         e => return .Err("open append ${path} failed (errno ${e.code})")
     }
-    if !(std.os.target() is .Windows) {
-        let _ = try std.os.fchmod(raw_fd, 0o600u32)
+    let st: std.sys.CStat = std.sys.zero_stat()
+    if (try std.os.Libc.fstat(raw_fd, mut st)) is .Err(e) {
+        std.os.close_quiet(std.os.from_raw(raw_fd))
+        return .Err("fstat ${path} failed (errno ${e.code})")
     }
+    let mode: u16 = std.sys.stat_mode(st)
+    if (mode & 0o170000u16) != 0o100000u16 {
+        std.os.close_quiet(std.os.from_raw(raw_fd))
+        return .Err("refusing to append to non-regular file ${path}")
+    }
+    let _ = try std.os.fchmod(raw_fd, 0o600u32)
     let written: u64 = 0u64
     let err: Option<str> = .None
     while written < content.len() {
@@ -1103,12 +1154,12 @@ pub fn RexClient.push_coord_item(
         rc.coord_head = (stored_slot + 1u64) % rc.coord_items.len()
     }
     if rc.coord_file_lines + 1u64 >= VEIN_COORD_COMPACT_LINES {
-        persist_coord_ring_file(rc)
-        rc.coord_file_lines = rc.coord_items.len()
+        if persist_coord_ring_file(rc) is .Ok(_) {
+            rc.coord_file_lines = rc.coord_items.len()
+        }
     } else if append_coord_item_file(rc.coord_items[stored_slot]) is .Ok(_) {
         rc.coord_file_lines += 1u64
-    } else {
-        persist_coord_ring_file(rc)
+    } else if persist_coord_ring_file(rc) is .Ok(_) {
         rc.coord_file_lines = rc.coord_items.len()
     }
     let lvl: u8 = if eff_lane == "attention" {
@@ -1128,8 +1179,10 @@ pub fn RexClient.push_coord_item(
 
 pub fn RexClient.load_coord_jsonl(mut rc: RexClient) needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
     let path: str = default_vein_coord_path()
-    let txt_opt: Option<str> = try std.sys.Fs.read_text(path)
-    let .Some(txt) = txt_opt else { return }
+    if path.is_empty() {
+        return
+    }
+    let .Ok(txt) = read_bounded_regular_file(path, 524_288u64) else { return }
     let raw: Vec<u8> = std.bytes.of_str(txt)
     let loaded: Vec<RexCoordItem> = []
     let max_id: u64 = 0u64
@@ -1168,8 +1221,9 @@ pub fn RexClient.load_coord_jsonl(mut rc: RexClient) needs { std.sys.Fs, std.sys
     }
     rc.coord_file_lines = loaded.len()
     if loaded.len() >= VEIN_COORD_COMPACT_LINES {
-        persist_coord_ring_file(rc)
-        rc.coord_file_lines = rc.coord_items.len()
+        if persist_coord_ring_file(rc) is .Ok(_) {
+            rc.coord_file_lines = rc.coord_items.len()
+        }
     }
     if max_id >= rc.next_coord_id {
         rc.next_coord_id = max_id + 1u64
@@ -1228,49 +1282,20 @@ pub fn RexClient.sync_terminal_theme_with_cursor(mut rc: RexClient, bg_hex: str,
     }
 }
 
-pub fn RexClient.move_window(mut rc: RexClient, session_id: str, window_id: str, index: u64)
-    needs { std.os.Libc, std.sys.Random }
-{
-    if !rc.connected || session_id.is_empty() || window_id.is_empty() {
-        return
-    }
-    let before_wid: Option<str> = .None
-    if rc.find_session_view_idx(session_id) is .Some(svi) {
-        let wins = rc.session_views[svi].windows.view_of()
-        let others: Vec<str> = []
-        for i in 0u64..wins.len() {
-            if wins[i].window_id != window_id {
-                others.push(wins[i].window_id.clone())
-            }
-        }
-        if index < others.len() {
-            before_wid = .Some(others[index].clone())
-        }
-    }
-    let _ = rc.send_req(
-        "session.move_window",
-        build_move_window_payload(session_id, window_id, before_wid),
-        .Ignore,
-    )
-}
-
-pub fn RexClient.swap_blocks(mut rc: RexClient, session_id: str, a: str, b: str)
-    needs { std.os.Libc, std.sys.Random }
-{
-    if !rc.connected || session_id.is_empty() || a.is_empty() || b.is_empty() || a == b {
-        return
-    }
-    let _ = rc.send_req("session.swap_blocks", build_swap_blocks_payload(session_id, a, b), .Ignore)
-}
-
 pub fn RexClient.reconnect(mut rc: RexClient) needs { std.os.Libc, std.sys.Random } {
     let prev_sid: Option<str> = rc.active_session_id()
     rc.close_all()
     retire_all_panes(mut rc)
+    std.Map.clear<str, u64>(mut rc.pane_by_block)
     rc.session_views = []
+    std.Map.clear<str, u64>(mut rc.view_by_session)
     rc.block_meta = []
+    std.Map.clear<str, u64>(mut rc.meta_by_block)
     rc.active_view = .None
     rc.pending = []
+    rc.clipboard_reads = []
+    rc.active_prompt = .None
+    rc.control_connect_started_ns = 0u64
     if rc.preferred_session is .None && prev_sid is .Some(sid) {
         rc.preferred_session = .Some(sid)
     }
@@ -1319,6 +1344,49 @@ pub fn RexClient.maybe_auto_reconnect(mut rc: RexClient, now_ns: u64) -> bool
     true
 }
 
+priv fn is_low_priority_pending_kind(kind: PendingKind) -> bool {
+    match kind {
+        .TerminalTitle { .. }
+        | .TerminalPwd { .. }
+        | .TerminalProcess { .. }
+        | .TerminalPorts { .. }
+        | .ProgramStatus { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn evict_one_pending_req(mut rc: RexClient) needs { std.os.Libc, std.sys.Random } {
+    if rc.pending.is_empty() {
+        return
+    }
+    let evict_idx: u64 = 0u64
+    for i in 0u64..rc.pending.len() {
+        if is_low_priority_pending_kind(rc.pending[i].kind) {
+            evict_idx = i
+            break
+        }
+    }
+    if (try rc.pending.remove(evict_idx)) is .Ok(evicted) {
+        match move evicted.kind {
+            .Format { session_id: _, block_id, gen } => {
+                abort_pane_hydration_on_error(mut rc, block_id, gen, 0u64)
+            }
+            .BlobRead { session_id: _, block_id, blob_id: _, offset: _, gen, chunks: _ } => {
+                abort_pane_hydration_on_error(mut rc, block_id, gen, 0u64)
+            }
+            .DataConnect { session_id: _, block_id } => {
+                if rc.find_pane_idx(block_id) is .Some(pi) {
+                    rc.panes[pi].next_data_reconnect_ns = 1u64
+                }
+            }
+            .ClipboardRead { session_id: _, block_id, copy_id, offset: _, use_blob_read: _, chunks: _ } => {
+                let _ = remove_clipboard_read(mut rc.clipboard_reads, block_id, copy_id)
+            }
+            _ => {}
+        }
+    }
+}
+
 pub fn RexClient.send_req(mut rc: RexClient, method: str, payload_json: str, move kind: PendingKind) -> bool
     needs { std.os.Libc, std.sys.Random }
 {
@@ -1336,8 +1404,7 @@ pub fn RexClient.send_req(mut rc: RexClient, method: str, payload_json: str, mov
     if sent {
         if !(kind is .Ignore) {
             if rc.pending.len() >= VEIN_MAX_PENDING_REQS {
-                // Evict oldest pending entry so a malicious/stalled server cannot grow `pending` unboundedly.
-                let _ = try rc.pending.remove(0u64)
+                evict_one_pending_req(mut rc)
             }
             rc.pending.push(PendingReq { id, kind: move kind })
         }
@@ -1346,15 +1413,24 @@ pub fn RexClient.send_req(mut rc: RexClient, method: str, payload_json: str, mov
 }
 
 pub fn RexClient.find_pane_idx(rc: RexClient, block_id: str) -> Option<u64> {
-    std.Map.lookup_str<u64>(rc.pane_by_block, block_id)
+    if std.Map.lookup_str<u64>(rc.pane_by_block, block_id) is .Some(idx) && idx < rc.panes.len() {
+        return .Some(idx)
+    }
+    .None
 }
 
 pub fn RexClient.find_block_meta_idx(rc: RexClient, block_id: str) -> Option<u64> {
-    std.Map.lookup_str<u64>(rc.meta_by_block, block_id)
+    if std.Map.lookup_str<u64>(rc.meta_by_block, block_id) is .Some(idx) && idx < rc.block_meta.len() {
+        return .Some(idx)
+    }
+    .None
 }
 
 pub fn RexClient.find_session_view_idx(rc: RexClient, session_id: str) -> Option<u64> {
-    std.Map.lookup_str<u64>(rc.view_by_session, session_id)
+    if std.Map.lookup_str<u64>(rc.view_by_session, session_id) is .Some(idx) && idx < rc.session_views.len() {
+        return .Some(idx)
+    }
+    .None
 }
 
 priv fn resolve_pane_title(p: RexTermPane) -> str {
@@ -2039,6 +2115,7 @@ pub fn RexClient.resize_block_with_cell(
     let sid: str = rc.panes[idx].session_id.clone()
     rc.panes[idx].last_cols = cols
     rc.panes[idx].last_rows = rows
+    rc.panes[idx].cached_tail_valid = false
     if cell_w_px > 0u64 && cell_h_px > 0u64 {
         rc.panes[idx].last_cell_w_px = cell_w_px
         rc.panes[idx].last_cell_h_px = cell_h_px
@@ -2447,9 +2524,9 @@ priv fn enforce_warm_session_pane_budget(mut rc: RexClient, active_sid: str) nee
     }
 }
 
-priv fn sync_pane_metadata_to_state(mut pane_rec: RexTermPane) {
+priv fn sync_pane_metadata_to_state(mut pane_rec: RexTermPane, local_host: str) {
     let eff_title: str = resolve_pane_title(pane_rec)
-    let existing_cwd: str = normalize_pwd(pane_rec.pane.published_cwd())
+    let existing_cwd: str = normalize_pwd_for_host(pane_rec.pane.published_cwd(), local_host)
     let eff_pwd: str = if !pane_rec.pwd.is_empty() {
         pane_rec.pwd.clone()
     } else {
@@ -2479,7 +2556,7 @@ priv fn apply_block_title(mut rc: RexClient, block_id: str, title: str, owner_na
             rc.panes[pi].app_name = owner_name.clone()
         }
         rc.panes[pi].title = resolve_pane_title(rc.panes[pi])
-        sync_pane_metadata_to_state(mut rc.panes[pi])
+        sync_pane_metadata_to_state(mut rc.panes[pi], rc.host_label)
         rc.view_dirty = true
     }
 }
@@ -2504,7 +2581,7 @@ priv fn apply_block_pwd(mut rc: RexClient, block_id: str, pwd: str, owner_name: 
             rc.panes[pi].app_name = owner_name.clone()
         }
         rc.panes[pi].title = resolve_pane_title(rc.panes[pi])
-        sync_pane_metadata_to_state(mut rc.panes[pi])
+        sync_pane_metadata_to_state(mut rc.panes[pi], rc.host_label)
         rc.view_dirty = true
     }
 }
@@ -2559,7 +2636,7 @@ priv fn apply_block_process(mut rc: RexClient, block_id: str, proc: RexTerminalP
         }
         if dirty || (!cwd.is_empty() && rc.panes[pi].pane.published_cwd().is_empty()) {
             rc.panes[pi].title = resolve_pane_title(rc.panes[pi])
-            sync_pane_metadata_to_state(mut rc.panes[pi])
+            sync_pane_metadata_to_state(mut rc.panes[pi], rc.host_label)
             rc.view_dirty = true
         }
     }
@@ -2639,7 +2716,7 @@ priv fn apply_block_program_status(mut rc: RexClient, block_id: str, status: Rex
             rc.panes[pi].status_title = status.title.clone()
         }
         rc.panes[pi].title = resolve_pane_title(rc.panes[pi])
-        sync_pane_metadata_to_state(mut rc.panes[pi])
+        sync_pane_metadata_to_state(mut rc.panes[pi], rc.host_label)
         rc.view_dirty = true
     }
 }
@@ -3060,14 +3137,14 @@ priv fn finish_pane_hydration(mut rc: RexClient, idx: u64, now_ns: u64)
     }
 
     // Sync any OSC 7 cwd emitted by `extra_pwd: true` back to RexClient metadata, and restore missing fields.
-    let vt_cwd: str = normalize_pwd(rc.panes[idx].pane.published_cwd())
+    let vt_cwd: str = normalize_pwd_for_host(rc.panes[idx].pane.published_cwd(), rc.host_label)
     if !vt_cwd.is_empty() {
         rc.panes[idx].pwd = vt_cwd.clone()
         if rc.find_block_meta_idx(bid) is .Some(mi) {
             rc.block_meta[mi].pwd = vt_cwd
         }
     }
-    sync_pane_metadata_to_state(mut rc.panes[idx])
+    sync_pane_metadata_to_state(mut rc.panes[idx], rc.host_label)
 
     // If live output overflowed the 2 MiB `pending_live_vt` cap during slow hydration, schedule a fresh re-hydration
     // so truncated trailing bytes never corrupt screen state.
@@ -3103,6 +3180,7 @@ priv fn abort_pane_hydration_on_error(mut rc: RexClient, block_id: str, gen: u64
     if !live_bytes.is_empty() {
         let actions: Vec<ui.terminal.PaneAction> = []
         rc.panes[idx].pane.feed(live_bytes.view_of(), now_ns, mut actions)
+        rc.panes[idx].cached_tail_valid = false
         let clip_copies: Vec<RexClipboardCopy> = []
         collect_feed_clipboard_copies(bid, actions.view_of(), mut clip_copies)
         for i in 0u64..clip_copies.len() {
@@ -3534,7 +3612,8 @@ priv fn handle_control_msg(mut rc: RexClient, move msg: RexControlMsg, now_ns: u
                         }
                     } else {
                         if remove_clipboard_read(mut rc.clipboard_reads, block_id, copy_id) is .Some(raw_clip) {
-                            let text: str = std.text.from_utf8_slice(raw_clip.view_of()) catch { _ => "" }
+                            let valid_end: u64 = utf8_trim_incomplete_tail_len(raw_clip.view_of())
+                            let text: str = std.text.from_utf8_slice(raw_clip.view_of()[0u64..valid_end]) catch { _ => "" }
                             push_pending_clipboard_copy(mut rc, block_id, text)
                         }
                     }

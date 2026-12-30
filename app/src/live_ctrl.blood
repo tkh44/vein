@@ -22,7 +22,7 @@ priv const CTRL_MAX_CONNS: u64 = 16u64
 priv const CTRL_MAX_LINE_BYTES: u64 = 16_384u64
 priv const CTRL_READ_CHUNK: u64 = 1_024u64
 priv const CTRL_CONN_TIMEOUT_NS: u64 = 2_000_000_000u64
-priv const CTRL_SOCK_MODE_0600: u32 = 384u32
+priv const CTRL_SOCK_MODE_0600: u32 = 0o600u32
 
 /// Resolves the control socket path: honors `VEIN_CONTROL_SOCK` if set, otherwise
 /// `${vein_runtime_dir()}/control.sock` (returning `""` on Windows or if no private runtime dir exists).
@@ -1123,15 +1123,6 @@ pub fn LiveCtrl.close_listener(mut ctrl: LiveCtrl) needs { std.os.Libc } {
     }
 }
 
-priv fn ctrl_find_newline(buf: [u8]) -> Option<u64> {
-    for i in 0u64..buf.len() {
-        if buf[i] == '\n' {
-            return .Some(i)
-        }
-    }
-    .None
-}
-
 /// Decodes bytes up to `end`, stripping only trailing `\r` so `inject text ` preserves spaces.
 priv fn ctrl_bytes_to_raw_line(buf: [u8], end: u64) -> str {
     let eff: u64 = end
@@ -1510,6 +1501,7 @@ pub fn LiveCtrl.poll(mut ctrl: LiveCtrl, now_ns: u64) -> Vec<LiveCtrlCmd> needs 
         let hit_eof: bool = false
         let hit_err: bool = false
         let line_too_long: bool = false
+        let saw_nl: bool = false
         let r_iters: u64 = 0u64
 
         while r_iters < 32u64 {
@@ -1537,20 +1529,15 @@ pub fn LiveCtrl.poll(mut ctrl: LiveCtrl, now_ns: u64) -> Vec<LiveCtrlCmd> needs 
                 break
             }
             let n_u64: u64 = n.to_u64()
-            let saw_nl: bool = false
             for bi in 0u64..n_u64 {
                 let ch: u8 = rx[bi]
+                if ch == '\n' {
+                    saw_nl = true
+                    break
+                }
                 if cbuf.len() < CTRL_MAX_LINE_BYTES {
                     cbuf.push(ch)
-                    if ch == '\n' {
-                        saw_nl = true
-                        break
-                    }
                 } else {
-                    if ch == '\n' {
-                        saw_nl = true
-                        break
-                    }
                     line_too_long = true
                     break
                 }
@@ -1573,14 +1560,9 @@ pub fn LiveCtrl.poll(mut ctrl: LiveCtrl, now_ns: u64) -> Vec<LiveCtrlCmd> needs 
             continue
         }
 
-        if ctrl_find_newline(cbuf.view_of()) is .Some(nl_idx) {
-            let line: str = ctrl_bytes_to_raw_line(cbuf.view_of(), nl_idx)
+        if saw_nl {
+            let line: str = ctrl_bytes_to_raw_line(cbuf.view_of(), cbuf.len())
             ctrl_dispatch_line(mut ctrl, fd, line, mut cmds)
-            continue
-        }
-
-        if cbuf.len() >= CTRL_MAX_LINE_BYTES {
-            ctrl.reply(fd, "err line_too_long")
             continue
         }
 
@@ -1810,6 +1792,7 @@ test "LiveInspectSnapshot and format_inspect_json include all fields" {
 }
 
 test "LiveCtrl enforces 0700/0600 perms, SO_PEERCRED, line_too_long, screenshot guard, and --block" {
+    if std.os.target() is .Windows { return }
     provide { std.sys.SystemFs, std.os.Libc } {
         let dir: str = "/tmp/vein-ctrl-sec-test-${std.os.current_pid()}"
         let sock: str = "${dir}/control.sock"
@@ -1845,9 +1828,12 @@ test "LiveCtrl enforces 0700/0600 perms, SO_PEERCRED, line_too_long, screenshot 
             fds.push(raw)
         }
 
-        // Send an oversized >16 KiB line and confirm `err line_too_long`.
+        // Send an oversized >16 KiB line non-blockingly interleaved with ctrl.poll(...)
+        // so macOS's 8,192-byte AF_UNIX sendspace never deadlocks.
         let c_big_res: Result<std.os.Fd, std.os.Errno> = try std.os.unix_connect(sock)
         let .Ok(c_big) = move c_big_res else { assert false; return }
+        let nb_big: Result<(), std.os.Errno> = try std.os.set_nonblocking(c_big)
+        assert nb_big is .Ok(_)
         let big_fd: i32 = std.os.into_raw(move c_big)
         let over: std.bytes.Bytes = std.bytes.Bytes.with_capacity(17_000u64)
         over.push_str("set ")
@@ -1856,9 +1842,40 @@ test "LiveCtrl enforces 0700/0600 perms, SO_PEERCRED, line_too_long, screenshot 
         }
         over.push_byte('\n')
         let over_v: Vec<u8> = std.bytes.of_str(over.to_str() catch { _ => "" })
-        let _ = try std.os.Libc.write(big_fd, over_v.view_of())
 
-        let cmds: Vec<LiveCtrlCmd> = ctrl.poll(1_000_000_000u64)
+        let cmds: Vec<LiveCtrlCmd> = []
+        let sent_big: u64 = 0u64
+        let step: u64 = 0u64
+        while sent_big < over_v.len() && step < 64u64 {
+            step += 1u64
+            let w_res: Result<i64, std.os.Errno> = try std.os.Libc.write(big_fd, over_v.view_of()[sent_big..over_v.len()])
+            match w_res {
+                .Ok(n) => {
+                    if n <= 0i64 { break }
+                    sent_big += n.to_u64()
+                }
+                .Err(e) => {
+                    if e.code == std.os.EINTR { continue }
+                    if e.code == std.os.EAGAIN {
+                        let batch: Vec<LiveCtrlCmd> = ctrl.poll(1_000_000_000u64 + step * 1_000_000u64)
+                        for item in move batch {
+                            cmds.push(move item)
+                        }
+                        continue
+                    }
+                    // EPIPE / ECONNRESET means server already rejected line_too_long and closed.
+                    break
+                }
+            }
+            let batch: Vec<LiveCtrlCmd> = ctrl.poll(1_000_000_000u64 + step * 1_000_000u64)
+            for item in move batch {
+                cmds.push(move item)
+            }
+        }
+        let final_batch: Vec<LiveCtrlCmd> = ctrl.poll(1_100_000_000u64)
+        for item in move final_batch {
+            cmds.push(move item)
+        }
         // 4 valid commands dispatched (3 coord + 1 valid screenshot); 2 invalid screenshots + 1 oversized auto-replied.
         assert cmds.len() == 4u64
         match cmds[0u64] {
@@ -1892,7 +1909,18 @@ test "LiveCtrl enforces 0700/0600 perms, SO_PEERCRED, line_too_long, screenshot 
 
         // Verify oversized client received `err line_too_long\n`.
         let rbuf: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
-        let rn: i64 = try { std.os.Libc.read(big_fd, mut rbuf.items.slice_mut(0u64, 64u64))? } catch { _ => -1i64 }
+        let rn: i64 = -1i64
+        for ri in 0u64..8u64 {
+            ctrl.flush_writes(1_200_000_000u64 + ri * 1_000_000u64)
+            let r_res: Result<i64, std.os.Errno> = try std.os.Libc.read(big_fd, mut rbuf.items.slice_mut(0u64, 64u64))
+            match r_res {
+                .Ok(n) => { rn = n; break }
+                .Err(e) => {
+                    if e.code == std.os.EAGAIN || e.code == std.os.EINTR { continue }
+                    break
+                }
+            }
+        }
         assert rn > 0i64
         let rstr: str = ctrl_bytes_to_raw_line(rbuf.view_of(), rn.to_u64())
         assert rstr.contains("err line_too_long")
@@ -1910,6 +1938,7 @@ test "LiveCtrl enforces 0700/0600 perms, SO_PEERCRED, line_too_long, screenshot 
 }
 
 test "LiveCtrl.reply delivers large JSON non-blockingly and close_listener unlinks before reply" {
+    if std.os.target() is .Windows { return }
     provide { std.sys.SystemFs, std.os.Libc } {
         let dir: str = "/tmp/vein-ctrl-nb-test-${std.os.current_pid()}"
         let sock: str = "${dir}/control.sock"
@@ -1994,6 +2023,7 @@ test "parse_live_inject_line enforces 1024-byte text cap and returns text_too_lo
 }
 
 test "LiveCtrl stale-socket cleanup refuses to unlink symlinks or regular files and custom parent mode is preserved" {
+    if std.os.target() is .Windows { return }
     provide { std.sys.SystemFs, std.os.Libc } {
         let dir: str = "/tmp/vein-ctrl-stale-test-${std.os.current_pid()}"
         let _ = try std.sys.Fs.remove_tree(dir)
@@ -2027,7 +2057,7 @@ test "LiveCtrl stale-socket cleanup refuses to unlink symlinks or regular files 
         // 3. Real stale owned socket IS cleanly unlinked & rebound; with harden_parent=false,
         //    custom parent directory mode (e.g. 0755) is NOT overwritten to 0700.
         let custom_dir: str = "${dir}/custom-parent"
-        let _ = try std.sys.Fs.create_dir_mode(custom_dir, 493u32) // 0o755
+        let _ = try std.sys.Fs.create_dir_mode(custom_dir, 0o755u32)
         let .Ok(pre_st) = (try std.sys.Fs.stat(custom_dir)) else { assert false; return }
         let pre_mode: u16 = pre_st.mode & 0o777u16
 
@@ -2042,5 +2072,134 @@ test "LiveCtrl stale-socket cleanup refuses to unlink symlinks or regular files 
         assert (post_st.mode & 0o777u16) == pre_mode
         c3.close()
         assert !(std.sys.Fs.exists(custom_sock) catch { _ => true })
+    }
+}
+
+test "LiveCtrl.poll accepts exact 16384-byte line and rejects 16385-byte line" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let dir: str = "/tmp/vein-ctrl-boundary-test-${std.os.current_pid()}"
+        let sock: str = "${dir}/control.sock"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        let ctrl: LiveCtrl = LiveCtrl.open_path(sock)
+        assert ctrl.is_active()
+        defer {
+            ctrl.close()
+            let _ = try std.sys.Fs.remove_tree(dir)
+        }
+
+        // Build an exact 16,384-byte payload (`"set "` + 16,380-byte JSON) followed by `\n`.
+        let exact_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(CTRL_MAX_LINE_BYTES + 2u64)
+        exact_b.push_str("set {\"p\":\"")
+        // `"set {\"p\":\""` is 10 bytes, `"\"}` is 2 bytes -> 16,372 'x' bytes = 16,384 bytes total.
+        for _ in 0u64..16_372u64 {
+            exact_b.push_byte('x')
+        }
+        exact_b.push_str("\"}")
+        assert exact_b.len() == CTRL_MAX_LINE_BYTES
+        exact_b.push_byte('\n')
+        let exact_v: Vec<u8> = std.bytes.of_str(exact_b.to_str() catch { _ => "" })
+        assert exact_v.len() == CTRL_MAX_LINE_BYTES + 1u64
+
+        // 1. Stream exact 16,384-byte payload + `\n` non-blockingly interleaved with ctrl.poll.
+        let c1_res: Result<std.os.Fd, std.os.Errno> = try std.os.unix_connect(sock)
+        let .Ok(c1) = move c1_res else { assert false; return }
+        assert (try std.os.set_nonblocking(c1)) is .Ok(_)
+        let fd1: i32 = std.os.into_raw(move c1)
+        defer { ctrl_close_raw(fd1) }
+
+        let cmds1: Vec<LiveCtrlCmd> = []
+        let sent1: u64 = 0u64
+        let step1: u64 = 0u64
+        while sent1 < exact_v.len() && step1 < 64u64 {
+            step1 += 1u64
+            let w_res: Result<i64, std.os.Errno> = try std.os.Libc.write(fd1, exact_v.view_of()[sent1..exact_v.len()])
+            match w_res {
+                .Ok(n) => {
+                    if n <= 0i64 { break }
+                    sent1 += n.to_u64()
+                }
+                .Err(e) => {
+                    if e.code == std.os.EINTR { continue }
+                    if e.code != std.os.EAGAIN { break }
+                }
+            }
+            let batch: Vec<LiveCtrlCmd> = ctrl.poll(1_000_000_000u64 + step1 * 1_000_000u64)
+            for item in move batch {
+                cmds1.push(move item)
+            }
+        }
+        let tail1: Vec<LiveCtrlCmd> = ctrl.poll(1_100_000_000u64)
+        for item in move tail1 {
+            cmds1.push(move item)
+        }
+        assert sent1 == exact_v.len()
+        assert cmds1.len() == 1u64
+        match cmds1[0u64] {
+            .Set { conn_fd, json } => {
+                assert json.len() == CTRL_MAX_LINE_BYTES - 4u64
+                ctrl.reply(conn_fd, "ok")
+            }
+            _ => { assert false }
+        }
+
+        // 2. 16,385-byte payload + `\n` MUST be rejected with `err line_too_long`.
+        let over_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(CTRL_MAX_LINE_BYTES + 4u64)
+        over_b.push_str("set {\"p\":\"")
+        for _ in 0u64..16_373u64 {
+            over_b.push_byte('y')
+        }
+        over_b.push_str("\"}\n")
+        let over_v: Vec<u8> = std.bytes.of_str(over_b.to_str() catch { _ => "" })
+        assert over_v.len() == CTRL_MAX_LINE_BYTES + 2u64
+
+        let c2_res: Result<std.os.Fd, std.os.Errno> = try std.os.unix_connect(sock)
+        let .Ok(c2) = move c2_res else { assert false; return }
+        assert (try std.os.set_nonblocking(c2)) is .Ok(_)
+        let fd2: i32 = std.os.into_raw(move c2)
+        defer { ctrl_close_raw(fd2) }
+
+        let cmds2: Vec<LiveCtrlCmd> = []
+        let sent2: u64 = 0u64
+        let step2: u64 = 0u64
+        while sent2 < over_v.len() && step2 < 64u64 {
+            step2 += 1u64
+            let w_res: Result<i64, std.os.Errno> = try std.os.Libc.write(fd2, over_v.view_of()[sent2..over_v.len()])
+            match w_res {
+                .Ok(n) => {
+                    if n <= 0i64 { break }
+                    sent2 += n.to_u64()
+                }
+                .Err(e) => {
+                    if e.code == std.os.EINTR { continue }
+                    if e.code != std.os.EAGAIN { break }
+                }
+            }
+            let batch: Vec<LiveCtrlCmd> = ctrl.poll(2_000_000_000u64 + step2 * 1_000_000u64)
+            for item in move batch {
+                cmds2.push(move item)
+            }
+        }
+        let tail2: Vec<LiveCtrlCmd> = ctrl.poll(2_100_000_000u64)
+        for item in move tail2 {
+            cmds2.push(move item)
+        }
+        assert cmds2.is_empty()
+        let rbuf: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+        let rn: i64 = -1i64
+        for ri in 0u64..8u64 {
+            ctrl.flush_writes(2_200_000_000u64 + ri * 1_000_000u64)
+            let r_res: Result<i64, std.os.Errno> = try std.os.Libc.read(fd2, mut rbuf.items.slice_mut(0u64, 64u64))
+            match r_res {
+                .Ok(n) => { rn = n; break }
+                .Err(e) => {
+                    if e.code == std.os.EAGAIN || e.code == std.os.EINTR { continue }
+                    break
+                }
+            }
+        }
+        assert rn > 0i64
+        let rstr: str = ctrl_bytes_to_raw_line(rbuf.view_of(), rn.to_u64())
+        assert rstr.contains("err line_too_long")
     }
 }

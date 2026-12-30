@@ -1,6 +1,6 @@
 # Vein
 
-Native Linux Wayland + GPU desktop client and agent mission control for [Rex](https://www.superlogical.com/rex), written in [Blood](https://github.com/anomalyco/blood/tree/dev).
+Native GPU desktop client and agent mission control for [Rex](https://www.superlogical.com/rex) (Linux Wayland/X11 + Vulkan, macOS Metal/Cocoa, experimental Windows D3D12), written in [Blood](https://github.com/anomalyco/blood/tree/dev).
 
 ![Vein product tour](docs/demos/vein-demo.webp)
 
@@ -10,9 +10,9 @@ Native Linux Wayland + GPU desktop client and agent mission control for [Rex](ht
 
 ## Why Vein
 
-Rex keeps your shells, PTYs, and split layouts alive in a local daemon. Vein connects straight to `$XDG_RUNTIME_DIR/rex/server.sock` and renders your workspaces natively on Linux with Wayland, Vulkan (`wgpu-native`), HarfBuzz, and FreeType — no Electron, no Chromium, and zero lost terminals when you restart or hot-swap the UI.
+Rex keeps your shells, PTYs, and split layouts alive in a local daemon. Vein connects straight to Rex (`$XDG_RUNTIME_DIR/rex/server.sock` on Linux, `~/Library/Application Support/rex/server.sock` on macOS, or `$REX_SERVER`) and renders your workspaces natively on the GPU — Wayland/X11 + Vulkan (`wgpu-native`), HarfBuzz, and FreeType on Linux, Metal/Cocoa on macOS, and experimental D3D12 on Windows — no Electron, no Chromium, and zero lost terminals when you restart or hot-swap the UI.
 
-- **~4.9 MB** native release binary, **0.00% idle CPU** (event-driven `watch_fd` loop on Wayland / Hyprland)
+- **~5 MB** native release binary, **0.00% idle CPU** (event-driven `watch_fd` loop)
 - **Liquid Activity Waveforms**: whisper-quiet 30fps single-color waveforms breathe behind active sidebar rows and Mission cards whenever panes are streaming output — dropping to zero wakeups when idle
 - **Per-workspace `Term | Mission | Logs`** directly beneath each workspace header (`Alt+1` / `Alt+2` / `Alt+3`)
 - **Native Rex compatibility**: hosts, projects, tabs, splits, zoom, undo close, `init.lua` commands & prompts, `rex do`, `BROWSER=rex-open`, and `OSC 7501` agent status tracking
@@ -68,6 +68,7 @@ vein ctl layout rebalance
 # Export or apply declarative JSON workspace layouts
 vein layout export vein > layout.json
 vein layout apply layout.json
+vein layout apply --allow-shell --yes layout.json   # required when layout panes specify "command"
 
 # Post coordination notes, board tasks, and structured logs
 vein coord post handoff api "Migration 004 ready for review"
@@ -96,6 +97,8 @@ Vein watches `~/.config/vein/config.json` and repaints immediately on save. Buil
 
 ## Keybindings
 
+On macOS, native `Cmd+*` shortcuts are supported alongside `Ctrl+Shift+*` (`Cmd+Shift+P` palette, `Cmd+K` switcher, `Cmd+S`/`Cmd+B` sidebar, `Cmd+Shift+A` watch sidebar, `Cmd+Shift+R` rename, `Cmd+T`/`Cmd+W` tab/close, `Cmd+D`/`Cmd+E`/`Cmd+Shift+D` splits, `Cmd+Z` zoom, `Cmd+F` find, `Cmd+1..9` tabs, `Cmd+=`/`Cmd+-`/`Cmd+0` font size).
+
 | Shortcut | Action |
 |---|---|
 | `Alt+1` / `Alt+2` / `Alt+3` | Switch active workspace view: **Term** / **Mission** / **Logs** |
@@ -119,8 +122,7 @@ Vein watches `~/.config/vein/config.json` and repaints immediately on save. Buil
 
 ### Prerequisites
 
-- Linux with Wayland + Vulkan, [Rex](https://www.superlogical.com/rex), [Blood](https://github.com/anomalyco/blood/tree/dev), Clang 19+, and dev headers for Wayland, xkbcommon, HarfBuzz, FreeType, and Fontconfig (`wl-clipboard` recommended)
-- `wgpu-native` **v29.0.1.1** unpacked under `~/.local/wgpu-native` (override via `WGPU_PREFIX` or `WGPU_HOME`):
+- **Linux (Wayland/X11 + Vulkan)**: [Rex](https://www.superlogical.com/rex), [Blood](https://github.com/anomalyco/blood/tree/dev), Clang 19+, dev headers for Wayland, xkbcommon, HarfBuzz, FreeType, and Fontconfig (`wl-clipboard` recommended), and `wgpu-native` **v29.0.1.1** unpacked under `~/.local/wgpu-native` (override via `WGPU_PREFIX` or `WGPU_HOME`):
 
 ```sh
 mkdir -p ~/.local/wgpu-native
@@ -129,6 +131,9 @@ curl -fsSL -o /tmp/wgpu-native.zip \
 unzip -o /tmp/wgpu-native.zip -d ~/.local/wgpu-native
 rm /tmp/wgpu-native.zip
 ```
+
+- **macOS (Metal/Cocoa)**: [Rex](https://www.superlogical.com/rex), [Blood](https://github.com/anomalyco/blood/tree/dev), and Xcode Command Line Tools (`xcode-select --install`) — links natively without `wgpu-native`
+- **Windows (D3D12, experimental)**: [Blood](https://github.com/anomalyco/blood/tree/dev) (`blood build --release vein.main -o vein.exe`)
 
 ### Install
 

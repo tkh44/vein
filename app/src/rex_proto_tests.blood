@@ -903,3 +903,43 @@ test "Wave 1A security: normalize_pwd remote/control rejection, layout exec gate
     assert parse_layout_tree(cur, 0u64, mut zero_budget, mut slots, mut divs, mut nodes) is .None
     assert nodes.is_empty()
 }
+
+test "Regression: JSON trailing-bytes rejection, nested session_label_changed & proc_entry sanitization" {
+    // 1. is_valid_json_value rejects trailing fields / garbage in reply & action payloads
+    let injected_reply: str = build_client_reply_payload("c1", true, "null,\"error\":{\"code\":\"x\"}")
+    assert injected_reply.contains("\"result\":\"null,\\\"error\\\":{\\\"code\\\":\\\"x\\\"}\"")
+
+    let injected_act: str = build_client_action_payload("a", "{},\"session_id\":\"hijack\"", .None, .None)
+    assert !injected_act.contains("\"args\"")
+    assert !injected_act.contains("hijack")
+
+    // Trailing JSON whitespace is valid; non-JSON trailing bytes are rejected
+    let valid_ws: str = build_client_reply_payload("c2", true, "  {\"ok\":true} \n\t ")
+    assert valid_ws.contains("\"result\":  {\"ok\":true}")
+    let bad_vtab: str = build_client_reply_payload("c3", true, "{}\x0b")
+    assert bad_vtab.contains("\"result\":\"{}")
+
+    // 2. Nested session_event -> session_label_changed sanitizes ESC/control/bidi
+    let nested_lbl: str = "{\"type\":\"event\",\"payload\":{\"type\":\"session_event\",\"payload\":{\"session_id\":\"session:7\",\"event\":{\"type\":\"session_label_changed\",\"payload\":{\"label\":\"prod\\u001b[31m\\u202eevil\\nline\"}}}}}"
+    match parse_control_msg(nested_lbl) {
+        .SessionLabelChanged { session_id, label } => {
+            assert session_id == "session:7"
+            assert !label.contains("\x1b")
+            assert !label.contains("\n")
+            assert !label.contains("\u{202e}")
+            assert label.contains("prod")
+        }
+        _ => { assert false }
+    }
+
+    // 3. parse_proc_entry sanitizes untrusted foreground/child process names
+    let proc = parse_terminal_process_payload(
+        "{\"foreground\":{\"pid\":1,\"name\":\"evil\\u001b[2J\\u202eproc\\n\",\"cwd\":\"/tmp\"},\"child\":{\"pid\":2,\"name\":\"sh\\u0007ell\",\"cwd\":\"/tmp\"}}"
+    )
+    assert !proc.fg_name.contains("\x1b")
+    assert !proc.fg_name.contains("\u{202e}")
+    assert !proc.fg_name.contains("\n")
+    assert proc.fg_name.contains("evil")
+    assert !proc.child_name.contains("\x07")
+    assert proc.child_name == "shell"
+}

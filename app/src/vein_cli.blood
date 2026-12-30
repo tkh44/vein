@@ -33,6 +33,32 @@ priv fn cli_sanitize_line_arg(s: str) -> str {
     out.to_str() catch { _ => "" }
 }
 
+priv fn cli_validate_token_arg(raw: str, label: str, forbid_block_flag: bool) -> Result<str, str> {
+    let trimmed: str = std.text.trim(raw)
+    if trimmed.is_empty() {
+        return .Err("invalid ${label}: must not be empty")
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(trimmed)
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        if b <= 0x20u8 || b == 0x7Fu8 {
+            return .Err("invalid ${label}: must be a single token without whitespace or control chars")
+        }
+    }
+    if forbid_block_flag && std.text.ascii_lower_str(trimmed) == "--block" {
+        return .Err("invalid ${label}: '--block' is reserved")
+    }
+    .Ok(trimmed)
+}
+
+priv fn cli_sanitize_opt_token(raw: str, label: str) -> Result<str, str> {
+    let trimmed: str = std.text.trim(raw)
+    if trimmed.is_empty() {
+        return .Ok("")
+    }
+    cli_validate_token_arg(trimmed, label, false)
+}
+
 priv fn cli_join_args(args: [str], start: u64) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
     for i in start..args.len() {
@@ -156,7 +182,7 @@ vein coord post done worker-1 "Parser tests 18/18 passing"
 vein coord task in_flight worker-1 "Wire WebSocket reconnect"
 vein coord status
 
-vein log emit info build "Release binary built (4.3 MB)"
+vein log emit info build "Release binary built (~5 MB)"
 vein log emit warn tests "Retrying flaky integration test"
 vein log tail 40
 ```
@@ -167,11 +193,27 @@ vein log tail 40
 // Direct Unix control-socket client (`vein ctl`)
 // ---------------------------------------------------------------------------
 
-priv fn ctl_poll_wait(raw_fd: i32, events: i16, timeout_ms: i32) -> Result<i16, str> needs { std.os.Libc } {
+priv fn ctl_remaining_ms(deadline_ns: u64) -> Result<i32, str> needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    if now >= deadline_ns {
+        return .Err("timed out waiting for control socket")
+    }
+    let rem_ns: u64 = deadline_ns - now
+    let rem_ms: u64 = (rem_ns + 999_999u64) / 1_000_000u64
+    if rem_ms == 0u64 {
+        return .Err("timed out waiting for control socket")
+    }
+    if rem_ms > 2_000u64 { .Ok(2000i32) } else { .Ok(rem_ms.to_i32()) }
+}
+
+priv fn ctl_poll_wait(raw_fd: i32, events: i16, deadline_ns: u64) -> Result<i16, str>
+    needs { std.os.Libc, std.sys.Clock }
+{
     if std.os.target() is .Windows {
         return .Err("control socket is not yet supported on Windows")
     }
     while true {
+        let timeout_ms: i32 = ctl_remaining_ms(deadline_ns)?
         let fds: std.os.PollBatch = std.os.poll_batch(raw_fd, events)
         let rc: i32 = try {
             std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1u64), timeout_ms)?
@@ -191,19 +233,17 @@ priv fn ctl_poll_wait(raw_fd: i32, events: i16, timeout_ms: i32) -> Result<i16, 
     .Err("poll failed")
 }
 
-/// Sends one command line to `$VEIN_CONTROL_SOCK` (or `$XDG_RUNTIME_DIR/vein/control.sock`) with a 2s timeout.
-pub fn send_vein_ctl(cmd_line: str) -> Result<str, str> needs { std.os.Libc, std.sys.Env } {
+/// Sends one command line to `$VEIN_CONTROL_SOCK` (or `$XDG_RUNTIME_DIR/vein/control.sock`)
+/// with peer-UID verification and a single 2s monotonic end-to-end deadline.
+pub fn send_vein_ctl(cmd_line: str) -> Result<str, str> needs { std.os.Libc, std.sys.Env, std.sys.Clock } {
     if std.os.target() is .Windows {
         return .Err("control socket is not yet supported on Windows")
     }
-    let sock_path: str = if std.sys.Env.var("VEIN_CONTROL_SOCK") is .Some(env_sock) && !env_sock.is_empty() {
-        env_sock
-    } else {
-        default_vein_control_socket_path()
-    }
+    let sock_path: str = default_vein_control_socket_path()
     if sock_path.is_empty() {
         return .Err("control socket path unavailable (set XDG_RUNTIME_DIR or VEIN_CONTROL_SOCK)")
     }
+    let deadline_ns: u64 = std.sys.Clock.now() + 2_000_000_000u64
     let clean_line: str = cli_sanitize_line_arg(cmd_line)
     let fd_res: Result<std.os.Fd, std.os.Errno> = try std.os.unix_connect_nonblocking(sock_path)
     let fd: std.os.Fd = match move fd_res {
@@ -213,8 +253,8 @@ pub fn send_vein_ctl(cmd_line: str) -> Result<str, str> needs { std.os.Libc, std
     let raw_fd: i32 = std.os.into_raw(move fd)
     defer std.os.close_quiet(std.os.from_raw(raw_fd))
 
-    // Wait up to 2s for non-blocking connect / write readiness.
-    let _ = match ctl_poll_wait(raw_fd, std.os.POLLOUT, 2000i32) {
+    // Wait within deadline for non-blocking connect / write readiness.
+    let _ = match ctl_poll_wait(raw_fd, std.os.POLLOUT, deadline_ns) {
         .Ok(rev) => {
             if (rev & (std.os.POLLERR | std.os.POLLHUP)) != 0i16 && (rev & std.os.POLLOUT) == 0i16 {
                 return .Err("control socket closed during connect")
@@ -224,16 +264,31 @@ pub fn send_vein_ctl(cmd_line: str) -> Result<str, str> needs { std.os.Libc, std
         .Err(e) => return .Err(e),
     }
 
+    // Verify peer UID via SO_PEERCRED / LOCAL_PEERCRED after connect completes.
+    let peer_fd: std.os.Fd = std.os.from_raw(raw_fd)
+    let peer_res: Result<std.os.UnixPeer, std.os.Errno> = try std.os.unix_peer(peer_fd)
+    let _ = std.os.into_raw(move peer_fd)
+    let peer_ok: bool = match (std.os.current_euid(), peer_res) {
+        (.Some(my_uid), .Ok(peer)) => peer.uid() == my_uid,
+        _ => false,
+    }
+    if !peer_ok {
+        return .Err("control socket peer uid mismatch")
+    }
+
     let req: Vec<u8> = std.bytes.of_str("${clean_line}\n")
     let sent: u64 = 0u64
     while sent < req.len() {
+        if std.sys.Clock.now() >= deadline_ns {
+            return .Err("timed out waiting for control socket")
+        }
         let n: i64 = try {
             std.os.Libc.write(raw_fd, req.view_of()[sent..req.len()])?
         } catch {
             e => {
                 if e.code == std.os.EINTR { continue }
                 if e.code == std.os.EAGAIN || e.code == std.os.EINPROGRESS {
-                    match ctl_poll_wait(raw_fd, std.os.POLLOUT, 2000i32) {
+                    match ctl_poll_wait(raw_fd, std.os.POLLOUT, deadline_ns) {
                         .Ok(_) => continue,
                         .Err(pe) => return .Err(pe),
                     }
@@ -251,13 +306,16 @@ pub fn send_vein_ctl(cmd_line: str) -> Result<str, str> needs { std.os.Libc, std
     let buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
     let max_resp: u64 = 1_048_576u64
     while true {
+        if std.sys.Clock.now() >= deadline_ns {
+            return .Err("timed out waiting for control socket")
+        }
         let n: i64 = try {
             std.os.Libc.read(raw_fd, mut buf.items.slice_mut(0u64, 4096u64))?
         } catch {
             e => {
                 if e.code == std.os.EINTR { continue }
                 if e.code == std.os.EAGAIN {
-                    match ctl_poll_wait(raw_fd, std.os.POLLIN, 2000i32) {
+                    match ctl_poll_wait(raw_fd, std.os.POLLIN, deadline_ns) {
                         .Ok(_) => continue,
                         .Err(pe) => return .Err(pe),
                     }
@@ -704,51 +762,6 @@ priv fn remove_file_if_present(path: str) -> Result<(), str> needs { std.sys.Fs 
     }
 }
 
-priv fn cli_read_bounded_file(path: str, max_bytes: u64) -> Result<str, str>
-    needs { std.sys.Fs, std.os.Libc }
-{
-    let fd_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, .ReadNonBlockNoFollow)
-    let .Ok(fd) = move fd_res else {
-        return .Err("cannot open ${path} (missing or symlink)")
-    }
-    defer {
-        let _ = try std.sys.Fs.close(move fd)
-    }
-    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(fd)
-    let .Ok(st) = st_res else {
-        return .Err("cannot stat ${path}")
-    }
-    if !(st.kind is .File) {
-        return .Err("${path} is not a regular file")
-    }
-    if st.len > max_bytes {
-        return .Err("${path} exceeds max size (${max_bytes} bytes)")
-    }
-    let raw_fd: i32 = fd.borrow().raw_fd()
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(st.len)
-    let buf: Vec<u8> = Vec.filled<u8>(8192u64, 0u8)
-    while true {
-        let n: i64 = try {
-            std.os.Libc.read(raw_fd, mut buf.items.slice_mut(0u64, 8192u64))?
-        } catch {
-            e => {
-                if e.code == std.os.EINTR { continue }
-                return .Err("read failed on ${path} (errno ${e.code})")
-            }
-        }
-        if n <= 0i64 { break }
-        let nu: u64 = n.to_u64()
-        if out.len() + nu > max_bytes {
-            return .Err("${path} exceeds max size (${max_bytes} bytes)")
-        }
-        out.push_bytes(buf.view_of()[0u64..nu])
-    }
-    match try out.to_str() {
-        .Ok(s) => .Ok(s),
-        .Err(_) => .Err("${path} contains invalid UTF-8"),
-    }
-}
-
 priv fn cli_write_file_nofollow(dir: str, path: str, text: str) -> Result<(), str>
     needs { std.sys.Fs, std.os.Libc }
 {
@@ -760,15 +773,31 @@ priv fn cli_write_file_nofollow(dir: str, path: str, text: str) -> Result<(), st
     atomic_write_private_file(dir, path, bytes.view_of())
 }
 
+priv fn cli_resolve_home_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(h) {
+        let clean: str = std.text.trim(h)
+        if !clean.is_empty() {
+            return clean
+        }
+    }
+    if std.sys.Env.var("USERPROFILE") is .Some(up) {
+        let clean: str = std.text.trim(up)
+        if !clean.is_empty() {
+            return clean
+        }
+    }
+    ""
+}
+
 priv fn run_skill_cmd(args: [str]) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let sub: str = if args.len() >= 2u64 { args[1u64].clone() } else { "status" }
-    let home: str = std.sys.Env.var("HOME") ?? ""
+    let home: str = cli_resolve_home_dir()
     if sub == "print" || sub == "show" {
         cli_stdout(vein_agent_skill_md())
         return 0i32
     }
     if home.is_empty() {
-        cli_stderr("vein skill ${sub}: HOME is not set\n")
+        cli_stderr("vein skill ${sub}: HOME/USERPROFILE is not set\n")
         return 1i32
     }
     let agents_dir: str = "${home}/.agents/skills/vein"
@@ -820,7 +849,7 @@ priv fn run_skill_cmd(args: [str]) -> i32 needs { std.os.Libc, std.sys.Env, std.
     1i32
 }
 
-priv fn run_ctl_cmd(args: [str]) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Stdio } {
+priv fn run_ctl_cmd(args: [str]) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
     if args.len() < 2u64 {
         cli_stderr("Usage: vein ctl <command> [args...]\n")
         return 1i32
@@ -866,7 +895,7 @@ priv fn run_layout_cmd(args: [str]) -> i32
             cli_stderr("Usage: vein layout apply [--allow-shell|--yes] <file.json>\n")
             return 1i32
         }
-        let txt: str = match cli_read_bounded_file(path, CLI_MAX_LAYOUT_FILE_BYTES) {
+        let txt: str = match read_bounded_regular_file(path, CLI_MAX_LAYOUT_FILE_BYTES) {
             .Ok(s) => s,
             .Err(e) => {
                 cli_stderr("vein layout apply: ${e}\n")
@@ -994,6 +1023,51 @@ pub fn parse_coord_jsonl_items(txt: str) -> Vec<RexCoordItem> {
     items
 }
 
+priv fn cli_open_and_lock_coord(dir: str) -> Result<Option<std.os.Fd>, str>
+    needs { std.sys.Fs, std.os.Libc }
+{
+    if std.os.target() is .Windows {
+        return .Ok(.None)
+    }
+    let lock_path: str = "${dir}/coord.lock"
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow)
+    let .Ok(lfd) = move fd_res else {
+        return .Err("failed to open coord lockfile '${lock_path}'")
+    }
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(lfd)
+    let is_reg: bool = match st_res {
+        .Ok(st) => st.kind is .File,
+        .Err(_) => false,
+    }
+    if !is_reg {
+        let _ = try std.sys.Fs.close(move lfd)
+        return .Err("coord lockfile '${lock_path}' is not a regular file")
+    }
+    let _ = try std.os.fchmod(lfd.borrow().raw_fd(), VEIN_FILE_MODE_PRIVATE)
+    while true {
+        let fl_res: Result<(), std.os.Errno> = try std.os.flock(lfd, .Exclusive)
+        match fl_res {
+            .Ok(_) => break,
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                let _ = try std.sys.Fs.close(move lfd)
+                return .Err("failed to lock '${lock_path}' (errno ${e.code})")
+            }
+        }
+    }
+    .Ok(.Some(move lfd))
+}
+
+priv fn cli_unlock_coord(move lock_opt: Option<std.os.Fd>) needs { std.sys.Fs, std.os.Libc } {
+    match move lock_opt {
+        .Some(lfd) => {
+            let _ = try std.os.flock(lfd, .Unlock)
+            let _ = try std.sys.Fs.close(move lfd)
+        }
+        .None => {}
+    }
+}
+
 priv fn append_offline_coord(kind: str, lane: str, agent: str, text: str) -> Result<(), str>
     needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock }
 {
@@ -1001,10 +1075,17 @@ priv fn append_offline_coord(kind: str, lane: str, agent: str, text: str) -> Res
         .Ok(d) => d,
         .Err(e) => return .Err(e),
     }
+    ensure_private_dir(dir)?
+    let rex_block: str = cli_sanitize_opt_token(std.sys.Env.var("REX_BLOCK") ?? "", "REX_BLOCK")?
+
+    let lock_opt: Option<std.os.Fd> = cli_open_and_lock_coord(dir)?
+    defer cli_unlock_coord(move lock_opt)
+
     let path: str = "${dir}/coord.jsonl"
-    let existing: str = match cli_read_bounded_file(path, 524_288u64) {
-        .Ok(s) => s,
-        .Err(_) => "",
+    let existing: str = match read_bounded_regular_file_opt(path, VEIN_MAX_STATE_BYTES) {
+        .Ok(.Some(s)) => s,
+        .Ok(.None) => "",
+        .Err(e) => return .Err(e),
     }
     let items: Vec<RexCoordItem> = parse_coord_jsonl_items(existing)
     let next_id: u64 = 1u64
@@ -1020,7 +1101,7 @@ priv fn append_offline_coord(kind: str, lane: str, agent: str, text: str) -> Res
         lane: norm_coord_lane(kind, lane),
         agent: agent.clone(),
         target: "",
-        block_id: cli_sanitize_line_arg(std.sys.Env.var("REX_BLOCK") ?? ""),
+        block_id: rex_block,
         text: text.clone(),
     })
     // Cap offline coord.jsonl at VEIN_COORD_CAP (256 items, retaining the newest entries).
@@ -1040,61 +1121,105 @@ priv fn run_coord_cmd(args: [str]) -> i32
 {
     let sub: str = if args.len() >= 2u64 { args[1u64].clone() } else { "status" }
     if sub == "status" {
-        if send_vein_ctl("coord status") is .Ok(resp) && !std.text.starts_with(resp, "err ") {
-            cli_stdout(resp)
-            if !std.text.ends_with(resp, "\n") { cli_stdout("\n") }
-            return 0i32
-        }
-        // Fallback: read offline coord.jsonl (including trailing line without final '\n').
-        let path: str = default_vein_coord_path()
-        let txt: str = if path.is_empty() {
-            ""
-        } else {
-            match cli_read_bounded_file(path, 524_288u64) {
-                .Ok(s) => s,
-                .Err(_) => "",
+        match send_vein_ctl("coord status") {
+            .Ok(resp) => {
+                if std.text.starts_with(resp, "err ") {
+                    cli_stderr("vein coord status: ${resp}")
+                    if !std.text.ends_with(resp, "\n") { cli_stderr("\n") }
+                    return 1i32
+                }
+                cli_stdout(resp)
+                if !std.text.ends_with(resp, "\n") { cli_stdout("\n") }
+                return 0i32
+            }
+            .Err(_) => {
+                // Offline fallback (only on transport failure): read offline coord.jsonl.
+                let path: str = default_vein_coord_path()
+                let txt: str = if path.is_empty() {
+                    ""
+                } else {
+                    match read_bounded_regular_file_opt(path, VEIN_MAX_STATE_BYTES) {
+                        .Ok(.Some(s)) => s,
+                        .Ok(.None) => "",
+                        .Err(e) => {
+                            cli_stderr("vein coord status: ${e}\n")
+                            return 1i32
+                        }
+                    }
+                }
+                let items: Vec<RexCoordItem> = parse_coord_jsonl_items(txt)
+                let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64 + items.len() * 140u64)
+                b.push_str("{\"count\":")
+                b.push_u64(items.len())
+                b.push_str(",\"items\":[")
+                for i in 0u64..items.len() {
+                    if i > 0u64 { b.push_str(",") }
+                    b.push_str(format_coord_item_json(items[i]))
+                }
+                b.push_str("]}\n")
+                cli_stdout(b.to_str() catch { _ => "{\"count\":0,\"items\":[]}\n" })
+                return 0i32
             }
         }
-        let items: Vec<RexCoordItem> = parse_coord_jsonl_items(txt)
-        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64 + items.len() * 140u64)
-        b.push_str("{\"count\":")
-        b.push_u64(items.len())
-        b.push_str(",\"items\":[")
-        for i in 0u64..items.len() {
-            if i > 0u64 { b.push_str(",") }
-            b.push_str(format_coord_item_json(items[i]))
-        }
-        b.push_str("]}\n")
-        cli_stdout(b.to_str() catch { _ => "{\"count\":0,\"items\":[]}\n" })
-        return 0i32
     }
     if sub == "post" {
         if args.len() < 5u64 {
             cli_stderr("Usage: vein coord post <kind> <agent> <message...>\n")
             return 1i32
         }
-        let kind: str = cli_sanitize_line_arg(args[2u64])
-        let agent: str = cli_sanitize_line_arg(args[3u64])
-        let msg: str = cli_join_args(args, 4u64)
-        let rex_block: str = cli_sanitize_line_arg(std.sys.Env.var("REX_BLOCK") ?? "")
+        let kind: str = match cli_validate_token_arg(args[2u64], "kind", true) {
+            .Ok(v) => v,
+            .Err(e) => {
+                cli_stderr("vein coord post: ${e}\n")
+                return 1i32
+            }
+        }
+        let agent: str = match cli_validate_token_arg(args[3u64], "agent", false) {
+            .Ok(v) => v,
+            .Err(e) => {
+                cli_stderr("vein coord post: ${e}\n")
+                return 1i32
+            }
+        }
+        let msg: str = std.text.trim(cli_join_args(args, 4u64))
+        if msg.is_empty() {
+            cli_stderr("vein coord post: message must not be empty\n")
+            return 1i32
+        }
+        let rex_block: str = match cli_sanitize_opt_token(std.sys.Env.var("REX_BLOCK") ?? "", "REX_BLOCK") {
+            .Ok(v) => v,
+            .Err(e) => {
+                cli_stderr("vein coord post: ${e}\n")
+                return 1i32
+            }
+        }
         let ctl_line: str = if !rex_block.is_empty() {
             "coord post --block ${rex_block} ${kind} ${agent} ${msg}"
         } else {
             "coord post ${kind} ${agent} ${msg}"
         }
-        if send_vein_ctl(ctl_line) is .Ok(resp) && !std.text.starts_with(resp, "err ") {
-            cli_stdout(resp)
-            if !std.text.ends_with(resp, "\n") { cli_stdout("\n") }
-            return 0i32
-        }
-        match append_offline_coord(kind, "", agent, msg) {
-            .Ok(_) => {
-                cli_stdout("ok (saved offline)\n")
+        match send_vein_ctl(ctl_line) {
+            .Ok(resp) => {
+                if std.text.starts_with(resp, "err ") {
+                    cli_stderr("vein coord post: ${resp}")
+                    if !std.text.ends_with(resp, "\n") { cli_stderr("\n") }
+                    return 1i32
+                }
+                cli_stdout(resp)
+                if !std.text.ends_with(resp, "\n") { cli_stdout("\n") }
                 return 0i32
             }
-            .Err(e) => {
-                cli_stderr("vein coord post: ${e}\n")
-                return 1i32
+            .Err(_) => {
+                match append_offline_coord(kind, "", agent, msg) {
+                    .Ok(_) => {
+                        cli_stdout("ok (saved offline)\n")
+                        return 0i32
+                    }
+                    .Err(e) => {
+                        cli_stderr("vein coord post: ${e}\n")
+                        return 1i32
+                    }
+                }
             }
         }
     }
@@ -1103,28 +1228,59 @@ priv fn run_coord_cmd(args: [str]) -> i32
             cli_stderr("Usage: vein coord task <lane> <agent> <title...>\n")
             return 1i32
         }
-        let lane: str = cli_sanitize_line_arg(args[2u64])
-        let agent: str = cli_sanitize_line_arg(args[3u64])
-        let title: str = cli_join_args(args, 4u64)
-        let rex_block: str = cli_sanitize_line_arg(std.sys.Env.var("REX_BLOCK") ?? "")
+        let lane: str = match cli_validate_token_arg(args[2u64], "lane", true) {
+            .Ok(v) => v,
+            .Err(e) => {
+                cli_stderr("vein coord task: ${e}\n")
+                return 1i32
+            }
+        }
+        let agent: str = match cli_validate_token_arg(args[3u64], "agent", false) {
+            .Ok(v) => v,
+            .Err(e) => {
+                cli_stderr("vein coord task: ${e}\n")
+                return 1i32
+            }
+        }
+        let title: str = std.text.trim(cli_join_args(args, 4u64))
+        if title.is_empty() {
+            cli_stderr("vein coord task: title must not be empty\n")
+            return 1i32
+        }
+        let rex_block: str = match cli_sanitize_opt_token(std.sys.Env.var("REX_BLOCK") ?? "", "REX_BLOCK") {
+            .Ok(v) => v,
+            .Err(e) => {
+                cli_stderr("vein coord task: ${e}\n")
+                return 1i32
+            }
+        }
         let ctl_line: str = if !rex_block.is_empty() {
             "coord task --block ${rex_block} ${lane} ${agent} ${title}"
         } else {
             "coord task ${lane} ${agent} ${title}"
         }
-        if send_vein_ctl(ctl_line) is .Ok(resp) && !std.text.starts_with(resp, "err ") {
-            cli_stdout(resp)
-            if !std.text.ends_with(resp, "\n") { cli_stdout("\n") }
-            return 0i32
-        }
-        match append_offline_coord("task", lane, agent, title) {
-            .Ok(_) => {
-                cli_stdout("ok (saved offline)\n")
+        match send_vein_ctl(ctl_line) {
+            .Ok(resp) => {
+                if std.text.starts_with(resp, "err ") {
+                    cli_stderr("vein coord task: ${resp}")
+                    if !std.text.ends_with(resp, "\n") { cli_stderr("\n") }
+                    return 1i32
+                }
+                cli_stdout(resp)
+                if !std.text.ends_with(resp, "\n") { cli_stdout("\n") }
                 return 0i32
             }
-            .Err(e) => {
-                cli_stderr("vein coord task: ${e}\n")
-                return 1i32
+            .Err(_) => {
+                match append_offline_coord("task", lane, agent, title) {
+                    .Ok(_) => {
+                        cli_stdout("ok (saved offline)\n")
+                        return 0i32
+                    }
+                    .Err(e) => {
+                        cli_stderr("vein coord task: ${e}\n")
+                        return 1i32
+                    }
+                }
             }
         }
     }
@@ -1132,15 +1288,27 @@ priv fn run_coord_cmd(args: [str]) -> i32
     1i32
 }
 
-priv fn run_log_cmd(args: [str]) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Stdio } {
+priv fn run_log_cmd(args: [str]) -> i32 needs { std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
     let sub: str = if args.len() >= 2u64 { args[1u64].clone() } else { "tail" }
     if sub == "emit" {
         if args.len() < 5u64 {
             cli_stderr("Usage: vein log emit <level> <source> <message...>\n")
             return 1i32
         }
-        let level: str = args[2u64]
-        let source: str = args[3u64]
+        let level: str = match cli_validate_token_arg(args[2u64], "level", false) {
+            .Ok(v) => v,
+            .Err(e) => {
+                cli_stderr("vein log emit: ${e}\n")
+                return 1i32
+            }
+        }
+        let source: str = match cli_validate_token_arg(args[3u64], "source", false) {
+            .Ok(v) => v,
+            .Err(e) => {
+                cli_stderr("vein log emit: ${e}\n")
+                return 1i32
+            }
+        }
         let msg: str = cli_join_args(args, 4u64)
         match send_vein_ctl("log emit ${level} ${source} ${msg}") {
             .Ok(resp) => {
@@ -1155,7 +1323,14 @@ priv fn run_log_cmd(args: [str]) -> i32 needs { std.os.Libc, std.sys.Env, std.sy
         }
     }
     if sub == "tail" {
-        let count: str = if args.len() >= 3u64 { args[2u64].clone() } else { "50" }
+        let count_raw: str = if args.len() >= 3u64 { args[2u64].clone() } else { "50" }
+        let count: str = match cli_validate_token_arg(count_raw, "count", false) {
+            .Ok(v) => v,
+            .Err(e) => {
+                cli_stderr("vein log tail: ${e}\n")
+                return 1i32
+            }
+        }
         match send_vein_ctl("logs ${count}") {
             .Ok(resp) => {
                 cli_stdout(resp)
@@ -1197,4 +1372,133 @@ pub fn try_run_cli(args: Vec<str>) -> Option<i32>
         return .Some(run_log_cmd(args.view_of()))
     }
     .None
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests for CLI sanitization, offline coord cap & preservation, and symlink guards
+// ---------------------------------------------------------------------------
+
+test "cli_sanitize_line_arg and single-token validation reject injection and --block" {
+    assert cli_sanitize_line_arg("hello\nworld\r!\u{0000}end") == "hello world ! end"
+    assert cli_sanitize_line_arg("plain text 123") == "plain text 123"
+
+    // Valid single tokens succeed (with outer whitespace trimmed).
+    let .Ok(k) = cli_validate_token_arg("  claim  ", "kind", true) else { assert false; return }
+    assert k == "claim"
+    let .Ok(a) = cli_validate_token_arg("worker-1", "agent", false) else { assert false; return }
+    assert a == "worker-1"
+
+    // Empty, internal whitespace, control chars, and reserved --block rejected.
+    assert cli_validate_token_arg("", "kind", true) is .Err(_)
+    assert cli_validate_token_arg("   ", "kind", true) is .Err(_)
+    assert cli_validate_token_arg("claim extra", "kind", true) is .Err(_)
+    assert cli_validate_token_arg("agent\t2", "agent", false) is .Err(_)
+    assert cli_validate_token_arg("agent\n2", "agent", false) is .Err(_)
+    assert cli_validate_token_arg("--block", "kind", true) is .Err(_)
+    assert cli_validate_token_arg("--BLOCK", "lane", true) is .Err(_)
+
+    // Optional REX_BLOCK allows empty, accepts clean block id, rejects whitespace injection.
+    let .Ok(b_empty) = cli_sanitize_opt_token("   ", "REX_BLOCK") else { assert false; return }
+    assert b_empty.is_empty()
+    let .Ok(b_ok) = cli_sanitize_opt_token(" block:42\n", "REX_BLOCK") else { assert false; return }
+    assert b_ok == "block:42"
+    assert cli_sanitize_opt_token("block:42 injected", "REX_BLOCK") is .Err(_)
+}
+
+test "append_offline_coord enforces 256-cap and preserves file on non-ENOENT errors" {
+    if std.os.target() is .Windows { return }
+    let base_dir: str = "/tmp/vein-cli-coord-test-${std.os.current_pid()}"
+    let env_map: std.sys.EnvMap = std.sys.EnvMap.from([("XDG_RUNTIME_DIR", base_dir.clone())]) catch { _ => std.sys.EnvMap.empty() }
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live, std.sys.Env.Fixed(move env_map) } {
+        let _ = try std.sys.Fs.remove_tree(base_dir)
+        defer {
+            let _ = try std.sys.Fs.remove_tree(base_dir)
+        }
+        let vein_dir: str = "${base_dir}/vein"
+        let coord_path: str = "${vein_dir}/coord.jsonl"
+
+        // 1. Missing file (ENOENT) starts fresh and creates coord.jsonl + coord.lock.
+        assert append_offline_coord("note", "", "agent-0", "first") is .Ok(_)
+        let .Ok(txt1) = read_bounded_regular_file(coord_path, VEIN_MAX_STATE_BYTES) else { assert false; return }
+        let items1: Vec<RexCoordItem> = parse_coord_jsonl_items(txt1)
+        assert items1.len() == 1u64 && items1[0u64].id == 1u64 && items1[0u64].text == "first"
+
+        // 2. Seed 256 items (id 1..256), append 257th -> capped at 256, keeping newest (id 2..257).
+        let seed_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40_000u64)
+        for i in 1u64..257u64 {
+            let it: RexCoordItem = RexCoordItem {
+                id: i,
+                ts_secs: 1000u64 + i,
+                kind: "note",
+                lane: "",
+                agent: "seed",
+                target: "",
+                block_id: "",
+                text: "msg-${i}",
+            }
+            seed_b.push_str(format_coord_item_json(it))
+            seed_b.push_byte('\n')
+        }
+        let seed_str: str = seed_b.to_str() catch { _ => "" }
+        let _ = try std.sys.Fs.write(coord_path, std.bytes.of_str(seed_str))
+
+        assert append_offline_coord("claim", "", "agent-cap", "msg-257") is .Ok(_)
+        let .Ok(txt2) = read_bounded_regular_file(coord_path, VEIN_MAX_STATE_BYTES) else { assert false; return }
+        let items2: Vec<RexCoordItem> = parse_coord_jsonl_items(txt2)
+        assert items2.len() == VEIN_COORD_CAP
+        assert items2[0u64].id == 2u64
+        assert items2[VEIN_COORD_CAP - 1u64].id == 257u64
+        assert items2[VEIN_COORD_CAP - 1u64].text == "msg-257"
+
+        // 3. Invalid UTF-8 (non-ENOENT) -> returns Err and preserves original bytes untouched.
+        let bad_utf8: Vec<u8> = [0xFFu8, 0xFEu8, 0x80u8, 0x81u8]
+        let _ = try std.sys.Fs.write(coord_path, bad_utf8)
+        assert append_offline_coord("note", "", "agent-x", "must-not-wipe") is .Err(_)
+        let .Ok(preserved_utf8) = (try std.sys.Fs.read(coord_path)) else { assert false; return }
+        assert preserved_utf8.len() == 4u64 && preserved_utf8[0u64] == 0xFFu8
+
+        // 4. Oversized file (>512 KiB, non-ENOENT) -> returns Err and preserves file untouched.
+        let huge: Vec<u8> = Vec.filled<u8>(530_000u64, 'a')
+        let _ = try std.sys.Fs.write(coord_path, huge)
+        assert append_offline_coord("note", "", "agent-x", "must-not-wipe-huge") is .Err(_)
+        let .Ok(st_huge) = (try std.sys.Fs.stat(coord_path)) else { assert false; return }
+        assert st_huge.len == 530_000u64
+
+        // 5. Symlink at coord.jsonl (non-ENOENT) -> returns Err and does NOT overwrite target.
+        let target_path: str = "${vein_dir}/victim.txt"
+        let _ = try std.sys.Fs.write(target_path, std.bytes.of_str("do-not-touch"))
+        let _ = try std.sys.Fs.remove(coord_path)
+        let _ = try std.os.symlink(target_path, coord_path)
+        assert append_offline_coord("note", "", "agent-x", "symlink-write") is .Err(_)
+        let .Ok(victim_after) = read_bounded_regular_file(target_path, 64u64) else { assert false; return }
+        assert victim_after == "do-not-touch"
+    }
+}
+
+test "cli_write_file_nofollow refuses symlink targets and writes normal files" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let dir: str = "/tmp/vein-cli-nofollow-test-${std.os.current_pid()}"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        defer {
+            let _ = try std.sys.Fs.remove_tree(dir)
+        }
+
+        let victim: str = "${dir}/victim.txt"
+        let link_path: str = "${dir}/SKILL.md"
+        let _ = try std.sys.Fs.write(victim, std.bytes.of_str("original-secret"))
+        let _ = try std.os.symlink(victim, link_path)
+
+        // Writing through a symlink MUST fail and leave victim intact.
+        assert cli_write_file_nofollow(dir, link_path, "overwritten") is .Err(_)
+        let .Ok(v_txt) = read_bounded_regular_file(victim, 128u64) else { assert false; return }
+        assert v_txt == "original-secret"
+
+        // Writing to a normal non-symlink path succeeds cleanly.
+        let normal_path: str = "${dir}/normal.md"
+        assert cli_write_file_nofollow(dir, normal_path, "clean-content") is .Ok(_)
+        let .Ok(n_txt) = read_bounded_regular_file(normal_path, 128u64) else { assert false; return }
+        assert n_txt == "clean-content"
+    }
 }

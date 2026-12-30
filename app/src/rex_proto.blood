@@ -133,7 +133,6 @@ pub struct RexServerStatus {
     pub instance_id: str,
     pub pid: u64,
     pub session_count: u64,
-    pub tailscale_state: str,
     pub tailscale_name: str,
 }
 
@@ -1301,14 +1300,6 @@ pub fn build_hosts_put_payload(label: str, endpoint: str) -> str {
     b.to_str() catch { _ => "{}" }
 }
 
-pub fn build_hosts_remove_payload(id: str) -> str {
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64 + id.len())
-    b.push_str("{\"id\":")
-    push_json_str(mut b, id)
-    b.push_str("}")
-    b.to_str() catch { _ => "{}" }
-}
-
 pub fn build_move_window_payload(session_id: str, window_id: str, before_window_id: Option<str>) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200u64)
     b.push_str("{\"session_id\":")
@@ -1349,10 +1340,22 @@ priv fn is_valid_json_value(raw: str) -> bool {
         return false
     }
     let bytes: Vec<u8> = std.bytes.of_str(raw)
-    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let end: u64 = bytes.len()
+    while end > 0u64 {
+        let b: u8 = bytes[end - 1u64]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    if end == 0u64 {
+        return false
+    }
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of()[0u64..end])
     let res: Result<bool, std.json.Bad> = try {
-        let _ = cur.raw()?
-        true
+        cur.skip_value()?
+        cur.at_end()
     }
     res is .Ok(true)
 }
@@ -2432,10 +2435,8 @@ pub fn parse_server_status_payload(payload_raw: str) -> RexServerStatus {
     let instance_id: str = cur.str_or("instance_id", "") catch { _ => "" }
     let pid: u64 = cur.u64_or("pid", 0u64) catch { _ => 0u64 }
     let session_count: u64 = cur.u64_or("session_count", 0u64) catch { _ => 0u64 }
-    let ts_state: str = ""
     let ts_name: str = ""
     if (cur.opt_field("tailscale") catch { _ => .None }) is .Some(tc) {
-        ts_state = tc.str_or("state", "") catch { _ => "" }
         ts_name = tc.str_or("hostname", "") catch { _ => "" }
         if ts_name.is_empty() {
             ts_name = tc.str_or("dns_name", "") catch { _ => "" }
@@ -2446,7 +2447,6 @@ pub fn parse_server_status_payload(payload_raw: str) -> RexServerStatus {
         instance_id,
         pid,
         session_count,
-        tailscale_state: ts_state,
         tailscale_name: ts_name,
     }
 }
@@ -2494,7 +2494,7 @@ pub fn parse_hosts_list_payload(payload_raw: str) -> Vec<RexHostEntry> {
 }
 
 priv fn parse_proc_entry(cur: std.json.Cursor) -> (str, str) {
-    let name: str = cur.str_or("name", "") catch { _ => "" }
+    let name: str = sanitize_untrusted_meta_str(cur.str_or("name", "") catch { _ => "" }, 64u64)
     let cwd: str = cur.str_or("cwd", "") catch { _ => "" }
     (name, normalize_pwd(cwd))
 }
@@ -2736,7 +2736,11 @@ priv fn parse_event_msg(root: std.json.Cursor) -> RexControlMsg {
             return .SessionViewChanged { session_id: sid, revision: rev }
         }
         if itype == "session_label_changed" {
-            let lbl: str = if ip is .Some(c) { c.str_or("label", "") catch { _ => "" } } else { "" }
+            let lbl: str = if ip is .Some(c) {
+                sanitize_untrusted_meta_str(c.str_or("label", "") catch { _ => "" }, 128u64)
+            } else {
+                ""
+            }
             if !sid.is_empty() {
                 return .SessionLabelChanged { session_id: sid, label: lbl }
             }

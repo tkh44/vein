@@ -21,8 +21,8 @@ pub const VEIN_FONT_MIN_PT: f32 = 8.0
 pub const VEIN_FONT_MAX_PT: f32 = 28.0
 
 /// POSIX private permission modes (`0o700` for runtime dir, `0o600` for sockets/state).
-pub const VEIN_DIR_MODE_PRIVATE: u32 = 448u32
-pub const VEIN_FILE_MODE_PRIVATE: u32 = 384u32
+pub const VEIN_DIR_MODE_PRIVATE: u32 = 0o700u32
+pub const VEIN_FILE_MODE_PRIVATE: u32 = 0o600u32
 
 /// Hard size caps for bounded regular-file reads (refuses symlinks, FIFOs, devices, oversized files).
 pub const VEIN_MAX_CONFIG_BYTES: u64 = 262_144u64
@@ -502,11 +502,23 @@ priv fn lc_apply_full_json(
         .Err(_) => return .Err("invalid JSON syntax"),
     }
 
-    // Validate the whole object structure before reading fields so broken JSON fails cleanly.
+    // Validate the whole object structure before reading fields so broken JSON
+    // or trailing garbage after `}` fails cleanly.
     let validate_cur: std.json.Cursor = cur
     let valid_res: Result<(), std.json.Bad> = try validate_cur.skip_value()
     if valid_res is .Err(_) {
         return .Err("malformed JSON object")
+    }
+    if !validate_cur.at_end() {
+        let rem_idx: u64 = validate_cur.offset()
+        while rem_idx < bytes.len() {
+            let b: u8 = bytes[rem_idx]
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+                rem_idx += 1u64
+            } else {
+                return .Err("trailing garbage after JSON object")
+            }
+        }
     }
 
     let out: VeinThemeConfig = base
@@ -753,13 +765,21 @@ pub fn ensure_private_dir(dir: str) -> Result<(), str> needs { std.sys.Fs, std.o
 /// Opens `path` with `O_NONBLOCK | O_NOFOLLOW`, verifies via `fstat` that it is a regular
 /// file (refusing symlinks, FIFOs, sockets, directories, and character devices like `/dev/zero`),
 /// and reads at most `max_bytes` UTF-8 bytes without blocking or unbounded allocation.
-pub fn read_bounded_regular_file(path: str, max_bytes: u64) -> Result<str, str> needs { std.sys.Fs } {
+/// Returns `.Ok(.None)` ONLY when `path` does not exist (`ENOENT` / `IoKind.NotFound`);
+/// all other open/stat/size/UTF-8 failures return `.Err(...)`.
+pub fn read_bounded_regular_file_opt(path: str, max_bytes: u64) -> Result<Option<str>, str> needs { std.sys.Fs } {
     if path.is_empty() {
         return .Err("empty file path")
     }
     let fd_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, .ReadNonBlockNoFollow)
-    let .Ok(fd) = move fd_res else {
-        return .Err("failed to open regular file '${path}'")
+    let fd: std.os.Fd = match move fd_res {
+        .Ok(f) => move f,
+        .Err(io_err) => {
+            if io_err.kind is .NotFound {
+                return .Ok(.None)
+            }
+            return .Err("failed to open regular file '${path}'")
+        }
     }
     let st_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(fd)
     let .Ok(st) = st_res else {
@@ -801,29 +821,19 @@ pub fn read_bounded_regular_file(path: str, max_bytes: u64) -> Result<str, str> 
     }
     let s_res: Result<str, std.Malformed> = try buf.to_str()
     match s_res {
-        .Ok(s) => .Ok(s),
+        .Ok(s) => .Ok(.Some(s)),
         .Err(_) => .Err("'${path}' is not valid UTF-8"),
     }
 }
 
-priv fn lc_ensure_parent_dir(path: str) needs { std.sys.Fs } {
-    let parent_res: Result<str, std.NotFound> = try std.path.parent(path)
-    if parent_res is .Ok(parent) && !parent.is_empty() {
-        let _ = try std.sys.Fs.make_dir_all(parent)
-    }
-}
-
-/// Writes the default `vein-obsidian` configuration JSON to `path` (creating parent dirs).
-pub fn write_default_vein_config(path: str) -> Result<(), str> needs { std.sys.Fs } {
-    if path.is_empty() {
-        return .Err("empty config path")
-    }
-    lc_ensure_parent_dir(path)
-    let text: str = VeinThemeConfig.defaults().to_json("vein-obsidian")
-    let res: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, std.bytes.of_str(text))
-    match res {
-        .Ok(_) => .Ok(()),
-        .Err(_) => .Err("failed to write ${path}"),
+/// Opens `path` with `O_NONBLOCK | O_NOFOLLOW`, verifies via `fstat` that it is a regular
+/// file (refusing symlinks, FIFOs, sockets, directories, and character devices like `/dev/zero`),
+/// and reads at most `max_bytes` UTF-8 bytes without blocking or unbounded allocation.
+pub fn read_bounded_regular_file(path: str, max_bytes: u64) -> Result<str, str> needs { std.sys.Fs } {
+    match read_bounded_regular_file_opt(path, max_bytes) {
+        .Ok(.Some(s)) => .Ok(s),
+        .Ok(.None) => .Err("failed to open regular file '${path}'"),
+        .Err(e) => .Err(e),
     }
 }
 
@@ -1201,17 +1211,27 @@ pub fn VeinSavedState.take_from(path: str) -> Option<VeinSavedState> needs { std
     loaded
 }
 
-/// Loads and consumes `$XDG_RUNTIME_DIR/vein/state.json` (one-shot hot-swap restore).
-pub fn VeinSavedState.take() -> Option<VeinSavedState> needs { std.sys.Env, std.sys.Fs } {
-    let path: str = default_vein_state_path()
-    VeinSavedState.take_from(path)
-}
-
 // ---------------------------------------------------------------------------
 // Unit tests for VeinLiveConfig, strict validation, ENOENT resilience, & VeinSavedState
 // ---------------------------------------------------------------------------
 
+test "lc_apply_full_json rejects trailing garbage after JSON object" {
+    let base: VeinThemeConfig = VeinThemeConfig.defaults()
+
+    // Valid object and trailing JSON whitespace are accepted.
+    assert lc_apply_full_json(base, "vein-obsidian", true, true, "{\"pane_radius\":12}", true) is .Ok(_)
+    assert lc_apply_full_json(base, "vein-obsidian", true, true, "{\"pane_radius\":12} \t\r\n", true) is .Ok(_)
+    assert lc_apply_full_json(base, "vein-obsidian", true, true, "  {\"pane_gap\":10}\n  ", false) is .Ok(_)
+
+    // Trailing garbage (tokens, extra fields, second object) is rejected in both strict and non-strict modes.
+    assert lc_apply_full_json(base, "vein-obsidian", true, true, "{\"pane_radius\":12} garbage", true) is .Err(_)
+    assert lc_apply_full_json(base, "vein-obsidian", true, true, "{\"pane_radius\":12},\"bg\":\"#000000\"", true) is .Err(_)
+    assert lc_apply_full_json(base, "vein-obsidian", true, true, "{\"pane_radius\":12}{}", true) is .Err(_)
+    assert lc_apply_full_json(base, "vein-obsidian", true, true, "{\"pane_radius\":12} 123", false) is .Err(_)
+}
+
 test "VeinLiveConfig defaults, JSON roundtrip, strict patch validation, and ENOENT resilience" {
+    if std.os.target() is .Windows { return }
     provide { std.sys.SystemFs, std.os.Libc } {
         let dir: str = "/tmp/vein-live-config-unit-test-${std.os.current_pid()}"
         let cfg_path: str = "${dir}/config.json"
@@ -1260,6 +1280,7 @@ test "VeinLiveConfig defaults, JSON roundtrip, strict patch validation, and ENOE
 }
 
 test "VeinSavedState atomic 0600 save_to, load_peek, remove, and full field roundtrip" {
+    if std.os.target() is .Windows { return }
     provide { std.sys.SystemFs, std.os.Libc } {
         let dir: str = "/tmp/vein-state-unit-test-${std.os.current_pid()}"
         let st_path: str = "${dir}/state.json"
@@ -1288,9 +1309,9 @@ test "VeinSavedState atomic 0600 save_to, load_peek, remove, and full field roun
 
         // Verify directory is 0700 and state file is 0600.
         let .Ok(dst) = (try std.sys.Fs.stat(dir)) else { assert false; return }
-        assert (dst.mode & 0x1FFu16) == 448u16
+        assert (dst.mode & 0o777u16) == 0o700u16
         let .Ok(fst) = (try std.sys.Fs.stat(st_path)) else { assert false; return }
-        assert (fst.mode & 0x1FFu16) == 384u16
+        assert (fst.mode & 0o777u16) == 0o600u16
 
         // load_peek does not unlink.
         let .Some(p1) = VeinSavedState.load_peek_from(st_path) else { assert false; return }
@@ -1319,6 +1340,7 @@ test "VeinThemeConfig.terminal_theme uses high-contrast 78% selection tint" {
 }
 
 test "read_bounded_regular_file enforces size cap and rejects missing, symlinks, dirs, and /dev/zero" {
+    if std.os.target() is .Windows { return }
     provide { std.sys.SystemFs, std.os.Libc } {
         let dir: str = "/tmp/vein-bounded-read-test-${std.os.current_pid()}"
         let _ = try std.sys.Fs.remove_tree(dir)
@@ -1354,6 +1376,7 @@ test "read_bounded_regular_file enforces size cap and rejects missing, symlinks,
 }
 
 test "ensure_private_dir enforces ownership, non-symlink, directory kind, and 0700 mode" {
+    if std.os.target() is .Windows { return }
     provide { std.sys.SystemFs, std.os.Libc } {
         let dir: str = "/tmp/vein-privdir-test-${std.os.current_pid()}"
         let _ = try std.sys.Fs.remove_tree(dir)

@@ -15,10 +15,18 @@ case "$OS" in
     ;;
 esac
 
-BUILD_FLAG="--release"
-if [ "$MODE" = "dev" ]; then
-  BUILD_FLAG="--dev"
-fi
+case "$MODE" in
+  release)
+    BUILD_FLAG="--release"
+    ;;
+  dev)
+    BUILD_FLAG="--dev"
+    ;;
+  *)
+    echo "Usage: $0 [release|dev]" >&2
+    exit 1
+    ;;
+esac
 
 if [ "$OS" = "Linux" ]; then
   BLOOD_CC="${BLOOD_CC:-$ROOT/wgpu-clang}" blood build "$BUILD_FLAG" vein.main -o "$OUT"

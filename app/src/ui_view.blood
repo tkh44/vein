@@ -9,7 +9,6 @@ namespace vein
 
 pub const VEIN_SIDEBAR_W_PT: f32 = 236.0
 pub const VEIN_TABBAR_H_PT: f32 = 38.0
-pub const VEIN_DIVIDER_PT: f32 = 1.0
 pub const PANE_HEADER_H_PT: f32 = 30.0
 pub const PANE_GAP_PT: f32 = 8.0
 pub const PANE_CARD_BORDER_PT: f32 = 1.0
@@ -65,8 +64,7 @@ pub enum VeinMsg {
     // Chrome, modes & overlays
     ToggleSidebar,
     ToggleWatchMode,
-    SetWatchMode(bool),
-    ToggleWatchGrouping,
+    SetWatchGrouping(bool),
     SetWorkspaceMode(VeinWorkspaceMode),
     SetSessionWorkspaceMode(u64, VeinWorkspaceMode),
     SetMissionTab(VeinMissionTab),
@@ -219,7 +217,7 @@ pub struct VeinModel {
     pub now_epoch_secs: u64,
     pub ghost_phase: u64,
     pub collapsed_sessions: Vec<str>,
-    pub confirm_destroy_session: Option<u64>,
+    pub confirm_destroy_session: Option<str>,
     pub pending_msgs: Vec<VeinMsg>,
 }
 
@@ -711,6 +709,46 @@ priv fn truncate_str(s: str, max_chars: u64) -> str {
         trimmed.to_str() catch { _ => prefix_raw }
     }
     "${prefix}…"
+}
+
+/// Tail-preserving renderer for active single-line text inputs (`log_query`, `switcher_query`,
+/// `palette_query`, `client_prompt_query`, `prompt_text`). Preserves spaces (including trailing
+/// spaces!) verbatim and shows `…<tail>` when longer than `max_chars` so the typing caret stays visible.
+priv fn format_input_tail(s: str, max_chars: u64) -> str {
+    if max_chars == 0u64 { return "" }
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    if raw.is_empty() { return "" }
+
+    let starts: Vec<u64> = []
+    let cleaned: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let (cp, step) = decode_utf8_at(raw.view_of(), i)
+        if cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Du32 {
+            starts.push(cleaned.len())
+            cleaned.push_byte(' ')
+        } else if cp < 0x20u32 || cp == 0x7Fu32 || is_dropped_ui_scalar(cp) {
+            // Drop control / private-use scalars silently.
+        } else {
+            starts.push(cleaned.len())
+            for k in 0u64..step {
+                cleaned.push_byte(raw[i + k])
+            }
+        }
+        i += step
+    }
+    let clean_str: str = cleaned.to_str() catch { _ => "" }
+    let total_chars: u64 = starts.len()
+    if total_chars <= max_chars {
+        return clean_str
+    }
+    let keep: u64 = if max_chars > 1u64 { max_chars - 1u64 } else { 1u64 }
+    let start_byte: u64 = starts[total_chars - keep]
+    let cb: Vec<u8> = std.bytes.of_str(clean_str)
+    let tail_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cb.len() - start_byte + 4u64)
+    tail_b.push_str("…")
+    tail_b.push_bytes(cb.view_of()[start_byte..cb.len()])
+    tail_b.to_str() catch { _ => clean_str }
 }
 
 priv fn format_elapsed(updated_at: Option<u64>, now_epoch_secs: u64) -> str {
@@ -2452,7 +2490,7 @@ priv fn draw_sidebar_sessions_tree(m: VeinModel, sb_w: f32, mut tip: TooltipSlot
                         }
 
                         v.row("sh_r", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
-                            if m.confirm_destroy_session == .Some(si) {
+                            if m.confirm_destroy_session == .Some(s.session_id.clone()) {
                                 let conf_st: ui.StyleId = v.style(ui.Style {
                                     bg: .Some(accent_soft_bg(t)),
                                     hover_bg: .Some(accent_soft_hover(t)),
@@ -2767,8 +2805,8 @@ priv fn draw_sidebar_watch_view(m: VeinModel, sb_w: f32, mut v: ui.View<VeinMsg>
         w: .Fill, h: .Hug, pad: ui.Insets { left: 4.0, top: 2.0, right: 4.0, bottom: 6.0, specified: true },
     }) { mut v =>
         v.row("w_seg", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: seg_wrap_st }) { mut v =>
-            v.button_box("w_by_pri", "Priority", .Fill, .Hug, if !m.watch_by_session { seg_on_st } else { seg_off_st }, VeinMsg.ToggleWatchGrouping)
-            v.button_box("w_by_ses", "Session", .Fill, .Hug, if m.watch_by_session { seg_on_st } else { seg_off_st }, VeinMsg.ToggleWatchGrouping)
+            v.button_box("w_by_pri", "Priority", .Fill, .Hug, if !m.watch_by_session { seg_on_st } else { seg_off_st }, VeinMsg.SetWatchGrouping(false))
+            v.button_box("w_by_ses", "Session", .Fill, .Hug, if m.watch_by_session { seg_on_st } else { seg_off_st }, VeinMsg.SetWatchGrouping(true))
         }
     }
 
@@ -3930,6 +3968,67 @@ priv fn draw_mission_inspector(m: VeinModel, sel_bid: str, ws_w: f32, mut tip: T
     }
 }
 
+/// Shared Mission Control card ordering used by BOTH `draw_mission_topology` and keyboard nav
+/// (`Up`/`Down`/`Enter`) so keyboard selection always matches the visually highlighted card.
+/// Applies `mission_all_sessions` + `mission_filter`, and in `.Topology` hoists the coordinator to slot 0.
+pub fn vein_mission_ordered_meta(m: VeinModel) -> Vec<u64> {
+    let active_sid: str = m.rex.active_session_id() ?? ""
+    let scoped: Vec<u64> = []
+    for i in 0u64..m.rex.block_meta.len() {
+        let bm = m.rex.block_meta[i]
+        if !m.mission_all_sessions && !active_sid.is_empty() && bm.session_id != active_sid {
+            continue
+        }
+        if mission_matches_filter(bm.agent_state, m.mission_filter) {
+            scoped.push(i)
+        }
+    }
+    if scoped.is_empty() || !(m.mission_tab is .Topology) {
+        return scoped
+    }
+    let coord_pos: u64 = 0u64
+    let is_pinned_coord: bool = false
+    if m.mission_pinned_coord is .Some(pbid) {
+        for k in 0u64..scoped.len() {
+            if m.rex.block_meta[scoped[k]].block_id == pbid {
+                coord_pos = k
+                is_pinned_coord = true
+                break
+            }
+        }
+    }
+    if !is_pinned_coord {
+        let first_active_bid: str = match m.rex.active_view {
+            .Some(av) => match m.rex.active_window_idx() {
+                .Some(wi) => if !av.windows[wi].slots.is_empty() {
+                    av.windows[wi].slots[0u64].block_id.clone()
+                } else if !av.windows[wi].blocks.is_empty() {
+                    av.windows[wi].blocks[0u64].block_id.clone()
+                } else {
+                    ""
+                },
+                .None => "",
+            },
+            .None => "",
+        }
+        if !first_active_bid.is_empty() {
+            for k in 0u64..scoped.len() {
+                if m.rex.block_meta[scoped[k]].block_id == first_active_bid {
+                    coord_pos = k
+                    break
+                }
+            }
+        }
+    }
+    let ordered: Vec<u64> = [scoped[coord_pos]]
+    for k in 0u64..scoped.len() {
+        if k != coord_pos {
+            ordered.push(scoped[k])
+        }
+    }
+    ordered
+}
+
 priv fn draw_mission_topology(m: VeinModel, meta_indices: [u64], ws_w: f32, _ws_h: f32, mut tip: TooltipSlot, mut v: ui.View<VeinMsg>) {
     let t: VeinThemeConfig = m.theme
     let sec_lbl_st: ui.StyleId = v.style(ui.Style {
@@ -4786,7 +4885,7 @@ priv fn draw_logs_view(m: VeinModel, ws_w: f32, mut tip: TooltipSlot, mut v: ui.
                         let q_st: ui.StyleId = v.style(ui.Style {
                             color: .Some(col(t.text_rgb)), font: ui.Font.sized(10.5, ui.FACE_MONO), text_trim: .Cap,
                         })
-                        v.text("lg_sq", truncate_str(m.log_query, 18u64), q_st)
+                        v.text("lg_sq", format_input_tail(m.log_query, 18u64), q_st)
                     }
                     if m.log_search_focused {
                         let caret_st: ui.StyleId = v.style(ui.Style { bg: .Some(col(t.accent_rgb)), radius: 1.0 })
@@ -4914,7 +5013,7 @@ priv fn draw_logs_view(m: VeinModel, ws_w: f32, mut tip: TooltipSlot, mut v: ui.
                             }
                         }
                         if !e.block_id.is_empty() {
-                            v.on_click(VeinMsg.JumpToLogEntry(li))
+                            v.on_click(VeinMsg.JumpToLogEntry(e.seq))
                         }
                     }
                 }
@@ -5063,7 +5162,7 @@ priv fn draw_session_switcher(m: VeinModel, mut v: ui.View<VeinMsg>) {
                         let q_st: ui.StyleId = v.style(ui.Style {
                             color: .Some(col(t.text_rgb)), font: ui.Font.sized(12.5, ui.FACE_MEDIUM), text_trim: .Cap,
                         })
-                        v.text("sw_q", truncate_str(m.switcher_query, 28u64), q_st)
+                        v.text("sw_q", format_input_tail(m.switcher_query, 28u64), q_st)
                     }
                     let caret_st: ui.StyleId = v.style(ui.Style { bg: .Some(col(t.accent_rgb)), radius: 1.0 })
                     v.rect("sw_caret", ui.Box { w: .Fixed { pt: 1.5 }, h: .Fixed { pt: 14.0 }, style: caret_st })
@@ -5254,7 +5353,7 @@ priv fn draw_command_palette(m: VeinModel, mut v: ui.View<VeinMsg>) {
                             let q_st: ui.StyleId = v.style(ui.Style {
                                 color: .Some(col(t.text_rgb)), font: ui.Font.sized(13.5, ui.FACE_MEDIUM), text_trim: .Cap,
                             })
-                            v.text("pal_q", truncate_str(m.palette_query, 44u64), q_st)
+                            v.text("pal_q", format_input_tail(m.palette_query, 44u64), q_st)
                         }
                         let caret_st: ui.StyleId = v.style(ui.Style { bg: .Some(col(t.accent_rgb)), radius: 1.0 })
                         v.rect("pal_caret", ui.Box { w: .Fixed { pt: 1.5 }, h: .Fixed { pt: 15.0 }, style: caret_st })
@@ -5428,7 +5527,7 @@ priv fn draw_client_prompt_overlay(m: VeinModel, prompt: RexClientPrompt, mut v:
                         let q_st: ui.StyleId = v.style(ui.Style {
                             color: .Some(col(t.text_rgb)), font: ui.Font.sized(13.0, ui.FACE_MEDIUM), text_trim: .Cap,
                         })
-                        v.text("cp_q", truncate_str(m.client_prompt_query, 44u64), q_st)
+                        v.text("cp_q", format_input_tail(m.client_prompt_query, 44u64), q_st)
                     }
                     let caret_st: ui.StyleId = v.style(ui.Style { bg: .Some(col(t.accent_rgb)), radius: 1.0 })
                     v.rect("cp_caret", ui.Box { w: .Fixed { pt: 1.5 }, h: .Fixed { pt: 15.0 }, style: caret_st })
@@ -5571,7 +5670,7 @@ priv fn draw_prompt_modal(m: VeinModel, mut v: ui.View<VeinMsg>) {
                         let val_st: ui.StyleId = v.style(ui.Style {
                             color: .Some(col(t.text_rgb)), font: ui.Font.sized(13.0, ui.FACE_MEDIUM), text_trim: .Cap,
                         })
-                        v.text("prm_val", truncate_str(m.prompt_text, 44u64), val_st)
+                        v.text("prm_val", format_input_tail(m.prompt_text, 44u64), val_st)
                     }
                     let caret_st: ui.StyleId = v.style(ui.Style { bg: .Some(col(t.accent_rgb)), radius: 1.0 })
                     v.rect("prm_caret", ui.Box { w: .Fixed { pt: 1.5 }, h: .Fixed { pt: 15.0 }, style: caret_st })
@@ -6000,16 +6099,18 @@ pub fn vein_draw(m: VeinModel, mut v: ui.View<VeinMsg>) {
             }
         }
 
-        if m.rex.active_prompt is .Some(prompt) {
-            draw_client_prompt_overlay(m, prompt, mut v)
+        // Render precedence MUST match `handle_overlay_key_event` & `EV_SCROLL` so an unsolicited
+        // background `rex.active_prompt` never visually occludes an active local overlay.
+        if m.ctx_menu_open {
+            draw_context_menu(m, mut v)
         } else if m.palette_open {
             draw_command_palette(m, mut v)
         } else if m.switcher_open {
             draw_session_switcher(m, mut v)
         } else if !(m.prompt_kind is .None) {
             draw_prompt_modal(m, mut v)
-        } else if m.ctx_menu_open {
-            draw_context_menu(m, mut v)
+        } else if m.rex.active_prompt is .Some(prompt) {
+            draw_client_prompt_overlay(m, prompt, mut v)
         }
 
         if !m.toast_text.is_empty() {
@@ -6020,4 +6121,37 @@ pub fn vein_draw(m: VeinModel, mut v: ui.View<VeinMsg>) {
             draw_tooltip_pill(m, tip, mut v)
         }
     }
+}
+
+test "format_input_tail preserves trailing whitespace and shows UTF-8 typing tail" {
+    assert format_input_tail("staging ", 18u64) == "staging "
+    assert format_input_tail("  a  b  ", 18u64) == "  a  b  "
+    assert format_input_tail("a\tb\nc", 18u64) == "a b c"
+    assert format_input_tail("1234567890", 6u64) == "…67890"
+    assert format_input_tail("hello café world ", 8u64) == "… world "
+}
+
+test "str_fuzzy_match and vein_log_matches_all filter cleanly" {
+    assert str_fuzzy_match("Split Pane Right", "spr")
+    assert str_fuzzy_match("Open Logs", "LOG")
+    assert !str_fuzzy_match("Open Logs", "xyz")
+
+    let e: RexLogEntry = RexLogEntry {
+        seq: 42u64,
+        ts_secs: 1700000000u64,
+        level: 2u8,
+        kind: "status",
+        session_id: "s1",
+        session_label: "work",
+        window_id: "w1",
+        block_id: "b1",
+        app_name: "codex",
+        summary: "Blocked awaiting approval",
+        detail: "needs confirm",
+    }
+    assert vein_log_matches_all(e, "s1", false, .All, "", 0u64)
+    assert !vein_log_matches_all(e, "s2", false, .All, "", 0u64)
+    assert vein_log_matches_all(e, "s2", true, .Attention, "approval", 50u64)
+    assert !vein_log_matches_all(e, "s2", true, .Attention, "approval", 41u64)
+    assert !vein_log_matches_all(e, "s1", false, .Coord, "", 0u64)
 }

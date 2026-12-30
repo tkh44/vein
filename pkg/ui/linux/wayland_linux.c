@@ -47,6 +47,8 @@ typedef struct {
 #if UI_LINUX_HAS_TEXT_INPUT
     UiImeCursor ti_cursor;
     bool ti_has_cursor;
+    bool ti_entered;
+    bool ti_enabled;
 #endif
     bool axis_has_x;
     bool axis_has_y;
@@ -1047,7 +1049,7 @@ static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, w
         return;
     }
     uint32_t mods = xkb_mods(s->xkb_st) | (s->axis_fine ? UI_WHEEL_PRECISE : 0u);
-    double delta = -wl_fixed_to_double(v) * (s->axis_fine ? 1.0 : (40.0 / 15.0));
+    double delta = -wl_fixed_to_double(v) * (s->axis_fine ? (1.0 / (double)ui_scale_of(s)) : (40.0 / 15.0));
     HostEvent ev = { .kind = EV_SCROLL, .mods = mods, .t_ns = mono_ns() };
     if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) ev.b = clamp_fp16(delta);
     else ev.a = clamp_fp16(delta);
@@ -1064,8 +1066,9 @@ static void ptr_frame(void *d, struct wl_pointer *p) {
             double dx = 0.0, dy = 0.0;
             if (s->axis_fine) {
                 mods |= UI_WHEEL_PRECISE;
-                if (reg->axis_has_x) dx = -reg->axis_x;
-                if (reg->axis_has_y) dy = -reg->axis_y;
+                double us = (double)ui_scale_of(s);
+                if (reg->axis_has_x) dx = -reg->axis_x / us;
+                if (reg->axis_has_y) dy = -reg->axis_y / us;
                 if (reg->axis_stopped) mods |= (UI_WHEEL_PHASE_ENDED << UI_WHEEL_PHASE_SHIFT);
             } else {
                 if (reg->axis_has_disc_x) dx = -(double)reg->axis_disc_x * 40.0;
@@ -1298,13 +1301,21 @@ static void ti_enter(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *s
     LinuxShell *s = d;
     if (!s || !ti || (surf && s->wl_surf && surf != s->wl_surf)) return;
     WaylandRegistry *reg = wayland_registry(s);
-    if (reg && reg->ti_has_cursor && reg->ti_cursor.active != 0u) {
+    if (!reg) return;
+    reg->ti_entered = true;
+    if (reg->ti_has_cursor && reg->ti_cursor.active != 0u) {
         (void)wayland_sync_ime_cursor(s, reg->ti_cursor);
     }
 }
 static void ti_leave(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *surf) {
-    (void)ti; (void)surf;
+    (void)ti;
     LinuxShell *s = d;
+    if (!s || (surf && s->wl_surf && surf != s->wl_surf)) return;
+    WaylandRegistry *reg = wayland_registry(s);
+    if (reg) {
+        reg->ti_entered = false;
+        reg->ti_enabled = false;
+    }
     pthread_mutex_lock(&s->mu);
     ui_linux_ti_clear_pending_locked(s);
     bool had = s->ime_preedit.len > 0u;
@@ -2020,30 +2031,42 @@ UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMe
 
 #if UI_LINUX_HAS_TEXT_INPUT
 UI_LINUX_INTERNAL uint64_t wayland_sync_ime_cursor(LinuxShell *s, UiImeCursor next) {
+    if (!s) return 0u;
     WaylandRegistry *reg = wayland_registry(s);
     if (reg) {
         reg->ti_cursor = next;
         reg->ti_has_cursor = true;
     }
-    if (!s->ti) return 0u;
+    if (!s->ti || !reg) return 0u;
+    bool dirty = false;
     if (next.active != 0u) {
-        float ui_sc = ui_scale_of(s);
-        zwp_text_input_v3_enable(s->ti);
-        float cx = isfinite(next.x) ? fminf(fmaxf(next.x * ui_sc, -1000000.0f), 1000000.0f) : 0.0f;
-        float cy = isfinite(next.y) ? fminf(fmaxf(next.y * ui_sc, -1000000.0f), 1000000.0f) : 0.0f;
-        float cw_in = (isfinite(next.w) && next.w > 0.0f) ? next.w : 1.0f;
-        float ch_in = (isfinite(next.h) && next.h > 0.0f) ? next.h : 16.0f;
-        float cw = fminf(fmaxf(cw_in * ui_sc, 1.0f), 1000000.0f);
-        float ch = fminf(fmaxf(ch_in * ui_sc, 1.0f), 1000000.0f);
-        zwp_text_input_v3_set_cursor_rectangle(
-            s->ti,
-            (int32_t)lroundf(cx), (int32_t)lroundf(cy), (int32_t)lroundf(cw), (int32_t)lroundf(ch)
-        );
-    } else {
+        if (reg->ti_entered) {
+            if (!reg->ti_enabled) {
+                zwp_text_input_v3_enable(s->ti);
+                reg->ti_enabled = true;
+            }
+            float ui_sc = ui_scale_of(s);
+            float cx = isfinite(next.x) ? fminf(fmaxf(next.x * ui_sc, -1000000.0f), 1000000.0f) : 0.0f;
+            float cy = isfinite(next.y) ? fminf(fmaxf(next.y * ui_sc, -1000000.0f), 1000000.0f) : 0.0f;
+            float cw_in = (isfinite(next.w) && next.w > 0.0f) ? next.w : 1.0f;
+            float ch_in = (isfinite(next.h) && next.h > 0.0f) ? next.h : 16.0f;
+            float cw = fminf(fmaxf(cw_in * ui_sc, 1.0f), 1000000.0f);
+            float ch = fminf(fmaxf(ch_in * ui_sc, 1.0f), 1000000.0f);
+            zwp_text_input_v3_set_cursor_rectangle(
+                s->ti,
+                (int32_t)lroundf(cx), (int32_t)lroundf(cy), (int32_t)lroundf(cw), (int32_t)lroundf(ch)
+            );
+            dirty = true;
+        }
+    } else if (reg->ti_enabled) {
         zwp_text_input_v3_disable(s->ti);
+        reg->ti_enabled = false;
+        dirty = true;
     }
-    zwp_text_input_v3_commit(s->ti);
-    if (s->wl_dpy) wl_display_flush(s->wl_dpy);
+    if (dirty) {
+        zwp_text_input_v3_commit(s->ti);
+        if (s->wl_dpy) wl_display_flush(s->wl_dpy);
+    }
     return 1u;
 }
 #endif

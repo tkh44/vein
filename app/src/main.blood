@@ -180,35 +180,11 @@ priv struct RuntimeState {
     last_ghost_tick_ns: u64,
     watched_fds: Vec<WatchedFd>,
     watch_fd_degraded: bool,
+    consumed_shortcut_keys: Vec<i32>,
+    overlay_scroll_acc: f32,
     trace: EventTraceRing,
     running: bool,
     exit_code: u8,
-}
-
-priv fn read_local_hostname_main() -> str needs { std.os.Libc, std.sys.Env } {
-    if std.os.target_os() == 0u8 {
-        let fd: i32 = std.os.Libc.open("/proc/sys/kernel/hostname", 0i32, 0u32) catch {
-            _ => std.os.Libc.open("/etc/hostname", 0i32, 0u32) catch { _ => -1i32 },
-        }
-        if fd >= 0i32 {
-            let buf: [u8; 256] = [0u8; 256]
-            let n: i64 = std.os.Libc.read(fd, mut buf) catch { _ => 0i64 }
-            std.os.close_quiet(std.os.from_raw(fd))
-            if n > 0i64 {
-                let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n.to_u64())
-                out.push_bytes(buf[0u64..n.to_u64()])
-                let h: str = std.text.trim(out.to_str() catch { _ => "" })
-                if !h.is_empty() {
-                    return h
-                }
-            }
-        }
-    }
-    let env_h: str = std.text.trim(std.sys.Env.var("HOSTNAME") ?? "")
-    if !env_h.is_empty() {
-        return env_h
-    }
-    std.text.trim(std.sys.Env.var("COMPUTERNAME") ?? "")
 }
 
 priv fn dismiss_tooltip(mut m: VeinModel, mut rt: RuntimeState) {
@@ -232,8 +208,15 @@ priv fn sync_tooltip_visibility(mut m: VeinModel, rt: RuntimeState, scene: ui.Sc
     }
     if (rt.tip_phase is .Visible) && !rt.tip_id.is_none() {
         let anc: Option<ui.Rect> = scene.rect_of(rt.tip_id)
-        if anc is .Some(_) {
-            if m.tooltip_target_id != rt.tip_id || (m.tooltip_anchor is .None) {
+        if anc is .Some(nr) {
+            let rect_changed: bool = match m.tooltip_anchor {
+                .Some(pr) => std.f32.abs(pr.x - nr.x) > 0.5
+                    || std.f32.abs(pr.y - nr.y) > 0.5
+                    || std.f32.abs(pr.w - nr.w) > 0.5
+                    || std.f32.abs(pr.h - nr.h) > 0.5,
+                .None => true,
+            }
+            if m.tooltip_target_id != rt.tip_id || rect_changed {
                 m.tooltip_target_id = rt.tip_id
                 m.tooltip_anchor = anc
                 m.rex.view_dirty = true
@@ -287,7 +270,7 @@ priv fn fd_inode_sig(fd: i32) -> (bool, u64, u64) needs { std.os.Libc } {
     let tmp: std.os.Fd = std.os.from_raw(fd)
     defer { let _ = std.os.into_raw(move tmp) }
     let st: std.sys.CStat = tmp.fstat() catch { _ => return (false, 0u64, 0u64) }
-    (true, st.words[0u64].to_u64(), st.words[1u64].to_u64())
+    (true, std.sys.stat_dev(st), std.sys.stat_ino(st))
 }
 
 priv fn sync_watched_fds(
@@ -382,6 +365,7 @@ priv fn close_all_watched_fds(mut rt: RuntimeState) needs { ui.WindowHost } {
 
 priv fn set_active_workspace_mode(mut m: VeinModel, mut rt: RuntimeState, mode: VeinWorkspaceMode) {
     m.workspace_mode = mode
+    dismiss_tooltip(mut m, mut rt)
     if !(mode is .Logs) {
         m.log_search_focused = false
     }
@@ -421,8 +405,13 @@ priv fn load_session_workspace_mode(rt: RuntimeState, sid: str) -> VeinWorkspace
 /// Syncs per-workspace `Term | Mission | Logs` mode whenever the active session changes,
 /// saving the outgoing workspace's mode and restoring the incoming workspace's mode.
 priv fn sync_per_session_workspace_mode(mut m: VeinModel, mut rt: RuntimeState) {
+    if !m.rex.connected {
+        rt.pending_switch_sid = ""
+        return
+    }
     let cur_sid: str = m.rex.active_session_id() ?? ""
     if cur_sid.is_empty() {
+        rt.pending_switch_sid = ""
         return
     }
     if !rt.pending_switch_sid.is_empty() {
@@ -432,8 +421,21 @@ priv fn sync_per_session_workspace_mode(mut m: VeinModel, mut rt: RuntimeState) 
             rt.last_active_session_id = cur_sid
             rt.pending_switch_sid = ""
             m.rex.view_dirty = true
+            return
         }
-        return
+        // Unwedge if the pending target session no longer exists in Rex's session list.
+        let still_exists: bool = false
+        for i in 0u64..m.rex.sessions.len() {
+            if m.rex.sessions[i].session_id == rt.pending_switch_sid {
+                still_exists = true
+                break
+            }
+        }
+        if !still_exists {
+            rt.pending_switch_sid = ""
+        } else {
+            return
+        }
     }
     if rt.last_active_session_id.is_empty() {
         rt.last_active_session_id = cur_sid.clone()
@@ -462,13 +464,18 @@ priv fn prepare_switch_session_mode(
     target_sid: str,
     target_mode: VeinWorkspaceMode,
 ) {
+    dismiss_tooltip(mut m, mut rt)
     let cur_sid: str = m.rex.active_session_id() ?? ""
     if !target_sid.is_empty() && !cur_sid.is_empty() && target_sid != cur_sid {
         if rt.pending_switch_sid.is_empty() {
             save_session_workspace_mode(mut rt, cur_sid, m.workspace_mode)
         }
         save_session_workspace_mode(mut rt, target_sid, target_mode)
-        rt.pending_switch_sid = target_sid.clone()
+        if m.rex.connected {
+            rt.pending_switch_sid = target_sid.clone()
+        } else {
+            rt.pending_switch_sid = ""
+        }
         m.mission_selected_block = .None
     } else if !target_sid.is_empty() {
         save_session_workspace_mode(mut rt, target_sid, target_mode)
@@ -743,11 +750,40 @@ priv fn measure_font_style(mut sh: ui.Window, font_pt: f32, is_headless: bool) -
         }
         .None => ui.terminal.CellMetrics { cell_w, scale_factor, ..defaults },
     }
-    let bold_face: u8 = if sh.font(ui.FACE_USER, "monospace", 3u8) { ui.FACE_USER } else { ui.FACE_MONO }
     let italic_slot: u8 = ui.FACE_USER + 1u8
-    let italic_face: u8 = if sh.font(italic_slot, "DejaVuSansMono-Oblique", 0u8) { italic_slot } else { ui.FACE_MONO }
     let bi_slot: u8 = ui.FACE_USER + 2u8
-    let bold_italic_face: u8 = if sh.font(bi_slot, "DejaVuSansMono-BoldOblique", 0u8) { bi_slot } else { ui.FACE_MONO }
+    let (bold_face, italic_face, bold_italic_face) = match std.os.target() {
+        .MacOs => {
+            let bf: u8 = if sh.font(ui.FACE_USER, "Menlo", 3u8) { ui.FACE_USER } else { ui.FACE_MONO }
+            let itf: u8 = if sh.font(italic_slot, "Menlo-Italic", 0u8) { italic_slot } else { ui.FACE_MONO }
+            let bif: u8 = if sh.font(bi_slot, "Menlo-BoldItalic", 0u8) { bi_slot } else { bf }
+            (bf, itf, bif)
+        }
+        .Windows => {
+            let bf: u8 = if sh.font(ui.FACE_USER, "Cascadia Mono", 3u8) || sh.font(ui.FACE_USER, "Consolas", 3u8) {
+                ui.FACE_USER
+            } else {
+                ui.FACE_MONO
+            }
+            let itf: u8 = if sh.font(italic_slot, "Cascadia Mono Italic", 0u8) || sh.font(italic_slot, "Consolas Italic", 0u8) {
+                italic_slot
+            } else {
+                ui.FACE_MONO
+            }
+            let bif: u8 = if sh.font(bi_slot, "Cascadia Mono Bold Italic", 0u8) || sh.font(bi_slot, "Consolas Bold Italic", 0u8) {
+                bi_slot
+            } else {
+                bf
+            }
+            (bf, itf, bif)
+        }
+        _ => {
+            let bf: u8 = if sh.font(ui.FACE_USER, "monospace", 3u8) { ui.FACE_USER } else { ui.FACE_MONO }
+            let itf: u8 = if sh.font(italic_slot, "DejaVuSansMono-Oblique", 0u8) { italic_slot } else { ui.FACE_MONO }
+            let bif: u8 = if sh.font(bi_slot, "DejaVuSansMono-BoldOblique", 0u8) { bi_slot } else { bf }
+            (bf, itf, bif)
+        }
+    }
     TermFontStyle {
         metrics,
         font_size_pt: fpt,
@@ -885,17 +921,49 @@ priv fn append_single_line_text(dst: str, add: str, max_bytes: u64) -> str {
     }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(dst.len() + raw.len())
     out.push_str(dst)
-    for i in 0u64..raw.len() {
-        if out.len() >= max_bytes {
-            break
-        }
+    let prev_ws: bool = dst.len() > 0u64 && dst.byte(dst.len() - 1u64) == ' '
+    let i: u64 = 0u64
+    while i < raw.len() {
         let b: u8 = raw[i]
         if b == '\n' || b == '\r' || b == '\t' {
+            if !prev_ws && out.len() + 1u64 <= max_bytes {
+                out.push_byte(' ')
+                prev_ws = true
+            }
+            i += 1u64
             continue
         }
-        if b >= 0x20u8 || b >= 0x80u8 {
-            out.push_byte(b)
+        if b < 0x80u8 {
+            if b >= 0x20u8 && b != 0x7Fu8 {
+                if out.len() + 1u64 > max_bytes {
+                    break
+                }
+                out.push_byte(b)
+                prev_ws = b == ' '
+            }
+            i += 1u64
+            continue
         }
+        let step: u64 = if (b & 0xE0u8) == 0xC0u8 {
+            2u64
+        } else if (b & 0xF0u8) == 0xE0u8 {
+            3u64
+        } else if (b & 0xF8u8) == 0xF0u8 {
+            4u64
+        } else {
+            1u64
+        }
+        if i + step > raw.len() {
+            break
+        }
+        if out.len() + step > max_bytes {
+            break
+        }
+        for k in 0u64..step {
+            out.push_byte(raw[i + k])
+        }
+        prev_ws = false
+        i += step
     }
     out.to_str() catch { _ => dst.clone() }
 }
@@ -1050,20 +1118,22 @@ priv fn is_binary_executable_fd(fd: i32) -> bool needs { std.os.Libc } {
 }
 
 priv fn is_binary_executable_path(path: str) -> bool needs { std.os.Libc } {
-    let rfd: i32 = std.os.Libc.open(path, 0i32, 0u32) catch { _ => return true }
+    let flags: i32 = std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    let rfd: i32 = std.os.Libc.open(path, flags, 0u32) catch { _ => return true }
     let is_bin: bool = is_binary_executable_fd(rfd)
     std.os.close_quiet(std.os.from_raw(rfd))
     is_bin
 }
 
 /// Validates a local file path before launching an external opener:
-/// - Always blocks control chars and `.desktop`/launcher extensions.
+/// - Always blocks control chars and `.desktop`/launcher extensions (including resolved symlink targets!).
 /// - When `require_regular` is true (untrusted IPC `client.url.open`), strictly requires a
 ///   non-symlink, non-executable regular file (`S_ISREG` & `(mode & 0111) == 0`).
 /// - When `require_regular` is false (explicit user Ctrl+Click), allows directories, regular files
 ///   (including `+x` text scripts like `build.sh` that open in the text editor), and symlinks to
-///   them, while still blocking `.desktop`/launcher files and compiled ELF/Mach-O/PE binaries.
-priv fn is_safe_file_to_open(path: str, require_regular: bool) -> bool needs { std.os.Libc } {
+///   them (opened with `O_NONBLOCK | O_CLOEXEC` so a symlink to a FIFO never freezes the UI),
+///   while still blocking `.desktop`/launcher files and compiled ELF/Mach-O/PE binaries.
+priv fn is_safe_file_to_open(path: str, require_regular: bool) -> bool needs { std.os.Libc, std.sys.Fs } {
     if path.is_empty() || path.len() > 8192u64 || has_control_or_nul(path) || is_dangerous_open_ext(path) {
         return false
     }
@@ -1089,8 +1159,14 @@ priv fn is_safe_file_to_open(path: str, require_regular: bool) -> bool needs { s
         return true
     }
     if ftype == 0o120000u16 {
-        // Resolve symlink target via open+fstat (no extra TOCTOU) and enforce safe file/dir.
-        let rfd: i32 = std.os.Libc.open(path, 0i32, 0u32) catch { _ => return false }
+        // Check symlink target extension too so `notes.txt -> evil.desktop` cannot bypass the filter.
+        let link_target: str = std.sys.Fs.read_link(path) catch { _ => "" }
+        if !link_target.is_empty() && is_dangerous_open_ext(link_target) {
+            return false
+        }
+        // Open with O_NONBLOCK | O_CLOEXEC so a symlink to a FIFO/named pipe never blocks the UI thread.
+        let flags: i32 = std.os.O_NONBLOCK | std.os.O_CLOEXEC
+        let rfd: i32 = std.os.Libc.open(path, flags, 0u32) catch { _ => return false }
         let f: std.os.Fd = std.os.from_raw(rfd)
         let tst_res: Result<std.sys.CStat, std.os.Errno> = try f.fstat()
         let ok: bool = match tst_res {
@@ -1137,28 +1213,9 @@ priv fn parse_leading_u64(raw: [u8], mut idx: u64) -> Option<u64> {
     }
 }
 
-/// Parses optional `#L123`, `#L123-L145`, `#L123C5`, `#L123:5`, `#123`, or `?query` suffixes
-/// from a decoded `file://` local path (unless the literal path already exists on disk).
-priv fn parse_file_uri_path_and_loc(raw_path: str) -> (str, Option<u64>, Option<u64>) needs { std.os.Libc } {
-    if raw_path.is_empty() {
-        return ("", .None, .None)
-    }
-    // Preserve literal paths containing `#` or `?` if they actually exist on disk.
-    if (try std.os.lstat(raw_path)) is .Ok(_) {
-        return (raw_path.clone(), .None, .None)
-    }
-    let before_hash: str = raw_path.clone()
-    let frag: str = ""
-    if (try std.text.split_once(raw_path, "#")) is .Ok(parts) {
-        before_hash = parts.before
-        frag = parts.after
-    }
-    let clean_path: str = match try std.text.split_once(before_hash, "?") {
-        .Ok(qparts) => qparts.before,
-        .Err(_) => before_hash,
-    }
+priv fn parse_line_col_fragment(frag: str) -> (Option<u64>, Option<u64>) {
     if frag.is_empty() {
-        return (clean_path, .None, .None)
+        return (.None, .None)
     }
     let raw: Vec<u8> = std.bytes.of_str(frag)
     let i: u64 = 0u64
@@ -1172,11 +1229,51 @@ priv fn parse_file_uri_path_and_loc(raw_path: str) -> (str, Option<u64>, Option<
     } else {
         .None
     }
-    (clean_path, line_opt, col_opt)
+    (line_opt, col_opt)
+}
+
+/// Splits raw `#fragment` and `?query` from a `file://` URI BEFORE percent-decoding so filenames
+/// with `%23` (`#`) or `%3F` (`?`) plus `#L10` aren't truncated prematurely.
+priv fn split_raw_file_uri_fragment(raw_uri: str) -> (str, Option<u64>, Option<u64>) {
+    let before_hash: str = raw_uri.clone()
+    let frag: str = ""
+    if (try std.text.split_once(raw_uri, "#")) is .Ok(parts) {
+        before_hash = parts.before
+        frag = parts.after
+    }
+    let base_uri: str = match try std.text.split_once(before_hash, "?") {
+        .Ok(qparts) => qparts.before,
+        .Err(_) => before_hash,
+    }
+    let (line_opt, col_opt) = parse_line_col_fragment(frag)
+    (base_uri, line_opt, col_opt)
+}
+
+/// Parses optional `#L123`, `#L123-L145`, `#L123C5`, `#L123:5`, `#123`, or `?query` suffixes
+/// from a decoded `file://` local path (unless the literal path already exists on disk).
+priv fn parse_file_uri_path_and_loc(raw_path: str) -> (str, Option<u64>, Option<u64>) needs { std.os.Libc } {
+    if raw_path.is_empty() {
+        return ("", .None, .None)
+    }
+    if (try std.os.lstat(raw_path)) is .Ok(_) {
+        return (raw_path.clone(), .None, .None)
+    }
+    split_raw_file_uri_fragment(raw_path)
+}
+
+priv fn is_windows_drive_path(path: str) -> bool {
+    if path.len() < 3u64 {
+        return false
+    }
+    let b0: u8 = path.byte(0u64)
+    let is_alpha: bool = (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z')
+    let b1: u8 = path.byte(1u64)
+    let b2: u8 = path.byte(2u64)
+    is_alpha && b1 == ':' && (b2 == '\\' || b2 == '/')
 }
 
 priv fn ensure_safe_path_prefix(path: str) -> str {
-    if std.text.starts_with(path, "/") || std.text.starts_with(path, "./") {
+    if (std.os.target() is .Windows) || is_windows_drive_path(path) || std.text.starts_with(path, "/") || std.text.starts_with(path, "./") {
         path.clone()
     } else {
         "./${path}"
@@ -1193,7 +1290,7 @@ priv fn is_allowed_open_url(u: str) -> bool {
         || std.text.starts_with(low, "mailto:")
 }
 
-priv fn resolve_file_target(raw_path: str, cwd: str, home_dir: str) -> str {
+priv fn resolve_file_target(raw_path: str, cwd: str, home_dir: str, local_hostname: str) -> str {
     let p: str = std.text.trim(raw_path)
     if p.is_empty() {
         return ""
@@ -1203,29 +1300,29 @@ priv fn resolve_file_target(raw_path: str, cwd: str, home_dir: str) -> str {
     }
     if std.text.starts_with(p, "~/") && !home_dir.is_empty() {
         let tail: str = std.text.strip_prefix(p, "~/") catch { _ => "" }
-        if std.text.ends_with(home_dir, "/") {
+        if std.text.ends_with(home_dir, "/") || std.text.ends_with(home_dir, "\\") {
             return "${home_dir}${tail}"
         }
         return "${home_dir}/${tail}"
     }
-    if std.text.starts_with(p, "/") {
+    if std.text.starts_with(p, "/") || is_windows_drive_path(p) {
         return p
     }
     if !cwd.is_empty() {
-        let clean_cwd: str = normalize_pwd(cwd)
+        let clean_cwd: str = normalize_pwd_for_host(cwd, local_hostname)
         if !clean_cwd.is_empty() {
             let trimmed_rel: str = if std.text.starts_with(p, "./") {
                 std.text.strip_prefix(p, "./") catch { _ => p.clone() }
             } else {
                 p.clone()
             }
-            if std.text.ends_with(clean_cwd, "/") {
+            if std.text.ends_with(clean_cwd, "/") || std.text.ends_with(clean_cwd, "\\") {
                 return "${clean_cwd}${trimmed_rel}"
             }
             return "${clean_cwd}/${trimmed_rel}"
         }
     }
-    if std.text.starts_with(p, "-") {
+    if std.text.starts_with(p, "-") && !(std.os.target() is .Windows) {
         return "./${p}"
     }
     p
@@ -1338,7 +1435,7 @@ priv fn open_link_target(
     local_hostname: str,
     strict_regular_file: bool,
     mut trace: EventTraceRing,
-) -> bool needs { ui.desktop.Host, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+) -> bool needs { ui.desktop.Host, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     // Enforce URL allowlist, mailto sanitization, local file:// host check, and .desktop/exec
     // file validation UNCONDITIONALLY before any platform branch (Linux, macOS, Windows).
     match target {
@@ -1346,19 +1443,20 @@ priv fn open_link_target(
             let trimmed: str = std.text.trim(u)
             let low: str = std.text.ascii_lower_str(trimmed)
             if std.text.starts_with(low, "file://") {
-                let .Some(raw_local_path) = ui.terminal.strip_file_uri_cwd_for_host(trimmed, local_hostname) else {
+                // Split #fragment / ?query BEFORE percent-decoding so `%23` (`#`) in filenames stays intact.
+                let (raw_base_uri, line, col) = split_raw_file_uri_fragment(trimmed)
+                let .Some(local_path) = ui.terminal.strip_file_uri_cwd_for_host(raw_base_uri, local_hostname) else {
                     trace.record_raw(0u32, 0u32, 0i32, 0i32, "open_link", "err rejected file url")
                     write_stderr("vein: rejected non-local file:// URL\n")
                     return false
                 }
-                let (local_path, line, col) = parse_file_uri_path_and_loc(raw_local_path)
                 if local_path.is_empty() || !is_safe_file_to_open(local_path, strict_regular_file) {
                     trace.record_raw(0u32, 0u32, 0i32, 0i32, "open_link", "err blocked unsafe file url")
                     write_stderr("vein: blocked unsafe file:// target\n")
                     return false
                 }
                 let safe_path: str = ensure_safe_path_prefix(local_path)
-                if std.os.target_os() != 0u8 {
+                if !(std.os.target() is .Linux) {
                     return (try ui.desktop.reveal_file(safe_path)) is .Ok(_)
                 }
                 if line is .Some(ln) {
@@ -1374,20 +1472,20 @@ priv fn open_link_target(
                 return false
             }
             let safe_url: str = sanitize_mailto_url(trimmed)
-            if std.os.target_os() != 0u8 {
+            if !(std.os.target() is .Linux) {
                 return (try ui.desktop.open_url(safe_url)) is .Ok(_)
             }
             spawn_xdg_open_detached(safe_url, mut trace)
         }
         .File { path, line, col } => {
-            let resolved: str = resolve_file_target(path, cwd, home_dir)
+            let resolved: str = resolve_file_target(path, cwd, home_dir, local_hostname)
             if resolved.is_empty() || !is_safe_file_to_open(resolved, strict_regular_file) {
                 trace.record_raw(0u32, 0u32, 0i32, 0i32, "open_link", "err blocked unsafe file path")
                 write_stderr("vein: blocked unsafe file target\n")
                 return false
             }
             let safe_path: str = ensure_safe_path_prefix(resolved)
-            if std.os.target_os() != 0u8 {
+            if !(std.os.target() is .Linux) {
                 return (try ui.desktop.reveal_file(safe_path)) is .Ok(_)
             }
             if line is .Some(ln) {
@@ -1699,7 +1797,8 @@ priv fn vein_clipboard_write(mut sh: ui.Window, is_focused: bool, text: str) -> 
     if is_focused && sh.clipboard_write(text) {
         return true
     }
-    if std.os.target_os() != 0u8 {
+    let is_wayland: bool = (std.os.target() is .Linux) && !(std.sys.Env.var("WAYLAND_DISPLAY") ?? "").is_empty()
+    if !is_wayland {
         return sh.clipboard_write(text)
     }
     let rdir: str = vein_runtime_dir()
@@ -1741,9 +1840,10 @@ priv fn vein_clipboard_write(mut sh: ui.Window, is_focused: bool, text: str) -> 
 /// - When `primary` (middle-click): reads `wl-paste --primary --no-newline` with a strict `200ms`
 ///   timeout, falling back cleanly to native `sh.clipboard_read()`.
 priv fn vein_clipboard_read(sh: ui.Window, is_focused: bool, primary: bool) -> Option<str>
-    needs { ui.WindowHost, std.sys.Process }
+    needs { ui.WindowHost, std.sys.Env, std.sys.Process }
 {
-    if primary && std.os.target_os() == 0u8 {
+    let is_wayland: bool = (std.os.target() is .Linux) && !(std.sys.Env.var("WAYLAND_DISPLAY") ?? "").is_empty()
+    if primary && is_wayland {
         let pcmd: std.sys.Command = std.sys.Command {
             program: "wl-paste",
             args: ["--primary", "--no-newline"],
@@ -1761,7 +1861,7 @@ priv fn vein_clipboard_read(sh: ui.Window, is_focused: bool, primary: bool) -> O
     if sh.clipboard_read() is .Some(clip) && !clip.is_empty() {
         return .Some(clip)
     }
-    if !is_focused && std.os.target_os() == 0u8 {
+    if !is_focused && is_wayland {
         let ccmd: std.sys.Command = std.sys.Command {
             program: "wl-paste",
             args: ["--no-newline"],
@@ -2589,20 +2689,33 @@ priv fn sync_ime_cursor(m: VeinModel, mut rt: RuntimeState, mut sh: ui.Window)
             if cards[ci].block_id == focused_bid {
                 if m.rex.find_pane_idx(focused_bid) is .Some(pi) {
                     let trect: RexRect = vein_pane_term_rect(m, cards[ci])
-                    let cur: vt.Cursor = m.rex.panes[pi].pane.term.cursor()
-                    let cw: f32 = m.rex.panes[pi].pane.metrics.cell_w
-                    let ch: f32 = m.rex.panes[pi].pane.metrics.cell_h
-                    let cx: f32 = trect.x + cur.col.to_f32() * cw
-                    let cy: f32 = trect.y + cur.row.to_f32() * ch
-                    res = ui.ImeCursor {
-                        x: cx,
-                        y: cy,
-                        w: cw,
-                        h: ch,
-                        sel_start: 0u32,
-                        sel_end: 0u32,
-                        active: 1u32,
-                        pad: 0u32,
+                    let pm: ui.terminal.CellMetrics = m.rex.panes[pi].pane.metrics
+                    if m.rex.panes[pi].pane.overlay is ui.terminal.Overlay.Find(_) {
+                        let fx: f32 = if trect.w > 220.0 { trect.x + trect.w - 200.0 } else { trect.x + 12.0 }
+                        res = ui.ImeCursor {
+                            x: fx,
+                            y: trect.y + 12.0,
+                            w: 2.0,
+                            h: 18.0,
+                            sel_start: 0u32,
+                            sel_end: 0u32,
+                            active: 1u32,
+                            pad: 0u32,
+                        }
+                    } else {
+                        let cur: vt.Cursor = m.rex.panes[pi].pane.term.cursor()
+                        let cx: f32 = trect.x + pm.pad_x + cur.col.to_f32() * pm.cell_w
+                        let cy: f32 = trect.y + pm.pad_y + cur.row.to_f32() * pm.cell_h
+                        res = ui.ImeCursor {
+                            x: cx,
+                            y: cy,
+                            w: pm.cell_w,
+                            h: pm.cell_h,
+                            sel_start: 0u32,
+                            sel_end: 0u32,
+                            active: 1u32,
+                            pad: 0u32,
+                        }
                     }
                 }
                 break
@@ -2804,6 +2917,7 @@ priv fn drain_ui_msgs(
                 m.rex.view_dirty = true
             }
             .ToggleWatchMode => {
+                dismiss_tooltip(mut m, mut rt)
                 if !m.show_sidebar {
                     m.show_sidebar = true
                     m.watch_mode = true
@@ -2812,15 +2926,8 @@ priv fn drain_ui_msgs(
                 }
                 m.rex.view_dirty = true
             }
-            .SetWatchMode(enabled) => {
-                m.watch_mode = enabled
-                if enabled {
-                    m.show_sidebar = true
-                }
-                m.rex.view_dirty = true
-            }
-            .ToggleWatchGrouping => {
-                m.watch_by_session = !m.watch_by_session
+            .SetWatchGrouping(by_session) => {
+                m.watch_by_session = by_session
                 m.rex.view_dirty = true
             }
             .SetWorkspaceMode(mode) => {
@@ -2839,18 +2946,22 @@ priv fn drain_ui_msgs(
             }
             .SetMissionTab(tab) => {
                 m.mission_tab = tab
+                m.mission_focus_idx = 0u64
                 set_active_workspace_mode(mut m, mut rt, .Mission)
             }
             .OpenMissionBoard => {
                 m.mission_tab = .Board
+                m.mission_focus_idx = 0u64
                 set_active_workspace_mode(mut m, mut rt, .Mission)
             }
             .ToggleMissionScope => {
                 m.mission_all_sessions = !m.mission_all_sessions
+                m.mission_focus_idx = 0u64
                 m.rex.view_dirty = true
             }
             .SetMissionFilter(flt) => {
                 m.mission_filter = flt
+                m.mission_focus_idx = 0u64
                 m.rex.view_dirty = true
             }
             .PinMissionCoordinator(mi) => {
@@ -3035,23 +3146,29 @@ priv fn drain_ui_msgs(
             }
             .ClearLogs => {
                 m.rex.clear_logs()
+                m.logs_focus_idx = 0u64
+                m.log_frozen_seq = 0u64
+                m.rex.view_dirty = true
             }
-            .JumpToLogEntry(li) => {
-                if li < m.rex.logs.len() {
-                    let sid: str = m.rex.logs[li].session_id.clone()
-                    let wid: str = m.rex.logs[li].window_id.clone()
-                    let bid: str = m.rex.logs[li].block_id.clone()
-                    prepare_jump_to_session_terminals(mut m, mut rt, sid)
-                    if !sid.is_empty() && !wid.is_empty() {
-                        m.rex.select_session_window(sid, wid)
-                    } else if !sid.is_empty() {
-                        m.rex.select_session(sid)
+            .JumpToLogEntry(target_seq) => {
+                for li in 0u64..m.rex.logs.len() {
+                    if m.rex.logs[li].seq == target_seq {
+                        let sid: str = m.rex.logs[li].session_id.clone()
+                        let wid: str = m.rex.logs[li].window_id.clone()
+                        let bid: str = m.rex.logs[li].block_id.clone()
+                        prepare_jump_to_session_terminals(mut m, mut rt, sid)
+                        if !sid.is_empty() && !wid.is_empty() {
+                            m.rex.select_session_window(sid, wid)
+                        } else if !sid.is_empty() {
+                            m.rex.select_session(sid)
+                        }
+                        if !bid.is_empty() {
+                            m.rex.focus_block(bid)
+                            m.rex.clear_block_bell(bid)
+                        }
+                        m.rex.view_dirty = true
+                        break
                     }
-                    if !bid.is_empty() {
-                        m.rex.focus_block(bid)
-                        m.rex.clear_block_bell(bid)
-                    }
-                    m.rex.view_dirty = true
                 }
             }
             .OpenPalette => {
@@ -3109,6 +3226,7 @@ priv fn drain_ui_msgs(
             }
             .SelectSession(si) => {
                 if si < m.rex.sessions.len() {
+                    rt.pending_switch_sid = ""
                     let sid: str = m.rex.sessions[si].session_id.clone()
                     m.rex.select_session(sid)
                     sync_per_session_workspace_mode(mut m, mut rt)
@@ -3129,12 +3247,12 @@ priv fn drain_ui_msgs(
             }
             .DestroySession(si) => {
                 if si < m.rex.sessions.len() {
-                    if m.confirm_destroy_session == .Some(si) {
+                    let sid: str = m.rex.sessions[si].session_id.clone()
+                    if m.confirm_destroy_session == .Some(sid.clone()) {
                         m.confirm_destroy_session = .None
-                        let sid: str = m.rex.sessions[si].session_id.clone()
                         m.rex.destroy_session(sid)
                     } else {
-                        m.confirm_destroy_session = .Some(si)
+                        m.confirm_destroy_session = .Some(sid)
                     }
                     m.rex.view_dirty = true
                 }
@@ -3421,7 +3539,7 @@ priv fn drain_ui_msgs(
                 m.ctx_menu_block_id = ""
                 let cwd: str = if !bid.is_empty() {
                     let pub_cwd: str = match m.rex.find_pane_idx(bid) {
-                        .Some(pi) => m.rex.panes[pi].pane.published_cwd(),
+                        .Some(pi) => normalize_pwd_for_host(m.rex.panes[pi].pane.published_cwd(), rt.local_hostname),
                         .None => "",
                     }
                     if !pub_cwd.is_empty() { pub_cwd } else { m.rex.block_pwd(bid) }
@@ -3522,13 +3640,17 @@ priv fn drain_ui_msgs(
                 let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
                 let wrote: u64 = 0u64
                 if m.log_filter is .Pty {
-                    for pi in 0u64..m.rex.panes.len() {
-                        let p = m.rex.panes[pi]
-                        if !m.logs_all_sessions && !active_sid.is_empty() && p.session_id != active_sid {
+                    let pq: str = std.text.trim(m.log_query)
+                    for mi in 0u64..m.rex.block_meta.len() {
+                        let bm = m.rex.block_meta[mi]
+                        if !m.logs_all_sessions && !active_sid.is_empty() && bm.session_id != active_sid {
                             continue
                         }
-                        let tail: Vec<str> = m.rex.pane_tail_lines(p.block_id, 24u64)
+                        let tail: Vec<str> = m.rex.pane_tail_lines(bm.block_id, 8u64)
                         for ti in 0u64..tail.len() {
+                            if !pq.is_empty() && !str_contains_ci(tail[ti], pq) {
+                                continue
+                            }
                             if wrote > 0u64 { b.push_byte('\n') }
                             wrote += 1u64
                             b.push_str(tail[ti])
@@ -4217,9 +4339,19 @@ priv fn try_handle_shortcut(
     let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods | rt.tracked_mods, rt.platform)
     let is_repeat: bool = (ev.mods & ui.engine.MOD_REPEAT) != 0u32
 
-    // Logs inline search input captures typing while focused.
+    // Logs inline search input captures typing while focused (with Paste/Copy + global nav pass-through).
     if (m.workspace_mode is .Logs) && m.log_search_focused {
-        if ev.kind == ui.engine.EV_KEY {
+        // Allow Alt+1/2/3 workspace mode switch to pass through cleanly (defocusing search).
+        if mods.alt && !mods.ctrl && !mods.shift && !mods.super_key && !is_repeat {
+            let dcp: i32 = if ev.kind == ui.engine.EV_TEXT { ev.b } else if ev.kind == ui.engine.EV_KEY { ev.a } else { 0i32 }
+            if dcp == 49i32 || dcp == 50i32 || dcp == 51i32 {
+                m.log_search_focused = false
+                // Fall through to global Alt+1/2/3 handler below.
+            } else if ev.kind == ui.engine.EV_KEY {
+                return true
+            }
+        }
+        if m.log_search_focused && ev.kind == ui.engine.EV_KEY {
             let code: i32 = ev.a
             if code == ui.engine.HOST_KEY_ESCAPE && !is_repeat {
                 if !m.log_query.is_empty() {
@@ -4246,32 +4378,61 @@ priv fn try_handle_shortcut(
                 m.rex.view_dirty = true
                 return true
             }
+            if code == ui.engine.HOST_KEY_INSERT && mods.shift && !mods.ctrl && !mods.alt && !mods.super_key && !is_repeat {
+                if vein_clipboard_read(sh, m.is_focused, false) is .Some(clip) && !clip.is_empty() {
+                    m.log_query = append_single_line_text(m.log_query, clip, 96u64)
+                    m.logs_focus_idx = 0u64
+                    m.rex.view_dirty = true
+                }
+                return true
+            }
             if code == ui.engine.HOST_KEY_SPACE && !mods.ctrl && !mods.alt && !mods.super_key {
                 m.log_query = append_single_line_text(m.log_query, " ", 96u64)
                 m.logs_focus_idx = 0u64
                 m.rex.view_dirty = true
                 return true
             }
-            if mods.ctrl && !mods.alt && !mods.super_key {
+            if (mods.ctrl || ((rt.platform is .MacOs) && mods.super_key)) && !mods.alt {
                 if ui.terminal.key_from_host(code, mods) is .Some(.Char(cp)) {
                     let lc: u32 = if cp >= 65u32 && cp <= 90u32 { cp + 32u32 } else { cp }
-                    if !mods.shift && lc == 117u32 {
+                    // Let Ctrl+Shift+P (Palette) and Ctrl+K / Cmd+K (Switcher) pass through.
+                    if (mods.shift && lc == 112u32) || (!mods.shift && lc == 107u32) {
+                        m.log_search_focused = false
+                        // Fall through to global shortcut handler below.
+                    } else if lc == 118u32 && !is_repeat { // Ctrl+V / Ctrl+Shift+V / Cmd+V paste
+                        if vein_clipboard_read(sh, m.is_focused, false) is .Some(clip) && !clip.is_empty() {
+                            m.log_query = append_single_line_text(m.log_query, clip, 96u64)
+                            m.logs_focus_idx = 0u64
+                            m.rex.view_dirty = true
+                        }
+                        return true
+                    } else if lc == 99u32 && !is_repeat { // Ctrl+C / Cmd+C copy query
+                        if !m.log_query.is_empty() && vein_clipboard_write(mut sh, m.is_focused, m.log_query) {
+                            show_copy_toast(mut m, mut rt, m.log_query, now_ns)
+                        }
+                        return true
+                    } else if !mods.shift && lc == 117u32 {
                         m.log_query = ""
                         m.logs_focus_idx = 0u64
                         m.rex.view_dirty = true
                         return true
-                    }
-                    if !mods.shift && lc == 119u32 {
+                    } else if !mods.shift && lc == 119u32 {
                         m.log_query = pop_last_word(m.log_query)
                         m.logs_focus_idx = 0u64
                         m.rex.view_dirty = true
                         return true
+                    } else {
+                        return true
                     }
+                } else {
+                    return true
                 }
             }
-            return true
+            if m.log_search_focused {
+                return true
+            }
         }
-        if ev.kind == ui.engine.EV_TEXT {
+        if m.log_search_focused && ev.kind == ui.engine.EV_TEXT {
             if ev.b >= 32i32 && ev.b != 127i32 && ev.b <= 0x10FFFFi32
                 && !(ev.b >= 0xD800i32 && ev.b <= 0xDFFFi32)
                 && !(ev.b >= 0xF700i32 && ev.b <= 0xF8FFi32)
@@ -4283,7 +4444,7 @@ priv fn try_handle_shortcut(
             }
             return true
         }
-        if ev.kind == ui.engine.EV_COMMIT && sh.has_cap(ui.CAP_IME) {
+        if m.log_search_focused && ev.kind == ui.engine.EV_COMMIT && sh.has_cap(ui.CAP_IME) {
             let txt: str = ui.field_ime_text(sh.host_handle(), ev)
             if !txt.is_empty() {
                 m.log_query = append_single_line_text(m.log_query, txt, 96u64)
@@ -4292,7 +4453,9 @@ priv fn try_handle_shortcut(
             }
             return true
         }
-        return false
+        if m.log_search_focused {
+            return false
+        }
     }
 
     // Wave 2: Alt+1 / Alt+2 / Alt+3 switch workspace mode (Terminals / Mission / Logs).
@@ -4399,7 +4562,7 @@ priv fn try_handle_shortcut(
                     }
                     if code == ui.engine.HOST_KEY_ENTER || code == 10i32 {
                         let pick: u64 = if m.logs_focus_idx < matched.len() { m.logs_focus_idx } else { 0u64 }
-                        m.pending_msgs.push(.JumpToLogEntry(matched[pick]))
+                        m.pending_msgs.push(.JumpToLogEntry(m.rex.logs[matched[pick]].seq))
                         let _ = drain_ui_msgs(mut m, mut live_cfg, mut rt, mut sh, now_ns)
                         return true
                     }
@@ -4410,23 +4573,19 @@ priv fn try_handle_shortcut(
             if kopt is .Some(.Char(cp)) {
                 if cp == 116u32 || cp == 84u32 { // 't' -> Topology
                     m.mission_tab = .Topology
+                    m.mission_focus_idx = 0u64
                     m.rex.view_dirty = true
                     return true
                 }
                 if cp == 98u32 || cp == 66u32 { // 'b' -> Board
                     m.mission_tab = .Board
+                    m.mission_focus_idx = 0u64
                     m.rex.view_dirty = true
                     return true
                 }
             }
             if code == ui.engine.HOST_KEY_UP || code == ui.engine.HOST_KEY_DOWN || code == ui.engine.HOST_KEY_ENTER || code == 10i32 {
-                let active_sid: str = m.rex.active_session_id() ?? ""
-                let visible_meta: Vec<u64> = []
-                for mi in 0u64..m.rex.block_meta.len() {
-                    if m.mission_all_sessions || active_sid.is_empty() || m.rex.block_meta[mi].session_id == active_sid {
-                        visible_meta.push(mi)
-                    }
-                }
+                let visible_meta: Vec<u64> = vein_mission_ordered_meta(m)
                 if !visible_meta.is_empty() {
                     if code == ui.engine.HOST_KEY_UP {
                         m.mission_focus_idx = if m.mission_focus_idx == 0u64 { visible_meta.len() - 1u64 } else { m.mission_focus_idx - 1u64 }
@@ -4873,6 +5032,7 @@ priv fn dispatch_host_event(
         let nw: f32 = ev.a.to_f32() / 16.0
         let nh: f32 = ev.b.to_f32() / 16.0
         rt.trace.record(ev, "window", "resize ${nw.to_i64()}x${nh.to_i64()}")
+        dismiss_tooltip(mut model, mut rt)
         if nw > 0.0 && nh > 0.0 {
             model.win_w = nw
             model.win_h = nh
@@ -4895,6 +5055,8 @@ priv fn dispatch_host_event(
         rt.trace.record(ev, "window", "blur")
         model.is_focused = false
         rt.tracked_mods = 0u32
+        rt.consumed_shortcut_keys = []
+        rt.overlay_scroll_acc = 0.0
         cancel_active_pointer_drags(mut model, mut rt)
         dismiss_tooltip(mut model, mut rt)
         if rt.last_hover_block is .Some(prev_bid) {
@@ -4948,27 +5110,39 @@ priv fn dispatch_host_event(
         }
         if is_ptr_ev {
             if ev.kind == ui.engine.EV_SCROLL {
-                if model.rex.active_prompt is .Some(_) {
-                    let cnt: u64 = vein_client_prompt_filtered_indices(model).len()
-                    if cnt > 0u64 {
-                        if ev.b > 0i32 && model.client_prompt_idx > 0u64 {
-                            model.client_prompt_idx -= 1u64
-                            model.rex.view_dirty = true
-                        } else if ev.b < 0i32 && model.client_prompt_idx + 1u64 < cnt {
-                            model.client_prompt_idx += 1u64
-                            model.rex.view_dirty = true
-                        }
+                // Accumulate precise touchpad deltas (~24pt per row) while stepping immediately on discrete wheel notches.
+                let is_precise: bool = (ev.mods & ui.engine.WHEEL_PRECISE) != 0u32
+                let step_dir: i32 = if is_precise {
+                    rt.overlay_scroll_acc = rt.overlay_scroll_acc + (ev.b.to_f32() / 16.0)
+                    if rt.overlay_scroll_acc >= 24.0 {
+                        rt.overlay_scroll_acc = rt.overlay_scroll_acc - 24.0
+                        1i32
+                    } else if rt.overlay_scroll_acc <= -24.0 {
+                        rt.overlay_scroll_acc = rt.overlay_scroll_acc + 24.0
+                        -1i32
+                    } else {
+                        0i32
                     }
-                    rt.trace.record(ev, "overlay", "client_prompt_scroll idx=${model.client_prompt_idx}")
+                } else if ev.b > 0i32 {
+                    rt.overlay_scroll_acc = 0.0
+                    1i32
+                } else if ev.b < 0i32 {
+                    rt.overlay_scroll_acc = 0.0
+                    -1i32
+                } else {
+                    0i32
+                }
+                // Match `vein_draw` and `handle_overlay_key_event` precedence: local overlays BEFORE `active_prompt`.
+                if model.ctx_menu_open || !(model.prompt_kind is .None) {
                     return
                 }
                 if model.palette_open {
                     let cnt: u64 = vein_palette_filtered_count(model)
                     if cnt > 0u64 {
-                        if ev.b > 0i32 && model.palette_idx > 0u64 {
+                        if step_dir > 0i32 && model.palette_idx > 0u64 {
                             model.palette_idx -= 1u64
                             model.rex.view_dirty = true
-                        } else if ev.b < 0i32 && model.palette_idx + 1u64 < cnt {
+                        } else if step_dir < 0i32 && model.palette_idx + 1u64 < cnt {
                             model.palette_idx += 1u64
                             model.rex.view_dirty = true
                         }
@@ -4979,15 +5153,29 @@ priv fn dispatch_host_event(
                 if model.switcher_open {
                     let cnt: u64 = vein_switcher_count(model)
                     if cnt > 0u64 {
-                        if ev.b > 0i32 && model.switcher_idx > 0u64 {
+                        if step_dir > 0i32 && model.switcher_idx > 0u64 {
                             model.switcher_idx -= 1u64
                             model.rex.view_dirty = true
-                        } else if ev.b < 0i32 && model.switcher_idx + 1u64 < cnt {
+                        } else if step_dir < 0i32 && model.switcher_idx + 1u64 < cnt {
                             model.switcher_idx += 1u64
                             model.rex.view_dirty = true
                         }
                     }
                     rt.trace.record(ev, "overlay", "switcher_scroll idx=${model.switcher_idx}")
+                    return
+                }
+                if model.rex.active_prompt is .Some(_) {
+                    let cnt: u64 = vein_client_prompt_filtered_indices(model).len()
+                    if cnt > 0u64 {
+                        if step_dir > 0i32 && model.client_prompt_idx > 0u64 {
+                            model.client_prompt_idx -= 1u64
+                            model.rex.view_dirty = true
+                        } else if step_dir < 0i32 && model.client_prompt_idx + 1u64 < cnt {
+                            model.client_prompt_idx += 1u64
+                            model.rex.view_dirty = true
+                        }
+                    }
+                    rt.trace.record(ev, "overlay", "client_prompt_scroll idx=${model.client_prompt_idx}")
                     return
                 }
             }
@@ -5064,8 +5252,34 @@ priv fn dispatch_host_event(
         return
     }
 
+    // Suppress orphan EV_KEY_UP releases for keys consumed by global Vein shortcuts so
+    // Kitty keyboard protocol `report_events` TUIs never see unmatched Release events.
+    if ev.kind == ui.engine.EV_KEY_UP && !rt.consumed_shortcut_keys.is_empty() {
+        let code_up: i32 = ev.a
+        for ki in 0u64..rt.consumed_shortcut_keys.len() {
+            if rt.consumed_shortcut_keys[ki] == code_up {
+                let _ = try rt.consumed_shortcut_keys.swap_remove(ki)
+                rt.trace.record(ev, "shortcut", "suppressed_key_up")
+                return
+            }
+        }
+    }
+
     // Global Vein shortcuts first.
     if try_handle_shortcut(mut model, ev, mut live_cfg, mut rt, mut sh, ev_now) {
+        if ev.kind == ui.engine.EV_KEY {
+            let code_dn: i32 = ev.a
+            let already_tracked: bool = false
+            for ki in 0u64..rt.consumed_shortcut_keys.len() {
+                if rt.consumed_shortcut_keys[ki] == code_dn {
+                    already_tracked = true
+                    break
+                }
+            }
+            if !already_tracked && rt.consumed_shortcut_keys.len() < 16u64 {
+                rt.consumed_shortcut_keys.push(code_dn)
+            }
+        }
         rt.trace.record(ev, "shortcut", "handled")
         sync_pane_sizes_and_themes(mut model, mut rt, mut sh, ev_now)
         return
@@ -5274,9 +5488,21 @@ priv fn dispatch_host_event(
                     } else {
                         model.rex.clear_block_bell(card.block_id)
                     }
-                    // P1-1: Middle-click paste (PRIMARY selection with clipboard fallback).
+                    // P1-1: Middle-click paste (prefer active in-app pane selection, then PRIMARY / CLIPBOARD).
                     if (btn is .Middle) && bypass_app_mouse {
-                        if vein_clipboard_read(sh, model.is_focused, true) is .Some(clip) && !clip.is_empty() {
+                        let sel_clip: str = ""
+                        for spi in 0u64..model.rex.panes.len() {
+                            if model.rex.panes[spi].pane.selection is .Some(_) {
+                                let stxt: str = model.rex.panes[spi].pane.term.selected_text()
+                                if !stxt.is_empty() {
+                                    sel_clip = stxt
+                                    break
+                                }
+                            }
+                        }
+                        if !sel_clip.is_empty() {
+                            paste_text_into_pane(mut model, card.block_id, sel_clip, mut rt, mut sh, ev_now)
+                        } else if vein_clipboard_read(sh, model.is_focused, true) is .Some(clip) && !clip.is_empty() {
                             paste_text_into_pane(mut model, card.block_id, clip, mut rt, mut sh, ev_now)
                         }
                         return
@@ -5286,6 +5512,7 @@ priv fn dispatch_host_event(
                     // Hold Shift+Right-Click to pass raw right-click through to a mouse-tracking app.
                     if (btn is .Right) && !ptr_mods.shift {
                         cancel_active_pointer_drags(mut model, mut rt)
+                        clear_pane_pointer_hover(mut model, card.block_id.clone())
                         model.ctx_menu_open = true
                         model.ctx_menu_x = rt.ptr_x
                         model.ctx_menu_y = rt.ptr_y
@@ -5324,7 +5551,7 @@ priv fn dispatch_host_event(
                         drain_pane_actions(mut model, card.block_id, mut rt, mut sh, mut actions, ev_now)
                     }
                 }
-                if ev.kind == ui.engine.EV_MOVE {
+                if ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_SCROLL {
                     update_pointer_cursor(model, mut rt, mut sh)
                 }
                 return
@@ -5670,8 +5897,11 @@ priv fn run_app(args: CliArgs) -> u8
         sh.set_visible(true)
     }
 
-    let home_dir: str = std.sys.Env.var("HOME") ?? ""
-    let local_hostname: str = read_local_hostname_main()
+    let home_dir: str = match std.sys.Env.var("HOME") {
+        .Some(h) => if !h.is_empty() { h } else { std.sys.Env.var("USERPROFILE") ?? "" },
+        .None => std.sys.Env.var("USERPROFILE") ?? "",
+    }
+    let local_hostname: str = read_local_hostname()
     let rex: RexClient = RexClient.connect(socket_path, move preferred_session)
     let host_label_override: str = std.text.trim(std.sys.Env.var("VEIN_HOST_LABEL") ?? "")
     if !host_label_override.is_empty() {
@@ -5774,6 +6004,8 @@ priv fn run_app(args: CliArgs) -> u8
         last_ghost_tick_ns: init_ns,
         watched_fds: [],
         watch_fd_degraded: false,
+        consumed_shortcut_keys: [],
+        overlay_scroll_acc: 0.0,
         trace: EventTraceRing.new(),
         running: true,
         exit_code: 0u8,
@@ -6246,6 +6478,7 @@ test "is_safe_file_to_open allows user-clicked scripts/dirs and blocks binaries/
         let elf_path: str = "${base}/prog"
         let desk_path: str = "${base}/evil.desktop"
         let sym_path: str = "${base}/link.md"
+        let sym_desk: str = "${base}/innocent.txt"
         let _ = try std.sys.Fs.write(txt_path, std.bytes.of_str("hello\n"))
         let _ = try std.sys.Fs.write(sh_path, std.bytes.of_str("#!/bin/sh\necho hi\n"))
         let elf_bytes: Vec<u8> = [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8, 0x02u8, 0x01u8, 0x01u8, 0x00u8]
@@ -6260,6 +6493,7 @@ test "is_safe_file_to_open allows user-clicked scripts/dirs and blocks binaries/
         let fd_desk: i32 = std.os.Libc.open(desk_path, 0i32, 0u32) catch { _ => -1i32 }
         if fd_desk >= 0i32 { let _ = try std.os.fchmod(fd_desk, 0o644u32); std.os.close_quiet(std.os.from_raw(fd_desk)) }
         let _ = try std.os.symlink(txt_path, sym_path)
+        let _ = try std.os.symlink(desk_path, sym_desk)
 
         // Regular non-exec file passes both strict and user modes.
         assert is_safe_file_to_open(txt_path, false)
@@ -6267,6 +6501,9 @@ test "is_safe_file_to_open allows user-clicked scripts/dirs and blocks binaries/
         // Symlink to regular file passes user Ctrl+Click, blocked in strict untrusted IPC mode.
         assert is_safe_file_to_open(sym_path, false)
         assert !is_safe_file_to_open(sym_path, true)
+        // Symlink to .desktop launcher MUST be blocked in both modes!
+        assert !is_safe_file_to_open(sym_desk, false)
+        assert !is_safe_file_to_open(sym_desk, true)
         // Directory passes user Ctrl+Click, blocked in strict untrusted IPC mode.
         assert is_safe_file_to_open(base, false)
         assert !is_safe_file_to_open(base, true)
@@ -6280,4 +6517,41 @@ test "is_safe_file_to_open allows user-clicked scripts/dirs and blocks binaries/
         assert !is_safe_file_to_open(desk_path, false)
         assert !is_safe_file_to_open(desk_path, true)
     }
+}
+
+test "append_single_line_text, file:// raw fragment split, Windows drive paths, shift_ev_xy, and tooltip phase" {
+    // UTF-8 safe truncation + whitespace collapse (never drops whole paste!)
+    assert append_single_line_text("", "a\nb\tc", 64u64) == "a b c"
+    assert append_single_line_text("hi", " café!", 5u64) == "hi ca"
+    assert append_single_line_text("hi", " café!", 7u64) == "hi caf"
+    assert append_single_line_text("hi", " café!", 8u64) == "hi café"
+
+    // Raw file:// fragment split preserves %23 before percent-decoding
+    let (u1, l1, c1) = split_raw_file_uri_fragment("file:///tmp/c%23proj/app.cs#L12:4")
+    assert u1 == "file:///tmp/c%23proj/app.cs"
+    assert l1 == .Some(12u64)
+    assert c1 == .Some(4u64)
+
+    // Windows drive paths & OSC 7 local hostname resolution
+    assert ensure_safe_path_prefix("C:\\Users\\alice\\readme.md") == "C:\\Users\\alice\\readme.md"
+    assert ensure_safe_path_prefix("notes.md") == (if std.os.target() is .Windows { "notes.md" } else { "./notes.md" })
+    assert resolve_file_target("src/a.blood", "file://mybox/home/u/repo", "/home/u", "mybox") == "/home/u/repo/src/a.blood"
+    assert resolve_file_target("C:\\proj\\a.blood", "/tmp", "/home/u", "mybox") == "C:\\proj\\a.blood"
+
+    // shift_ev_xy shifts EV_MOVE/EV_DOWN/EV_UP and NEVER shifts EV_SCROLL deltas
+    let sc: ui.engine.HostEvent = ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: 0u32, a: 0i32, b: -640i32, t_ns: 1u64 }
+    let sc2: ui.engine.HostEvent = shift_ev_xy(sc, 240.0, 40.0)
+    assert sc2.a == 0i32 && sc2.b == -640i32
+
+    // VeinTooltipPhase state machine
+    let ph: VeinTooltipPhase = .Hidden
+    assert tip_remaining_ms(ph) is .None
+    tip_on_enter(mut ph)
+    assert tip_remaining_ms(ph) == .Some(VEIN_TIP_OPEN_DELAY_MS.to_u64())
+    assert !tip_tick(mut ph, 100u32)
+    assert tip_tick(mut ph, 300u32)
+    assert ph is .Visible
+    tip_on_leave(mut ph)
+    assert tip_tick(mut ph, VEIN_TIP_COOLDOWN_MS)
+    assert ph is .Hidden
 }

@@ -91,14 +91,13 @@ priv fn verify_socket_parent_private(socket_path: str) -> Result<(), str> needs 
     let st: std.sys.CStat = std.os.lstat(parent) catch {
         e => return .Err("cannot lstat socket parent '${parent}' (errno ${e.code})")
     }
-    let lay: std.sys.StatLayout = std.sys.stat_layout()
-    let raw_mode: u64 = (st.words[lay.mode_at].to_u64() >> lay.mode_shift.to_u64()) & 0o177777u64
+    let raw_mode: u64 = std.sys.stat_mode(st).to_u64()
     let ftype: u64 = raw_mode & 0o170000u64
     if ftype != 0o040000u64 {
         return .Err("socket parent '${parent}' is not a real directory")
     }
     let perm: u64 = raw_mode & 0o7777u64
-    let dir_uid: u32 = ((st.words[lay.uid_at].to_u64() >> lay.uid_shift) & 0xffff_ffffu64).to_u32()
+    let dir_uid: u32 = std.sys.stat_uid(st)
     let .Some(my_uid) = std.os.current_euid() else {
         return .Err("effective UID unavailable")
     }
@@ -117,8 +116,58 @@ pub struct RexWs {
     pub client: http.WsClient,
     pub mask_buf: Vec<u8>,
     pub mask_pos: u64,
+    pub peer_verified: bool,
     pub eof: bool,
     pub err: Option<str>,
+}
+
+/// Ensures `SO_PEERCRED` / `LOCAL_PEERCRED` has been verified against `current_euid()` before any I/O.
+/// Tolerates `ENOTCONN` / `EINPROGRESS` while a non-blocking connect is still completing, and closes
+/// the socket with an error on `SO_ERROR` failure or peer UID mismatch.
+priv fn RexWs.ensure_peer_verified(mut ws: RexWs) -> bool needs { std.os.Libc } {
+    if ws.peer_verified || (std.os.target() is .Windows) {
+        return true
+    }
+    if ws.raw_fd < 0i32 || ws.err is .Some(_) {
+        return false
+    }
+    let sval: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] }
+    let slen: std.os.SockLen = std.os.SockLen { len: 4u32 }
+    if (try std.os.Libc.getsockopt(ws.raw_fd, std.os.SOL_SOCKET, std.os.SO_ERROR, mut sval, mut slen)) is .Ok(_) {
+        let so_err: u32 = sval.load_u32_le(0u64)
+        if so_err != 0u32 {
+            ws.err = .Some("unix connect failed (SO_ERROR ${so_err})")
+            ws.close()
+            return false
+        }
+    }
+    let .Some(my_uid) = std.os.current_euid() else {
+        ws.err = .Some("effective UID unavailable")
+        ws.close()
+        return false
+    }
+    let tmp_fd: std.os.Fd = std.os.from_raw(ws.raw_fd)
+    let peer_res: Result<std.os.UnixPeer, std.os.Errno> = try std.os.unix_peer(tmp_fd)
+    let _ = std.os.into_raw(move tmp_fd)
+    match peer_res {
+        .Ok(peer) => {
+            if peer.uid() != my_uid {
+                ws.err = .Some("socket peer UID mismatch")
+                ws.close()
+                return false
+            }
+            ws.peer_verified = true
+            true
+        }
+        .Err(e) => {
+            if e.code == std.os.ENOTCONN || e.code == std.os.EINPROGRESS {
+                return false
+            }
+            ws.err = .Some("socket peer UID check failed (errno ${e.code})")
+            ws.close()
+            false
+        }
+    }
 }
 
 priv fn RexWs.next_mask4(mut ws: RexWs) -> Result<[u8; 4], str> needs { std.sys.Random } {
@@ -157,17 +206,29 @@ pub fn RexWs.connect(socket_path: str, target: str, protocol: str) -> Result<Rex
         .Err(e) => return .Err("unix connect ${socket_path} failed (errno ${e.code})"),
     }
     // Verify peer UID on Unix domain sockets so another local user cannot impersonate Rex.
+    let peer_verified: bool = true
     if !(std.os.target() is .Windows) {
-        let my_uid_opt: Option<u32> = std.os.current_euid()
-        let peer_res: Result<std.os.UnixPeer, std.os.Errno> = try std.os.unix_peer(fd)
-        let peer_ok: bool = match (my_uid_opt, peer_res) {
-            (.Some(my_uid), .Ok(peer)) => peer.uid() == my_uid,
-            (_, .Err(e)) => e.code == std.os.ENOTCONN || e.code == std.os.EINPROGRESS,
-            _ => false,
-        }
-        if !peer_ok {
+        let .Some(my_uid) = std.os.current_euid() else {
             std.os.close_quiet(move fd)
-            return .Err("socket peer UID mismatch on ${socket_path}")
+            return .Err("effective UID unavailable")
+        }
+        let peer_res: Result<std.os.UnixPeer, std.os.Errno> = try std.os.unix_peer(fd)
+        match peer_res {
+            .Ok(peer) => {
+                if peer.uid() != my_uid {
+                    std.os.close_quiet(move fd)
+                    return .Err("socket peer UID mismatch on ${socket_path}")
+                }
+                peer_verified = true
+            }
+            .Err(e) => {
+                if e.code == std.os.ENOTCONN || e.code == std.os.EINPROGRESS {
+                    peer_verified = false
+                } else {
+                    std.os.close_quiet(move fd)
+                    return .Err("socket peer UID check failed on ${socket_path} (errno ${e.code})")
+                }
+            }
         }
     }
     let nb_res: Result<(), std.os.Errno> = try std.os.set_nonblocking(fd)
@@ -203,10 +264,13 @@ pub fn RexWs.connect(socket_path: str, target: str, protocol: str) -> Result<Rex
         client: move client,
         mask_buf: [],
         mask_pos: 0u64,
+        peer_verified,
         eof: false,
         err: .None,
     }
-    ws.flush_tx()
+    if ws.peer_verified {
+        ws.flush_tx()
+    }
     .Ok(move ws)
 }
 
@@ -225,6 +289,9 @@ pub fn RexWs.is_open(ws: RexWs) -> bool {
 
 pub fn RexWs.flush_tx(mut ws: RexWs) needs { std.os.Libc } {
     if ws.raw_fd < 0i32 || ws.err is .Some(_) {
+        return
+    }
+    if !ws.ensure_peer_verified() {
         return
     }
     while ws.client.has_tx() {
@@ -259,6 +326,9 @@ pub fn RexWs.send_text(mut ws: RexWs, text: str) -> bool needs { std.os.Libc, st
     }
     if ws.client.tx_view().len() + text.len() > WS_MAX_TX_QUEUE_BYTES {
         ws.flush_tx()
+        if !ws.is_open() {
+            return false
+        }
         if ws.client.tx_view().len() + text.len() > WS_MAX_TX_QUEUE_BYTES {
             return false
         }
@@ -282,7 +352,7 @@ pub fn RexWs.send_text(mut ws: RexWs, text: str) -> bool needs { std.os.Libc, st
     if ok {
         ws.flush_tx()
     }
-    ok
+    ok && (ws.err is .None)
 }
 
 pub fn RexWs.send_binary(mut ws: RexWs, data: [u8]) -> bool needs { std.os.Libc, std.sys.Random } {
@@ -291,6 +361,9 @@ pub fn RexWs.send_binary(mut ws: RexWs, data: [u8]) -> bool needs { std.os.Libc,
     }
     if ws.client.tx_view().len() + data.len() > WS_MAX_TX_QUEUE_BYTES {
         ws.flush_tx()
+        if !ws.is_open() {
+            return false
+        }
         if ws.client.tx_view().len() + data.len() > WS_MAX_TX_QUEUE_BYTES {
             return false
         }
@@ -314,7 +387,7 @@ pub fn RexWs.send_binary(mut ws: RexWs, data: [u8]) -> bool needs { std.os.Libc,
     if ok {
         ws.flush_tx()
     }
-    ok
+    ok && (ws.err is .None)
 }
 
 /// Drains available socket reads until `EAGAIN` (capped at `WS_MAX_READ_ITERS`) into a caller-supplied
@@ -325,7 +398,13 @@ pub fn RexWs.poll_into(mut ws: RexWs, mut events: Vec<http.WsEvent>, mut rx_buf:
     if ws.raw_fd < 0i32 || ws.eof || ws.err is .Some(_) || rx_buf.len() == 0u64 {
         return false
     }
+    if !ws.ensure_peer_verified() {
+        return false
+    }
     ws.flush_tx()
+    if ws.err is .Some(_) {
+        return false
+    }
     let cap: u64 = if rx_buf.len() > WS_RX_BUF_CAP { WS_RX_BUF_CAP } else { rx_buf.len() }
     let got_any: bool = false
     let iter: u64 = 0u64
