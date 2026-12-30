@@ -1023,9 +1023,46 @@ priv fn is_dangerous_open_ext(path: str) -> bool {
         || std.text.ends_with(low, ".command")
 }
 
+/// Returns true if an already-opened regular file begins with native binary executable magic
+/// (ELF, Mach-O, or PE/MZ), allowing executable text scripts (`.sh`, `.py`, etc.) to open in editors
+/// on explicit user Ctrl+Click while keeping compiled binaries blocked.
+priv fn is_binary_executable_fd(fd: i32) -> bool needs { std.os.Libc } {
+    let hdr: [u8; 4] = [0u8; 4]
+    let n: i64 = std.os.Libc.read(fd, mut hdr) catch { _ => return true }
+    if n >= 4i64 {
+        // ELF: 0x7F 'E' 'L' 'F'
+        if hdr[0u64] == 0x7Fu8 && hdr[1u64] == 0x45u8 && hdr[2u64] == 0x4Cu8 && hdr[3u64] == 0x46u8 {
+            return true
+        }
+        // Mach-O 32/64/fat magic (big & little endian)
+        if (hdr[0u64] == 0xFEu8 && hdr[1u64] == 0xEDu8 && hdr[2u64] == 0xFAu8 && (hdr[3u64] == 0xCEu8 || hdr[3u64] == 0xCFu8))
+            || ((hdr[0u64] == 0xCEu8 || hdr[0u64] == 0xCFu8) && hdr[1u64] == 0xFAu8 && hdr[2u64] == 0xEDu8 && hdr[3u64] == 0xFEu8)
+            || (hdr[0u64] == 0xCAu8 && hdr[1u64] == 0xFEu8 && hdr[2u64] == 0xBAu8 && hdr[3u64] == 0xBEu8)
+        {
+            return true
+        }
+    }
+    // PE/MZ: 'M' 'Z'
+    if n >= 2i64 && hdr[0u64] == 0x4Du8 && hdr[1u64] == 0x5Au8 {
+        return true
+    }
+    false
+}
+
+priv fn is_binary_executable_path(path: str) -> bool needs { std.os.Libc } {
+    let rfd: i32 = std.os.Libc.open(path, 0i32, 0u32) catch { _ => return true }
+    let is_bin: bool = is_binary_executable_fd(rfd)
+    std.os.close_quiet(std.os.from_raw(rfd))
+    is_bin
+}
+
 /// Validates a local file path before launching an external opener:
-/// blocks control chars, `.desktop`/launcher extensions, executable files (`mode & 0111 != 0`),
-/// and when `require_regular` is true strictly requires a non-symlink regular file (`S_ISREG`).
+/// - Always blocks control chars and `.desktop`/launcher extensions.
+/// - When `require_regular` is true (untrusted IPC `client.url.open`), strictly requires a
+///   non-symlink, non-executable regular file (`S_ISREG` & `(mode & 0111) == 0`).
+/// - When `require_regular` is false (explicit user Ctrl+Click), allows directories, regular files
+///   (including `+x` text scripts like `build.sh` that open in the text editor), and symlinks to
+///   them, while still blocking `.desktop`/launcher files and compiled ELF/Mach-O/PE binaries.
 priv fn is_safe_file_to_open(path: str, require_regular: bool) -> bool needs { std.os.Libc } {
     if path.is_empty() || path.len() > 8192u64 || has_control_or_nul(path) || is_dangerous_open_ext(path) {
         return false
@@ -1042,30 +1079,100 @@ priv fn is_safe_file_to_open(path: str, require_regular: bool) -> bool needs { s
         }
         return (mode & 0o111u16) == 0u16
     }
-    // User Ctrl+Click on local path: allow non-executable regular files and directories,
-    // and disallow symlinks pointing to dangerous/executable targets.
     if ftype == 0o100000u16 {
-        return (mode & 0o111u16) == 0u16
+        if (mode & 0o111u16) == 0u16 {
+            return true
+        }
+        return !is_binary_executable_path(path)
     }
     if ftype == 0o040000u16 {
         return true
     }
     if ftype == 0o120000u16 {
-        // Resolve symlink target via stat and enforce non-executable regular file or directory.
+        // Resolve symlink target via open+fstat (no extra TOCTOU) and enforce safe file/dir.
         let rfd: i32 = std.os.Libc.open(path, 0i32, 0u32) catch { _ => return false }
         let f: std.os.Fd = std.os.from_raw(rfd)
         let tst_res: Result<std.sys.CStat, std.os.Errno> = try f.fstat()
-        std.os.close_quiet(move f)
-        if tst_res is .Ok(tst) {
-            let tmode: u16 = std.sys.stat_mode(tst)
-            let tftype: u16 = tmode & 0o170000u16
-            if tftype == 0o100000u16 {
-                return (tmode & 0o111u16) == 0u16
+        let ok: bool = match tst_res {
+            .Ok(tst) => {
+                let tmode: u16 = std.sys.stat_mode(tst)
+                let tftype: u16 = tmode & 0o170000u16
+                if tftype == 0o100000u16 {
+                    if (tmode & 0o111u16) == 0u16 {
+                        true
+                    } else {
+                        !is_binary_executable_fd(rfd)
+                    }
+                } else {
+                    tftype == 0o040000u16
+                }
             }
-            return tftype == 0o040000u16
+            .Err(_) => false,
         }
+        std.os.close_quiet(move f)
+        return ok
     }
     false
+}
+
+priv fn parse_leading_u64(raw: [u8], mut idx: u64) -> Option<u64> {
+    let start: u64 = idx
+    let val: u64 = 0u64
+    while idx < raw.len() {
+        let b: u8 = raw[idx]
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        let d: u64 = (b - 48u8).to_u64()
+        if val > 1_000_000_000u64 {
+            return .None
+        }
+        val = val * 10u64 + d
+        idx += 1u64
+    }
+    if idx == start || val == 0u64 {
+        .None
+    } else {
+        .Some(val)
+    }
+}
+
+/// Parses optional `#L123`, `#L123-L145`, `#L123C5`, `#L123:5`, `#123`, or `?query` suffixes
+/// from a decoded `file://` local path (unless the literal path already exists on disk).
+priv fn parse_file_uri_path_and_loc(raw_path: str) -> (str, Option<u64>, Option<u64>) needs { std.os.Libc } {
+    if raw_path.is_empty() {
+        return ("", .None, .None)
+    }
+    // Preserve literal paths containing `#` or `?` if they actually exist on disk.
+    if (try std.os.lstat(raw_path)) is .Ok(_) {
+        return (raw_path.clone(), .None, .None)
+    }
+    let before_hash: str = raw_path.clone()
+    let frag: str = ""
+    if (try std.text.split_once(raw_path, "#")) is .Ok(parts) {
+        before_hash = parts.before
+        frag = parts.after
+    }
+    let clean_path: str = match try std.text.split_once(before_hash, "?") {
+        .Ok(qparts) => qparts.before,
+        .Err(_) => before_hash,
+    }
+    if frag.is_empty() {
+        return (clean_path, .None, .None)
+    }
+    let raw: Vec<u8> = std.bytes.of_str(frag)
+    let i: u64 = 0u64
+    if i < raw.len() && (raw[i] == 'L' || raw[i] == 'l') {
+        i += 1u64
+    }
+    let line_opt: Option<u64> = parse_leading_u64(raw.view_of(), mut i)
+    let col_opt: Option<u64> = if (line_opt is .Some(_)) && i < raw.len() && (raw[i] == 'C' || raw[i] == 'c' || raw[i] == ':') {
+        i += 1u64
+        parse_leading_u64(raw.view_of(), mut i)
+    } else {
+        .None
+    }
+    (clean_path, line_opt, col_opt)
 }
 
 priv fn ensure_safe_path_prefix(path: str) -> str {
@@ -1158,12 +1265,18 @@ priv fn spawn_detached_prog(prog: str, args: [str], label: str, mut trace: Event
 priv fn spawn_xdg_open_detached(target: str, mut trace: EventTraceRing) -> bool
     needs { std.sys.Process, std.sys.Stdio }
 {
-    if target.is_empty() || target.len() > 8192u64 || has_control_or_nul(target) {
+    // Freedesktop `xdg-open` rejects `--` (`unexpected option '--'`), so never pass `--` to it;
+    // instead reject any `-`-prefixed argument directly (callers also prefix paths with `/` or `./`).
+    if target.is_empty()
+        || target.len() > 8192u64
+        || has_control_or_nul(target)
+        || std.text.starts_with(target, "-")
+    {
         trace.record_raw(0u32, 0u32, 0i32, 0i32, "open_link", "err invalid target")
         write_stderr("vein: refused to open invalid target\n")
         return false
     }
-    let argv: Vec<str> = ["--", target.clone()]
+    let argv: Vec<str> = [target.clone()]
     spawn_detached_prog("xdg-open", argv.view_of(), target, mut trace)
 }
 
@@ -1208,7 +1321,7 @@ priv fn try_open_file_in_gui_editor(
         .None => "${safe_res}:${line}",
     }
     if base == "code" || base == "code-insiders" || base == "cursor" || base == "codium" {
-        let argv: Vec<str> = ["--goto", "--", loc.clone()]
+        let argv: Vec<str> = ["--goto", loc.clone()]
         return spawn_detached_prog(first, argv.view_of(), loc, mut trace)
     }
     if base == "zed" || base == "zeditor" || base == "subl" {
@@ -1233,12 +1346,13 @@ priv fn open_link_target(
             let trimmed: str = std.text.trim(u)
             let low: str = std.text.ascii_lower_str(trimmed)
             if std.text.starts_with(low, "file://") {
-                let .Some(local_path) = ui.terminal.strip_file_uri_cwd_for_host(trimmed, local_hostname) else {
+                let .Some(raw_local_path) = ui.terminal.strip_file_uri_cwd_for_host(trimmed, local_hostname) else {
                     trace.record_raw(0u32, 0u32, 0i32, 0i32, "open_link", "err rejected file url")
                     write_stderr("vein: rejected non-local file:// URL\n")
                     return false
                 }
-                if local_path.is_empty() || !is_safe_file_to_open(local_path, true) {
+                let (local_path, line, col) = parse_file_uri_path_and_loc(raw_local_path)
+                if local_path.is_empty() || !is_safe_file_to_open(local_path, strict_regular_file) {
                     trace.record_raw(0u32, 0u32, 0i32, 0i32, "open_link", "err blocked unsafe file url")
                     write_stderr("vein: blocked unsafe file:// target\n")
                     return false
@@ -1246,6 +1360,11 @@ priv fn open_link_target(
                 let safe_path: str = ensure_safe_path_prefix(local_path)
                 if std.os.target_os() != 0u8 {
                     return (try ui.desktop.reveal_file(safe_path)) is .Ok(_)
+                }
+                if line is .Some(ln) {
+                    if try_open_file_in_gui_editor(safe_path, ln, col, mut trace) {
+                        return true
+                    }
                 }
                 return spawn_xdg_open_detached(safe_path, mut trace)
             }
@@ -6083,5 +6202,82 @@ pub fn main() -> u8 {
             return 0u8
         }
         run_app(args)
+    }
+}
+
+test "parse_file_uri_path_and_loc parses #L line/col fragments and strips query" {
+    provide { std.os.Libc } {
+        let (p1, l1, c1) = parse_file_uri_path_and_loc("/tmp/vein-nonexistent-file.blood#L123-L145")
+        assert p1 == "/tmp/vein-nonexistent-file.blood"
+        assert l1 == .Some(123u64)
+        assert c1 is .None
+
+        let (p2, l2, c2) = parse_file_uri_path_and_loc("/tmp/vein-nonexistent-file.blood#L42C7")
+        assert p2 == "/tmp/vein-nonexistent-file.blood"
+        assert l2 == .Some(42u64)
+        assert c2 == .Some(7u64)
+
+        let (p3, l3, c3) = parse_file_uri_path_and_loc("/tmp/vein-nonexistent-file.blood?raw=1#88:12")
+        assert p3 == "/tmp/vein-nonexistent-file.blood"
+        assert l3 == .Some(88u64)
+        assert c3 == .Some(12u64)
+
+        let (p4, l4, c4) = parse_file_uri_path_and_loc("/etc/hostname")
+        assert p4 == "/etc/hostname"
+        assert l4 is .None
+        assert c4 is .None
+    }
+}
+
+test "is_safe_file_to_open allows user-clicked scripts/dirs and blocks binaries/.desktop/strict-exec" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        if std.os.target() is .Windows {
+            assert !is_safe_file_to_open("foo.desktop", false)
+            return
+        }
+        let base: str = "/tmp/vein-link-test-${std.os.current_pid()}"
+        let _ = try std.sys.Fs.remove_tree(base)
+        let _ = try std.sys.Fs.make_dir_all(base)
+        defer {
+            let _ = try std.sys.Fs.remove_tree(base)
+        }
+        let txt_path: str = "${base}/notes.md"
+        let sh_path: str = "${base}/run.sh"
+        let elf_path: str = "${base}/prog"
+        let desk_path: str = "${base}/evil.desktop"
+        let sym_path: str = "${base}/link.md"
+        let _ = try std.sys.Fs.write(txt_path, std.bytes.of_str("hello\n"))
+        let _ = try std.sys.Fs.write(sh_path, std.bytes.of_str("#!/bin/sh\necho hi\n"))
+        let elf_bytes: Vec<u8> = [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8, 0x02u8, 0x01u8, 0x01u8, 0x00u8]
+        let _ = try std.sys.Fs.write(elf_path, elf_bytes)
+        let _ = try std.sys.Fs.write(desk_path, std.bytes.of_str("[Desktop Entry]\nName=Test\n"))
+        let fd_txt: i32 = std.os.Libc.open(txt_path, 0i32, 0u32) catch { _ => -1i32 }
+        if fd_txt >= 0i32 { let _ = try std.os.fchmod(fd_txt, 0o644u32); std.os.close_quiet(std.os.from_raw(fd_txt)) }
+        let fd_sh: i32 = std.os.Libc.open(sh_path, 0i32, 0u32) catch { _ => -1i32 }
+        if fd_sh >= 0i32 { let _ = try std.os.fchmod(fd_sh, 0o755u32); std.os.close_quiet(std.os.from_raw(fd_sh)) }
+        let fd_elf: i32 = std.os.Libc.open(elf_path, 0i32, 0u32) catch { _ => -1i32 }
+        if fd_elf >= 0i32 { let _ = try std.os.fchmod(fd_elf, 0o755u32); std.os.close_quiet(std.os.from_raw(fd_elf)) }
+        let fd_desk: i32 = std.os.Libc.open(desk_path, 0i32, 0u32) catch { _ => -1i32 }
+        if fd_desk >= 0i32 { let _ = try std.os.fchmod(fd_desk, 0o644u32); std.os.close_quiet(std.os.from_raw(fd_desk)) }
+        let _ = try std.os.symlink(txt_path, sym_path)
+
+        // Regular non-exec file passes both strict and user modes.
+        assert is_safe_file_to_open(txt_path, false)
+        assert is_safe_file_to_open(txt_path, true)
+        // Symlink to regular file passes user Ctrl+Click, blocked in strict untrusted IPC mode.
+        assert is_safe_file_to_open(sym_path, false)
+        assert !is_safe_file_to_open(sym_path, true)
+        // Directory passes user Ctrl+Click, blocked in strict untrusted IPC mode.
+        assert is_safe_file_to_open(base, false)
+        assert !is_safe_file_to_open(base, true)
+        // Executable shell script opens on user Ctrl+Click, blocked in strict untrusted IPC mode.
+        assert is_safe_file_to_open(sh_path, false)
+        assert !is_safe_file_to_open(sh_path, true)
+        // Compiled ELF binary blocked in both modes.
+        assert !is_safe_file_to_open(elf_path, false)
+        assert !is_safe_file_to_open(elf_path, true)
+        // Launcher extension blocked in both modes.
+        assert !is_safe_file_to_open(desk_path, false)
+        assert !is_safe_file_to_open(desk_path, true)
     }
 }
