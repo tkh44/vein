@@ -6844,7 +6844,8 @@ priv fn draw_cos_floating_panel(m: VeinModel, mut tip: TooltipSlot, mut v: ui.Vi
     let is_blocked: bool = cos_state == "blocked"
     let dot_col: ui.Color = cos_status_dot_col(cos_state, is_bound, t)
 
-    // Collapsed corner pill
+    // Collapsed corner pill (rendered in overlay band with opaque bg so underlying pane text never bleeds through;
+    // wrapper has `blocks_input: false` so clicks outside the pill pass through to workspace panes)
     if m.cos_collapsed {
         let pr: ui.Rect = vein_cos_pill_rect(m)
         let pill_bdr: ui.Color = if is_blocked {
@@ -6854,8 +6855,12 @@ priv fn draw_cos_floating_panel(m: VeinModel, mut tip: TooltipSlot, mut v: ui.Vi
         } else {
             pill_active_border(t)
         }
+        let wrap_st: ui.StyleId = v.style(ui.Style {
+            overlay: true,
+            blocks_input: false,
+        })
         let pill_st: ui.StyleId = v.style(ui.Style {
-            bg: .Some(col_a(VeinThemeConfig.tint_rgb(t.card_rgb, t.surface_rgb, 36u32), 0.96)),
+            bg: .Some(col(VeinThemeConfig.tint_rgb(t.card_rgb, t.surface_rgb, 36u32))),
             hover_bg: .Some(col(t.surface_hover_rgb)),
             border: .Some(pill_bdr),
             border_w: 1.0,
@@ -6865,17 +6870,37 @@ priv fn draw_cos_floating_panel(m: VeinModel, mut tip: TooltipSlot, mut v: ui.Vi
             shadow_dy: 8.0,
             shadow_alpha: 0.48,
             clip_children: true,
+            overlay: true,
+            blocks_input: true,
         })
         let ttl_st: ui.StyleId = v.style(ui.Style {
-            color: .Some(col(t.text_rgb)), font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), text_trim: .Cap,
+            color: .Some(col(t.text_rgb)),
+            font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD),
+            text_trim: .Cap,
+            overlay: true,
+            blocks_input: false,
         })
         let dim_st: ui.StyleId = v.style(ui.Style {
-            color: .Some(muted_readable_col(t)), font: ui.Font.sized(10.5, ui.FACE_REGULAR), text_trim: .Cap,
+            color: .Some(muted_readable_col(t)),
+            font: ui.Font.sized(10.5, ui.FACE_REGULAR),
+            text_trim: .Cap,
+            overlay: true,
+            blocks_input: false,
+        })
+        let child_clip_st: ui.StyleId = v.style(ui.Style {
+            clip_children: true,
+            overlay: true,
+            blocks_input: false,
+        })
+        let child_ov_st: ui.StyleId = v.style(ui.Style {
+            overlay: true,
+            blocks_input: false,
         })
 
         v.col("cos_pill_wrap", ui.Box {
             w: .Fill, h: .Fill, align: .Start, justify: .Start,
             pad: ui.Insets { left: pr.x, top: pr.y, right: 0.0, bottom: 0.0, specified: true },
+            style: wrap_st,
         }) { mut v =>
             v.row("cos_pill_btn", ui.Box {
                 w: .Fixed { pt: pr.w }, h: .Fixed { pt: pr.h }, gap: 6.0, align: .Center, justify: .SpaceBetween, style: pill_st,
@@ -6883,15 +6908,15 @@ priv fn draw_cos_floating_panel(m: VeinModel, mut tip: TooltipSlot, mut v: ui.Vi
                 tip_match(m, v.scope_id(), "Expand Chief of Staff", "C-S-O", mut tip)
                 v.row("cp_l", ui.Box {
                     w: .Fill, h: .Fill, gap: 6.0, align: .Center,
-                    style: v.style(ui.Style { clip_children: true }),
+                    style: child_clip_st,
                 }) { mut v =>
-                    let d_st: ui.StyleId = v.style(ui.Style { bg: .Some(dot_col), radius: 3.5 })
+                    let d_st: ui.StyleId = v.style(ui.Style { bg: .Some(dot_col), radius: 3.5, overlay: true, blocks_input: false })
                     v.rect("cp_d", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: d_st })
                     v.decorative()
                     v.text("cp_t", "CoS", ttl_st)
                     v.text("cp_w", truncate_str(ws_lbl, 11u64), dim_st)
                 }
-                v.row("cp_r", ui.Box { w: .Hug, h: .Fill, gap: 4.0, align: .Center }) { mut v =>
+                v.row("cp_r", ui.Box { w: .Hug, h: .Fill, gap: 4.0, align: .Center, style: child_ov_st }) { mut v =>
                     if is_working || is_blocked {
                         draw_status_indicator(cos_state, .None, false, t, mut v)
                     }
