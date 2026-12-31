@@ -1292,12 +1292,13 @@ priv fn ctrl_dispatch_line(mut ctrl: LiveCtrl, conn_fd: i32, raw_line: str, mut 
         return
     }
     if verb == "view" {
-        let mode: str = std.text.ascii_lower_str(arg_trimmed)
+        let mode_raw: str = std.text.ascii_lower_str(arg_trimmed)
+        let mode: str = if mode_raw == "workers" { "terminals" } else { mode_raw }
         if mode == "terminals" || mode == "mission" || mode == "logs" || mode == "cos" {
             out.push(.View { conn_fd, mode })
             return
         }
-        ctrl.reply(conn_fd, "err usage: view <terminals|mission|logs|cos>")
+        ctrl.reply(conn_fd, "err usage: view <cos|workers|terminals|mission|logs>")
         return
     }
     if verb == "cos" {

@@ -1278,7 +1278,7 @@ priv fn builtin_palette_items() -> Vec<PaletteItem> {
         PaletteItem { id: 49u64, title: "CoS: Snap Bottom-Left", category: "CoS", shortcut: "", msg: .SetCosCorner(.BottomLeft) },
         PaletteItem { id: 50u64, title: "CoS: Snap Top-Right", category: "CoS", shortcut: "", msg: .SetCosCorner(.TopRight) },
         PaletteItem { id: 51u64, title: "CoS: Snap Top-Left", category: "CoS", shortcut: "", msg: .SetCosCorner(.TopLeft) },
-        PaletteItem { id: 1u64, title: "View: Terminals Workspace", category: "View", shortcut: "Alt+1", msg: .SetWorkspaceMode(.Terminals) },
+        PaletteItem { id: 1u64, title: "View: Workers Workspace", category: "View", shortcut: "Alt+1", msg: .SetWorkspaceMode(.Terminals) },
         PaletteItem { id: 2u64, title: "View: Mission Control (Topology)", category: "View", shortcut: "Alt+2", msg: .SetWorkspaceMode(.Mission) },
         PaletteItem { id: 34u64, title: "View: Mission Board (Kanban)", category: "View", shortcut: "", msg: .OpenMissionBoard },
         PaletteItem { id: 3u64, title: "View: Live Structured Logs", category: "View", shortcut: "Alt+3", msg: .SetWorkspaceMode(.Logs) },
@@ -2400,10 +2400,28 @@ priv fn draw_session_mode_switcher(
         off_st
     }
 
+    let hug_on_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(col(t.surface_hover_rgb)),
+        color: .Some(col(t.text_rgb)),
+        radius: 5.0,
+        pad: ui.Insets { left: 6.0, top: 3.0, right: 6.0, bottom: 3.0, specified: true },
+        font: ui.Font.aligned(9.5, ui.FACE_MEDIUM, .Center),
+        text_trim: .Cap,
+    })
+    let hug_off_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(col(t.surface_rgb)),
+        color: .Some(if is_active_session { muted_readable_col(t) } else { muted_readable_col(t).with_alpha(0.82) }),
+        hover_color: .Some(col(t.text_dim_rgb)),
+        radius: 5.0,
+        pad: ui.Insets { left: 6.0, top: 3.0, right: 6.0, bottom: 3.0, specified: true },
+        font: ui.Font.aligned(9.5, ui.FACE_REGULAR, .Center),
+        text_trim: .Cap,
+    })
     v.row("mode_seg_${si}", ui.Box { w: .Fill, h: .Hug, gap: 1.5, style: wrap_st }) { mut v =>
         v.row("m_cos_${si}", ui.Box {
-            w: .Fill, h: .Hug, gap: 3.5, align: .Center, justify: .Center,
-            style: if is_cos_on { on_st } else { off_st },
+            w: .Hug, h: .Hug, gap: 3.0, align: .Center, justify: .Center,
+            style: if is_cos_on { hug_on_st } else { hug_off_st },
         }) { mut v =>
             tip_match(m, v.scope_id(), "Chief of Staff (C-S-O float)", "Alt+0", mut tip)
             if cos_dot is .Some(dc) {
@@ -2417,13 +2435,13 @@ priv fn draw_session_mode_switcher(
 
         v.button_box(
             "m_term_${si}",
-            "Term",
+            "Workers",
             .Fill,
             .Hug,
             if is_active_session && (m.workspace_mode is .Terminals) { on_st } else { off_st },
             VeinMsg.SetSessionWorkspaceMode(si, .Terminals),
         )
-        tip_match(m, v.last_id(), "Terminals View", "Alt+1", mut tip)
+        tip_match(m, v.last_id(), "Workers View", "Alt+1", mut tip)
         v.button_box(
             "m_miss_${si}",
             mission_lbl,
@@ -2436,9 +2454,9 @@ priv fn draw_session_mode_switcher(
         v.button_box(
             "m_logs_${si}",
             "Logs",
-            .Fill,
             .Hug,
-            if is_active_session && (m.workspace_mode is .Logs) { on_st } else { off_st },
+            .Hug,
+            if is_active_session && (m.workspace_mode is .Logs) { hug_on_st } else { hug_off_st },
             VeinMsg.SetSessionWorkspaceMode(si, .Logs),
         )
         tip_match(m, v.last_id(), "Live Logs", "Alt+3", mut tip)
@@ -2511,13 +2529,13 @@ priv fn draw_mode_switcher(m: VeinModel, compact: bool, mut tip: TooltipSlot, mu
 
         v.button_box(
             "ms_term",
-            "Term",
+            "Workers",
             item_w,
             .Hug,
             if m.workspace_mode is .Terminals { on_st } else { off_st },
             VeinMsg.SetWorkspaceMode(.Terminals),
         )
-        tip_match(m, v.last_id(), "Terminals View", "Alt+1", mut tip)
+        tip_match(m, v.last_id(), "Workers View", "Alt+1", mut tip)
         v.button_box(
             "ms_miss",
             mission_lbl,
@@ -4366,9 +4384,62 @@ priv fn draw_mission_inspector(m: VeinModel, sel_bid: str, ws_w: f32, mut tip: T
     }
 }
 
-/// Shared Mission Control card ordering used by BOTH `draw_mission_topology` and keyboard nav
-/// (`Up`/`Down`/`Enter`) so keyboard selection always matches the visually highlighted card.
-/// Applies `mission_all_sessions` + `mission_filter`, and in `.Topology` hoists the coordinator to slot 0.
+/// Resolves the canonical Mission Control Head (`CoS`) mapping used by BOTH `Topology` and `Board`:
+///   1. In `mission_all_sessions` mode: `m.global_cos_block` (if bound & present) -> `"HEAD · GLOBAL CoS"`
+///   2. Active workspace's bound/auto-detected CoS (`vein_cos_bound_block`) -> `"HEAD · CoS"`
+///   3. Explicit `mission_pinned_coord` override -> `"HEAD · PINNED"`
+///   4. First leaf of the active window (if inside `meta_indices`) -> `"HEAD · PRIMARY"`
+///   5. Slot 0 of `meta_indices` -> `"HEAD · PRIMARY"`
+/// Returns `(head_meta_idx, head_label, is_cos_head)`.
+priv fn resolve_mission_head(m: VeinModel, meta_indices: [u64]) -> (Option<u64>, str, bool) {
+    let active_sid: str = m.rex.active_session_id() ?? ""
+    if m.mission_all_sessions && !m.global_cos_block.is_empty() {
+        if m.rex.find_block_meta_idx(m.global_cos_block) is .Some(gmi) {
+            return (.Some(gmi), "HEAD · GLOBAL CoS", true)
+        }
+    }
+    if !active_sid.is_empty() {
+        if vein_cos_bound_block(m, active_sid) is .Some(cbid) {
+            if m.rex.find_block_meta_idx(cbid) is .Some(cmi) {
+                return (.Some(cmi), "HEAD · CoS", true)
+            }
+        }
+    }
+    if m.mission_pinned_coord is .Some(pbid) {
+        for k in 0u64..meta_indices.len() {
+            if m.rex.block_meta[meta_indices[k]].block_id == pbid {
+                return (.Some(meta_indices[k]), "HEAD · PINNED", false)
+            }
+        }
+    }
+    let first_active_bid: str = match m.rex.active_view {
+        .Some(av) => match m.rex.active_window_idx() {
+            .Some(wi) => if !av.windows[wi].slots.is_empty() {
+                av.windows[wi].slots[0u64].block_id.clone()
+            } else if !av.windows[wi].blocks.is_empty() {
+                av.windows[wi].blocks[0u64].block_id.clone()
+            } else {
+                ""
+            },
+            .None => "",
+        },
+        .None => "",
+    }
+    if !first_active_bid.is_empty() {
+        for k in 0u64..meta_indices.len() {
+            if m.rex.block_meta[meta_indices[k]].block_id == first_active_bid {
+                return (.Some(meta_indices[k]), "HEAD · PRIMARY", false)
+            }
+        }
+    }
+    if meta_indices.len() > 0u64 {
+        return (.Some(meta_indices[0u64]), "HEAD · PRIMARY", false)
+    }
+    (.None, "HEAD · CoS", false)
+}
+
+/// Shared Mission Control card ordering used by `draw_mission_topology`, `draw_mission_board`,
+/// and keyboard nav (`Up`/`Down`/`Enter`) so Head (`CoS`) always sits at slot 0 and Workers follow.
 pub fn vein_mission_ordered_meta(m: VeinModel) -> Vec<u64> {
     let active_sid: str = m.rex.active_session_id() ?? ""
     let scoped: Vec<u64> = []
@@ -4381,46 +4452,24 @@ pub fn vein_mission_ordered_meta(m: VeinModel) -> Vec<u64> {
             scoped.push(i)
         }
     }
-    if scoped.is_empty() || !(m.mission_tab is .Topology) {
+    if scoped.is_empty() {
         return scoped
     }
-    let coord_pos: u64 = 0u64
-    let is_pinned_coord: bool = false
-    if m.mission_pinned_coord is .Some(pbid) {
-        for k in 0u64..scoped.len() {
-            if m.rex.block_meta[scoped[k]].block_id == pbid {
-                coord_pos = k
-                is_pinned_coord = true
-                break
-            }
-        }
-    }
-    if !is_pinned_coord {
-        let first_active_bid: str = match m.rex.active_view {
-            .Some(av) => match m.rex.active_window_idx() {
-                .Some(wi) => if !av.windows[wi].slots.is_empty() {
-                    av.windows[wi].slots[0u64].block_id.clone()
-                } else if !av.windows[wi].blocks.is_empty() {
-                    av.windows[wi].blocks[0u64].block_id.clone()
-                } else {
-                    ""
-                },
-                .None => "",
-            },
-            .None => "",
-        }
-        if !first_active_bid.is_empty() {
-            for k in 0u64..scoped.len() {
-                if m.rex.block_meta[scoped[k]].block_id == first_active_bid {
-                    coord_pos = k
-                    break
-                }
-            }
-        }
-    }
-    let ordered: Vec<u64> = [scoped[coord_pos]]
+    let (head_opt, _, _) = resolve_mission_head(m, scoped.view_of())
+    let .Some(head_mi) = head_opt else { return scoped }
+    let ordered: Vec<u64> = []
+    let head_in_scoped: bool = false
     for k in 0u64..scoped.len() {
-        if k != coord_pos {
+        if scoped[k] == head_mi {
+            head_in_scoped = true
+            break
+        }
+    }
+    if head_in_scoped {
+        ordered.push(head_mi)
+    }
+    for k in 0u64..scoped.len() {
+        if scoped[k] != head_mi {
             ordered.push(scoped[k])
         }
     }
@@ -4432,8 +4481,23 @@ priv fn draw_mission_topology(m: VeinModel, meta_indices: [u64], ws_w: f32, _ws_
     let sec_lbl_st: ui.StyleId = v.style(ui.Style {
         color: .Some(muted_readable_col(t)), font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), text_trim: .Cap,
     })
+    let head_cos_lbl_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(tint(t.text_dim_rgb, t.accent_rgb, 65u32)), font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), text_trim: .Cap,
+    })
+    let assign_btn_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(accent_soft_bg(t)),
+        hover_bg: .Some(accent_soft_hover(t)),
+        border: .Some(card_focus_border(t)),
+        border_w: 0.75,
+        color: .Some(col(t.text_rgb)),
+        radius: 4.5,
+        pad: ui.Insets { left: 6.0, top: 2.0, right: 6.0, bottom: 2.0, specified: true },
+        font: ui.Font.sized(9.5, ui.FACE_MEDIUM),
+        text_trim: .Cap,
+    })
 
-    if meta_indices.len() == 0u64 {
+    let (head_opt, head_lbl, is_cos_head) = resolve_mission_head(m, meta_indices)
+    let .Some(coord_mi) = head_opt else {
         let emp_st: ui.StyleId = v.style(ui.Style {
             color: .Some(muted_readable_col(t)), font: ui.Font.sized(12.5, ui.FACE_REGULAR),
         })
@@ -4442,46 +4506,9 @@ priv fn draw_mission_topology(m: VeinModel, meta_indices: [u64], ws_w: f32, _ws_
         }
         return
     }
-
-    // Pick Coordinator: pinned block if present, else first leaf of active window, else first matching pane
-    let coord_pos: u64 = 0u64
-    let is_pinned_coord: bool = false
-    if m.mission_pinned_coord is .Some(pbid) {
-        for k in 0u64..meta_indices.len() {
-            if m.rex.block_meta[meta_indices[k]].block_id == pbid {
-                coord_pos = k
-                is_pinned_coord = true
-                break
-            }
-        }
-    }
-    if !is_pinned_coord {
-        let first_active_bid: str = match m.rex.active_view {
-            .Some(av) => match m.rex.active_window_idx() {
-                .Some(wi) => if !av.windows[wi].slots.is_empty() {
-                    av.windows[wi].slots[0u64].block_id.clone()
-                } else if !av.windows[wi].blocks.is_empty() {
-                    av.windows[wi].blocks[0u64].block_id.clone()
-                } else {
-                    ""
-                },
-                .None => "",
-            },
-            .None => "",
-        }
-        if !first_active_bid.is_empty() {
-            for k in 0u64..meta_indices.len() {
-                if m.rex.block_meta[meta_indices[k]].block_id == first_active_bid {
-                    coord_pos = k
-                    break
-                }
-            }
-        }
-    }
-    let coord_mi: u64 = meta_indices[coord_pos]
     let workers: Vec<u64> = []
     for k in 0u64..meta_indices.len() {
-        if k != coord_pos {
+        if meta_indices[k] != coord_mi {
             workers.push(meta_indices[k])
         }
     }
@@ -4528,9 +4555,15 @@ priv fn draw_mission_topology(m: VeinModel, meta_indices: [u64], ws_w: f32, _ws_
         // Unified scroll container so Coordinator + Bezier curves + Workers scroll together in lockstep!
         v.scroll("m_topo_scroll", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
             v.row("m_topo_inner", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Start }) { mut v =>
-                // Left: Primary / Pinned Coordinator Hub Column
+                // Left: Head (`CoS` / `Global CoS` / Fallback Primary) Hub Column
                 v.col("m_coord_col", ui.Box { w: .Fixed { pt: coord_w }, h: .Hug, gap: 8.0 }) { mut v =>
-                    v.text("c_hdr", if is_pinned_coord { "COORDINATOR (PINNED)" } else { "PRIMARY" }, sec_lbl_st)
+                    v.row("c_hdr_row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("c_hdr", head_lbl, if is_cos_head { head_cos_lbl_st } else { sec_lbl_st })
+                        if !is_cos_head {
+                            v.button_box("c_assign_cos", "Assign CoS", .Hug, .Hug, assign_btn_st, VeinMsg.SetWorkspaceMode(.CoS))
+                            tip_match(m, v.last_id(), "Bind Chief of Staff as Head", "Alt+0", mut tip)
+                        }
+                    }
                     let c_sel: bool = m.mission_selected_block == .Some(m.rex.block_meta[coord_mi].block_id.clone())
                     let c_kb: bool = m.mission_focus_idx == 0u64
                     draw_mission_worker_card(m, coord_mi, true, c_sel, c_kb, coord_w, mut tip, mut v)
@@ -4768,13 +4801,180 @@ priv fn draw_board_lane(
     }
 }
 
+/// Renders the compact `HEAD · CoS` banner card at the top of the Mission Board so the
+/// hierarchy visually reads `HEAD (CoS) -> Workers (Needs Attention | In Flight | Done | Idle)`.
+priv fn draw_mission_board_head_card(
+    m: VeinModel,
+    head_mi: u64,
+    head_lbl: str,
+    is_cos_head: bool,
+    n_att: u64,
+    n_wrk: u64,
+    n_don: u64,
+    n_idl: u64,
+    mut tip: TooltipSlot,
+    mut v: ui.View<VeinMsg>,
+) {
+    let t: VeinThemeConfig = m.theme
+    let bm = m.rex.block_meta[head_mi]
+    let st_s: str = bm.agent_state
+    let is_sel: bool = m.mission_selected_block == .Some(bm.block_id.clone())
+    let matches_filter: bool = mission_matches_filter(st_s, m.mission_filter)
+    let bdr_col: ui.Color = if is_sel {
+        card_focus_border(t)
+    } else if st_s == "blocked" {
+        col_a(0xF59E0Bu32, 0.72)
+    } else if is_cos_head {
+        tint(t.border_rgb, t.accent_rgb, 48u32)
+    } else {
+        col(t.border_rgb)
+    }
+    let card_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(if matches_filter { col(t.card_rgb) } else { col_a(t.card_rgb, 0.72) }),
+        hover_bg: .Some(col(t.surface_rgb)),
+        border: .Some(bdr_col),
+        border_w: if is_sel || is_cos_head { 1.0 } else { 0.75 },
+        radius: 10.0,
+        pad: ui.Insets { left: 12.0, top: 8.0, right: 10.0, bottom: 8.0, specified: true },
+        clip_children: true,
+    })
+    let head_pill_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(if is_cos_head { accent_soft_bg(t) } else { col(t.surface_rgb) }),
+        border: .Some(if is_cos_head { card_focus_border(t) } else { col(t.border_rgb) }),
+        border_w: 0.75,
+        color: .Some(if is_cos_head { tint(t.text_rgb, t.accent_rgb, 24u32) } else { col(t.text_dim_rgb) }),
+        radius: 4.5,
+        pad: ui.Insets { left: 6.0, top: 2.0, right: 6.0, bottom: 2.0, specified: true },
+        font: ui.Font.sized(9.0, ui.FACE_BOLD),
+        text_trim: .Cap,
+    })
+    let ttl_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(col(t.text_rgb)), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), text_trim: .Cap,
+    })
+    let dim_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(muted_readable_col(t)), font: ui.Font.sized(10.5, ui.FACE_REGULAR), text_trim: .Cap,
+    })
+    let btn_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(col(t.surface_rgb)),
+        hover_bg: .Some(col(t.surface_hover_rgb)),
+        border: .Some(col(t.border_rgb)),
+        border_w: 0.75,
+        color: .Some(col(t.text_dim_rgb)),
+        radius: 5.0,
+        pad: ui.Insets { left: 7.0, top: 3.0, right: 7.0, bottom: 3.0, specified: true },
+        font: ui.Font.sized(10.0, ui.FACE_MEDIUM),
+        text_trim: .Cap,
+    })
+    let pri_btn_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(accent_soft_bg(t)),
+        hover_bg: .Some(accent_soft_hover(t)),
+        border: .Some(card_focus_border(t)),
+        border_w: 0.75,
+        color: .Some(col(t.text_rgb)),
+        radius: 5.0,
+        pad: ui.Insets { left: 7.0, top: 3.0, right: 7.0, bottom: 3.0, specified: true },
+        font: ui.Font.sized(10.0, ui.FACE_MEDIUM),
+        text_trim: .Cap,
+    })
+    let win_lbl: str = window_display_name(m.rex, bm.session_id, bm.window_id)
+    let title: str = m.rex.block_display_title(bm.block_id, bm.label)
+    let cwd_s: str = shorten_cwd(bm.pwd, m.home_dir, 36u64)
+    let total_w: u64 = n_att + n_wrk + n_don + n_idl
+    let route_summary: str = "${total_w} workers · ${n_att} attn · ${n_wrk} active · ${n_don} done"
+    let pane_idx_opt: Option<u64> = m.rex.find_pane_idx(bm.block_id)
+
+    v.col("mb_head_wrap", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Center }) { mut v =>
+        v.row("mb_head_card", ui.Box {
+            w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .SpaceBetween, style: card_st,
+        }) { mut v =>
+            v.row("mb_hl", ui.Box {
+                w: .Fill, h: .Hug, gap: 8.0, align: .Center,
+                style: v.style(ui.Style { clip_children: true }),
+            }) { mut v =>
+                v.text("mb_hp", head_lbl, head_pill_st)
+                let h_badge: ProgramBadge = infer_program_badge(bm.app_name, win_lbl, bm.label, title)
+                draw_program_badge(h_badge, 18.0, mut v)
+                v.col("mb_ht", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.row("mb_htr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.text("mb_ttl", truncate_str(title, 34u64), ttl_st)
+                        draw_semantic_status_pill(st_s, bm.agent_progress, t, mut v)
+                    }
+                    let sub: str = if !bm.agent_msg.is_empty() {
+                        "${truncate_str(bm.agent_msg, 52u64)}"
+                    } else if !cwd_s.is_empty() {
+                        cwd_s
+                    } else {
+                        "Chief of Staff dispatching workspace workers"
+                    }
+                    v.text("mb_sub", sub, dim_st)
+                }
+            }
+            v.row("mb_hr", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("mb_sum", route_summary, dim_st)
+                draw_mission_sparkline(
+                    "mb_hsp",
+                    m.rex,
+                    pane_idx_opt,
+                    56.0,
+                    18.0,
+                    t.accent_rgb,
+                    col(t.border_rgb),
+                    st_s == "working",
+                    m.ghost_phase,
+                    0.0,
+                    mut v,
+                )
+                if is_cos_head {
+                    v.button_styled("mb_hflt", if m.cos_floating { "Unfloat" } else { "Float" }, btn_st, VeinMsg.ToggleCosFloat)
+                    tip_match(m, v.last_id(), "Float CoS Panel", "C-S-O", mut tip)
+                } else {
+                    v.button_styled("mb_hasgn", "Assign CoS", btn_st, VeinMsg.SetWorkspaceMode(.CoS))
+                    tip_match(m, v.last_id(), "Bind Chief of Staff as Head", "Alt+0", mut tip)
+                }
+                v.button_styled("mb_hfoc", "Focus", pri_btn_st, VeinMsg.JumpToMetaTerminal(head_mi))
+                tip_match(m, v.last_id(), "Focus Head Terminal", "", mut tip)
+            }
+        }
+        v.on_click(VeinMsg.SelectMissionMeta(head_mi))
+
+        // Subtle connector stem visually mapping `HEAD · CoS` down to the 4 Worker lanes below
+        v.row("mb_stem_top", ui.Box { w: .Fill, h: .Fixed { pt: 6.0 }, align: .Center, justify: .Center }) { mut v =>
+            v.rect("mb_sv", ui.Box {
+                w: .Fixed { pt: 1.5 }, h: .Fixed { pt: 6.0 },
+                style: v.style(ui.Style { bg: .Some(if is_cos_head { col(t.accent_rgb).with_alpha(0.65) } else { col(t.border_rgb) }) }),
+            })
+            v.decorative()
+        }
+        v.row("mb_stem_bar", ui.Box {
+            w: .Fill, h: .Fixed { pt: 1.0 },
+            pad: ui.Insets { left: 48.0, top: 0.0, right: 48.0, bottom: 0.0, specified: true },
+        }) { mut v =>
+            v.rect("mb_sh", ui.Box {
+                w: .Fill, h: .Fixed { pt: 1.0 },
+                style: v.style(ui.Style { bg: .Some(col(t.border_rgb)) }),
+            })
+            v.decorative()
+        }
+        v.spacer("mb_stem_gap", .Fill, .Fixed { pt: 6.0 })
+    }
+}
+
 priv fn draw_mission_board(m: VeinModel, meta_indices: [u64], ws_w: f32, mut tip: TooltipSlot, mut v: ui.View<VeinMsg>) {
+    let (head_opt, head_lbl, is_cos_head) = resolve_mission_head(m, meta_indices)
+    let head_bid: str = match head_opt {
+        .Some(hmi) => m.rex.block_meta[hmi].block_id.clone(),
+        .None => "",
+    }
     let att_ix: Vec<u64> = []
     let wrk_ix: Vec<u64> = []
     let don_ix: Vec<u64> = []
     let idl_ix: Vec<u64> = []
     for k in 0u64..meta_indices.len() {
         let mi: u64 = meta_indices[k]
+        // Proper Head -> Workers mapping: keep the Head CoS strictly at the top, never duplicated inside worker lanes.
+        if !head_bid.is_empty() && m.rex.block_meta[mi].block_id == head_bid {
+            continue
+        }
         let st: str = m.rex.block_meta[mi].agent_state
         if st == "blocked" || st == "error" {
             att_ix.push(mi)
@@ -4792,11 +4992,27 @@ priv fn draw_mission_board(m: VeinModel, meta_indices: [u64], ws_w: f32, mut tip
     let lane_w_est: f32 = (board_w - 24.0) / 4.0
 
     v.row("m_board_wrap", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
-        v.row("m_board", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
-            draw_board_lane(m, "ln_att", "Needs Attention", 0xF59E0Bu32, att_ix.view_of(), "attention", lane_w_est, mut v)
-            draw_board_lane(m, "ln_wrk", "In Flight", m.theme.accent_rgb, wrk_ix.view_of(), "in_flight", lane_w_est, mut v)
-            draw_board_lane(m, "ln_don", "Done", 0x34D399u32, don_ix.view_of(), "done", lane_w_est, mut v)
-            draw_board_lane(m, "ln_idl", "Idle", 0x636778u32, idl_ix.view_of(), "idle", lane_w_est, mut v)
+        v.col("m_board_col", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            if head_opt is .Some(head_mi) {
+                draw_mission_board_head_card(
+                    m,
+                    head_mi,
+                    head_lbl,
+                    is_cos_head,
+                    att_ix.len(),
+                    wrk_ix.len(),
+                    don_ix.len(),
+                    idl_ix.len(),
+                    mut tip,
+                    mut v,
+                )
+            }
+            v.row("m_board", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+                draw_board_lane(m, "ln_att", "Needs Attention", 0xF59E0Bu32, att_ix.view_of(), "attention", lane_w_est, mut v)
+                draw_board_lane(m, "ln_wrk", "In Flight", m.theme.accent_rgb, wrk_ix.view_of(), "in_flight", lane_w_est, mut v)
+                draw_board_lane(m, "ln_don", "Done", 0x34D399u32, don_ix.view_of(), "done", lane_w_est, mut v)
+                draw_board_lane(m, "ln_idl", "Idle", 0x636778u32, idl_ix.view_of(), "idle", lane_w_est, mut v)
+            }
         }
         if m.mission_selected_block is .Some(sel_bid) {
             v.spacer("mb_insp_gap", .Fixed { pt: 8.0 }, .Fill)
@@ -6693,7 +6909,7 @@ priv fn draw_cos_view(m: VeinModel, ws_w: f32, ws_h: f32, mut tip: TooltipSlot, 
                     v.row("cos_flt_btn", ui.Box {
                         w: .Hug, h: .Fixed { pt: 21.0 }, gap: 5.0, align: .Center, style: hdr_pri_st,
                     }) { mut v =>
-                        tip_match(m, v.scope_id(), "Float CoS over Terminals", "C-S-O", mut tip)
+                        tip_match(m, v.scope_id(), "Float CoS over Workers", "C-S-O", mut tip)
                         draw_icon_float_pip(col(t.text_rgb), mut v)
                         v.text("fl_t", "Float", v.style(ui.Style {
                             color: .Some(col(t.text_rgb)), font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), text_trim: .Cap,

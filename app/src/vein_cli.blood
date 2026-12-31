@@ -126,7 +126,7 @@ Drive or inspect the live Vein window without restarting terminals:
 ```sh
 vein ctl ping
 vein ctl inspect
-vein ctl view terminals          # Terminals | Mission | Logs
+vein ctl view workers            # CoS | Workers | Mission | Logs (alias: terminals)
 vein ctl view mission
 vein ctl mission topology        # Topology | Board
 vein ctl view logs
