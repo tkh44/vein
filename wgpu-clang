@@ -1,3 +1,51 @@
 #!/bin/sh
+set -eu
 prefix="${WGPU_PREFIX:-${WGPU_HOME:-$HOME/.local/wgpu-native}}"
-exec clang -DUI_LINUX_HAS_WGPU=1 -isystem "$prefix/include" -L"$prefix/lib" -Wl,-rpath,'$ORIGIN' -Wl,-rpath,"$prefix/lib" "$@"
+
+cc="${WGPU_CLANG:-}"
+if [ -z "$cc" ]; then
+    cc="clang"
+    major="$(clang --version 2>/dev/null | sed -n 's/.*clang version \([0-9][0-9]*\).*/\1/p' | head -n 1)"
+    if [ -z "$major" ] || [ "$major" -lt 19 ] 2>/dev/null; then
+        for cand in clang-21 clang-20 clang-19; do
+            if command -v "$cand" >/dev/null 2>&1; then
+                cc="$cand"
+                break
+            fi
+        done
+    fi
+fi
+
+is_compile_only=0
+has_c_input=0
+has_std=0
+prev_was_x=0
+for arg in "$@"; do
+    if [ "$prev_was_x" -eq 1 ]; then
+        case "$arg" in
+            c|c-header) has_c_input=1 ;;
+        esac
+        prev_was_x=0
+        continue
+    fi
+    case "$arg" in
+        -x) prev_was_x=1 ;;
+        -xc|-xc-header) has_c_input=1 ;;
+        -c|-E|-S|-fsyntax-only) is_compile_only=1 ;;
+        -std=*) has_std=1 ;;
+        *.c) has_c_input=1 ;;
+    esac
+done
+
+if [ "$is_compile_only" -eq 1 ]; then
+    if [ "$has_c_input" -eq 1 ] && [ "$has_std" -eq 0 ]; then
+        exec "$cc" -std=c23 -DUI_LINUX_HAS_WGPU=1 -isystem "$prefix/include" "$@"
+    fi
+    exec "$cc" -DUI_LINUX_HAS_WGPU=1 -isystem "$prefix/include" "$@"
+fi
+
+if [ "$has_c_input" -eq 1 ] && [ "$has_std" -eq 0 ]; then
+    exec "$cc" -std=c23 -DUI_LINUX_HAS_WGPU=1 -isystem "$prefix/include" -L"$prefix/lib" -Wl,-rpath,'$ORIGIN' -Wl,-rpath,"$prefix/lib" "$@"
+fi
+
+exec "$cc" -DUI_LINUX_HAS_WGPU=1 -isystem "$prefix/include" -L"$prefix/lib" -Wl,-rpath,'$ORIGIN' -Wl,-rpath,"$prefix/lib" "$@"

@@ -17,12 +17,42 @@ pub const SCROLL_PILL_H_PT: f32 = 24.0
 pub const SCROLL_PILL_MARGIN_PT: f32 = 12.0
 pub const VEIN_STATUS_BANNER_H_PT: f32 = 32.0
 pub const VEIN_CTX_MENU_COUNT: u64 = 12u64
+pub const COS_DEFAULT_W_PT: f32 = 460.0
+pub const COS_DEFAULT_H_PT: f32 = 320.0
+pub const COS_MIN_W_PT: f32 = 320.0
+pub const COS_MAX_W_PT: f32 = 920.0
+pub const COS_MIN_H_PT: f32 = 200.0
+pub const COS_MAX_H_PT: f32 = 720.0
+pub const COS_MARGIN_PT: f32 = 12.0
+pub const COS_HEADER_H_PT: f32 = 30.0
+pub const COS_PILL_W_PT: f32 = 176.0
+pub const COS_PILL_H_PT: f32 = 32.0
+pub const COS_GRIP_SIZE_PT: f32 = 14.0
+pub const COS_RAIL_W_PT: f32 = 236.0
 
 @derive(Copy, Eq)
 pub enum VeinWorkspaceMode {
+    CoS,
     Terminals,
     Mission,
     Logs,
+}
+
+@derive(Copy, Eq)
+pub enum CosCorner {
+    BottomRight,
+    BottomLeft,
+    TopRight,
+    TopLeft,
+}
+
+@derive(Copy, Eq)
+pub enum CosAgentKind {
+    Agy,
+    Claude,
+    Codex,
+    Omp,
+    Shell,
 }
 
 @derive(Copy, Eq)
@@ -67,6 +97,17 @@ pub enum VeinMsg {
     SetWatchGrouping(bool),
     SetWorkspaceMode(VeinWorkspaceMode),
     SetSessionWorkspaceMode(u64, VeinWorkspaceMode),
+    // Chief of Staff (CoS) per-workspace & floating PiP
+    ToggleCosFloat,
+    SetCosFloat(bool),
+    ToggleCosCollapse,
+    SetCosCorner(CosCorner),
+    SpawnCosAgent(CosAgentKind),
+    PinMetaAsCos(u64),
+    PinPaneAsCos(u64),
+    UnpinActiveCos,
+    OpenGlobalCos,
+    FocusCosPane,
     SetMissionTab(VeinMissionTab),
     OpenMissionBoard,
     ToggleMissionScope,
@@ -176,6 +217,19 @@ pub struct VeinModel {
     pub watch_mode: bool,
     pub watch_by_session: bool,
     pub workspace_mode: VeinWorkspaceMode,
+    pub cos_floating: bool,
+    pub cos_collapsed: bool,
+    pub cos_corner: CosCorner,
+    pub cos_w: f32,
+    pub cos_h: f32,
+    pub cos_drag_x: f32,
+    pub cos_drag_y: f32,
+    pub cos_dragging: bool,
+    pub cos_resizing: bool,
+    pub cos_bindings: Vec<str>,
+    pub global_cos_block: str,
+    pub cos_global_active: bool,
+    pub cos_pane_focused: bool,
     pub mission_tab: VeinMissionTab,
     pub mission_all_sessions: bool,
     pub mission_filter: VeinMissionFilter,
@@ -264,10 +318,203 @@ pub fn vein_has_overlay(m: VeinModel) -> bool {
 
 pub fn vein_workspace_mode_str(mode: VeinWorkspaceMode) -> str {
     match mode {
+        .CoS => "cos",
         .Terminals => "terminals",
         .Mission => "mission",
         .Logs => "logs",
     }
+}
+
+pub fn cos_corner_to_str(c: CosCorner) -> str {
+    match c {
+        .BottomRight => "br",
+        .BottomLeft => "bl",
+        .TopRight => "tr",
+        .TopLeft => "tl",
+    }
+}
+
+pub fn cos_corner_from_str(s: str) -> CosCorner {
+    let k: str = std.text.trim(s)
+    if k == "bl" || k == "bottom-left" || k == "bottom_left" { return .BottomLeft }
+    if k == "tr" || k == "top-right" || k == "top_right" { return .TopRight }
+    if k == "tl" || k == "top-left" || k == "top_left" { return .TopLeft }
+    .BottomRight
+}
+
+pub fn cos_agent_kind_str(k: CosAgentKind) -> str {
+    match k {
+        .Agy => "agy",
+        .Claude => "claude",
+        .Codex => "codex",
+        .Omp => "omp",
+        .Shell => "shell",
+    }
+}
+
+priv fn cos_binding_match(entry: str, session_id: str) -> Option<str> {
+    if session_id.is_empty() { return .None }
+    let eb: Vec<u8> = std.bytes.of_str(entry)
+    let sb: Vec<u8> = std.bytes.of_str(session_id)
+    if eb.len() <= sb.len() + 1u64 {
+        return .None
+    }
+    for i in 0u64..sb.len() {
+        if eb[i] != sb[i] {
+            return .None
+        }
+    }
+    if eb[sb.len()] != 61u8 { // '='
+        return .None
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(eb.len() - sb.len() - 1u64)
+    for i in (sb.len() + 1u64)..eb.len() {
+        out.push_byte(eb[i])
+    }
+    let bid: str = std.text.trim(out.to_str() catch { _ => "" })
+    if bid.is_empty() { .None } else { .Some(bid) }
+}
+
+/// Resolves the Chief of Staff `block_id` bound to `session_id` (explicit `cos_bindings` first,
+/// then auto-discovered via `RexClient.find_auto_cos_block`).
+pub fn vein_cos_bound_block(m: VeinModel, session_id: str) -> Option<str> {
+    if session_id.is_empty() { return .None }
+    for i in 0u64..m.cos_bindings.len() {
+        if cos_binding_match(m.cos_bindings[i], session_id) is .Some(bid) {
+            if m.rex.block_meta.is_empty()
+                || (m.rex.find_block_meta_idx(bid) is .Some(_))
+                || (m.rex.find_pane_idx(bid) is .Some(_))
+            {
+                return .Some(bid)
+            }
+        }
+    }
+    m.rex.find_auto_cos_block(session_id)
+}
+
+/// Active Chief of Staff `block_id` (`global_cos_block` when `cos_global_active`, else active workspace's CoS).
+pub fn vein_cos_active_block(m: VeinModel) -> Option<str> {
+    if m.cos_global_active {
+        let g: str = std.text.trim(m.global_cos_block)
+        if !g.is_empty() {
+            return .Some(g)
+        }
+        return .None
+    }
+    match m.rex.active_session_id() {
+        .Some(sid) => vein_cos_bound_block(m, sid),
+        .None => .None,
+    }
+}
+
+/// Exact outer rectangle of the expanded Orca-style floating CoS panel (clamped inside workspace,
+/// magnetically snapped to `cos_corner` with `12pt` margin, or following `(cos_drag_x, cos_drag_y)` while dragging).
+pub fn vein_cos_float_rect(m: VeinModel) -> ui.Rect {
+    let (ws_x, ws_y, ws_w, ws_h) = vein_workspace_origin(m)
+    let avail_w: f32 = if ws_w > COS_MARGIN_PT * 2.0 + 160.0 { ws_w - COS_MARGIN_PT * 2.0 } else if ws_w > 8.0 { ws_w - 8.0 } else { 1.0 }
+    let avail_h: f32 = if ws_h > COS_MARGIN_PT * 2.0 + 120.0 { ws_h - COS_MARGIN_PT * 2.0 } else if ws_h > 8.0 { ws_h - 8.0 } else { 1.0 }
+    let raw_w: f32 = if std.f32.is_finite(m.cos_w) && m.cos_w > 0.0 { m.cos_w } else { COS_DEFAULT_W_PT }
+    let raw_h: f32 = if std.f32.is_finite(m.cos_h) && m.cos_h > 0.0 { m.cos_h } else { COS_DEFAULT_H_PT }
+    let cl_w: f32 = if raw_w < COS_MIN_W_PT { COS_MIN_W_PT } else if raw_w > COS_MAX_W_PT { COS_MAX_W_PT } else { raw_w }
+    let cl_h: f32 = if raw_h < COS_MIN_H_PT { COS_MIN_H_PT } else if raw_h > COS_MAX_H_PT { COS_MAX_H_PT } else { raw_h }
+    let w: f32 = if cl_w < avail_w { cl_w } else { avail_w }
+    let h: f32 = if cl_h < avail_h { cl_h } else { avail_h }
+
+    let min_x: f32 = ws_x + COS_MARGIN_PT
+    let max_x: f32 = if ws_x + ws_w - COS_MARGIN_PT - w > min_x { ws_x + ws_w - COS_MARGIN_PT - w } else { min_x }
+    let min_y: f32 = ws_y + COS_MARGIN_PT
+    let max_y: f32 = if ws_y + ws_h - COS_MARGIN_PT - h > min_y { ws_y + ws_h - COS_MARGIN_PT - h } else { min_y }
+
+    let (x, y) = if m.cos_dragging && std.f32.is_finite(m.cos_drag_x) && std.f32.is_finite(m.cos_drag_y) {
+        let cx: f32 = if m.cos_drag_x < min_x { min_x } else if m.cos_drag_x > max_x { max_x } else { m.cos_drag_x }
+        let cy: f32 = if m.cos_drag_y < min_y { min_y } else if m.cos_drag_y > max_y { max_y } else { m.cos_drag_y }
+        (cx, cy)
+    } else {
+        match m.cos_corner {
+            .BottomRight => (max_x, max_y),
+            .BottomLeft => (min_x, max_y),
+            .TopRight => (max_x, min_y),
+            .TopLeft => (min_x, min_y),
+        }
+    }
+    ui.Rect { x, y, w, h }
+}
+
+/// Compact corner pill rectangle when floating CoS is collapsed.
+pub fn vein_cos_pill_rect(m: VeinModel) -> ui.Rect {
+    let (ws_x, ws_y, ws_w, ws_h) = vein_workspace_origin(m)
+    let avail_w: f32 = if ws_w > COS_MARGIN_PT * 2.0 + 96.0 { ws_w - COS_MARGIN_PT * 2.0 } else if ws_w > 8.0 { ws_w - 8.0 } else { 1.0 }
+    let w: f32 = if COS_PILL_W_PT < avail_w { COS_PILL_W_PT } else { avail_w }
+    let h: f32 = if COS_PILL_H_PT < ws_h { COS_PILL_H_PT } else { ws_h }
+    let min_x: f32 = ws_x + COS_MARGIN_PT
+    let max_x: f32 = if ws_x + ws_w - COS_MARGIN_PT - w > min_x { ws_x + ws_w - COS_MARGIN_PT - w } else { min_x }
+    let min_y: f32 = ws_y + COS_MARGIN_PT
+    let max_y: f32 = if ws_y + ws_h - COS_MARGIN_PT - h > min_y { ws_y + ws_h - COS_MARGIN_PT - h } else { min_y }
+    let (x, y) = match m.cos_corner {
+        .BottomRight => (max_x, max_y),
+        .BottomLeft => (min_x, max_y),
+        .TopRight => (max_x, min_y),
+        .TopLeft => (min_x, min_y),
+    }
+    ui.Rect { x, y, w, h }
+}
+
+/// 30pt draggable titlebar rectangle of the expanded floating CoS panel.
+pub fn vein_cos_header_rect(m: VeinModel) -> ui.Rect {
+    let r: ui.Rect = vein_cos_float_rect(m)
+    let inset: f32 = PANE_CARD_BORDER_PT
+    let w: f32 = if r.w > inset * 2.0 { r.w - inset * 2.0 } else { 0.0 }
+    let avail_h: f32 = if r.h > inset * 2.0 { r.h - inset * 2.0 } else { 0.0 }
+    let h: f32 = if COS_HEADER_H_PT < avail_h { COS_HEADER_H_PT } else { avail_h }
+    ui.Rect { x: r.x + inset, y: r.y + inset, w, h }
+}
+
+/// 14x14pt resize grip rectangle on the inner corner facing workspace center (top-left when BottomRight, etc.).
+pub fn vein_cos_resize_grip_rect(m: VeinModel) -> ui.Rect {
+    let r: ui.Rect = vein_cos_float_rect(m)
+    let g: f32 = COS_GRIP_SIZE_PT
+    let (gx, gy) = match m.cos_corner {
+        .BottomRight => (r.x, r.y),
+        .BottomLeft => (r.x + r.w - g, r.y),
+        .TopRight => (r.x, r.y + r.h - g),
+        .TopLeft => (r.x + r.w - g, r.y + r.h - g),
+    }
+    ui.Rect { x: gx, y: gy, w: g, h: g }
+}
+
+/// Nearest of the 4 workspace corners for magnetic snap on drag release.
+pub fn vein_cos_snap_corner(m: VeinModel, x: f32, y: f32) -> CosCorner {
+    let (ws_x, ws_y, ws_w, ws_h) = vein_workspace_origin(m)
+    let cx: f32 = ws_x + ws_w * 0.5
+    let cy: f32 = ws_y + ws_h * 0.5
+    let right: bool = x >= cx
+    let bottom: bool = y >= cy
+    if right && bottom { return .BottomRight }
+    if !right && bottom { return .BottomLeft }
+    if right && !bottom { return .TopRight }
+    .TopLeft
+}
+
+/// Exact GPU terminal viewport rectangle for CoS in either full-canvas `.CoS` mode OR expanded floating PiP.
+/// Returns `.None` when CoS is hidden, collapsed, or unbound.
+pub fn vein_cos_term_rect(m: VeinModel) -> Option<ui.Rect> {
+    let .Some(_) = vein_cos_active_block(m) else { return .None }
+    if m.workspace_mode is .CoS {
+        let (ws_x, ws_y, ws_w, ws_h) = vein_workspace_origin(m)
+        let card_w: f32 = if ws_w >= 640.0 { ws_w - COS_RAIL_W_PT - 8.0 } else { ws_w }
+        let inset: f32 = PANE_CARD_BORDER_PT
+        let tw: f32 = if card_w > inset * 2.0 + 1.0 { card_w - inset * 2.0 } else { 1.0 }
+        let th: f32 = if ws_h > inset * 2.0 + COS_HEADER_H_PT + 1.0 { ws_h - inset * 2.0 - COS_HEADER_H_PT } else { 1.0 }
+        return .Some(ui.Rect { x: ws_x + inset, y: ws_y + inset + COS_HEADER_H_PT, w: tw, h: th })
+    }
+    if m.cos_floating && !m.cos_collapsed {
+        let r: ui.Rect = vein_cos_float_rect(m)
+        let inset: f32 = PANE_CARD_BORDER_PT
+        let tw: f32 = if r.w > inset * 2.0 + 1.0 { r.w - inset * 2.0 } else { 1.0 }
+        let th: f32 = if r.h > inset * 2.0 + COS_HEADER_H_PT + 1.0 { r.h - inset * 2.0 - COS_HEADER_H_PT } else { 1.0 }
+        return .Some(ui.Rect { x: r.x + inset, y: r.y + inset + COS_HEADER_H_PT, w: tw, h: th })
+    }
+    .None
 }
 
 pub fn vein_mission_tab_str(tab: VeinMissionTab) -> str {
@@ -1023,6 +1270,14 @@ priv fn session_needs_attention(rc: RexClient, active_sid: str) -> bool {
 priv fn builtin_palette_items() -> Vec<PaletteItem> {
     [
         PaletteItem { id: 0u64, title: "Switch Session / Project...", category: "Session", shortcut: "C-S-K", msg: .OpenSwitcher },
+        PaletteItem { id: 44u64, title: "View: Chief of Staff (CoS)", category: "CoS", shortcut: "Alt+0", msg: .SetWorkspaceMode(.CoS) },
+        PaletteItem { id: 45u64, title: "CoS: Toggle Floating Panel", category: "CoS", shortcut: "C-S-O", msg: .ToggleCosFloat },
+        PaletteItem { id: 46u64, title: "CoS: Collapse / Expand Corner Pill", category: "CoS", shortcut: "", msg: .ToggleCosCollapse },
+        PaletteItem { id: 47u64, title: "CoS: Open Global Chief of Staff", category: "CoS", shortcut: "", msg: .OpenGlobalCos },
+        PaletteItem { id: 48u64, title: "CoS: Snap Bottom-Right", category: "CoS", shortcut: "", msg: .SetCosCorner(.BottomRight) },
+        PaletteItem { id: 49u64, title: "CoS: Snap Bottom-Left", category: "CoS", shortcut: "", msg: .SetCosCorner(.BottomLeft) },
+        PaletteItem { id: 50u64, title: "CoS: Snap Top-Right", category: "CoS", shortcut: "", msg: .SetCosCorner(.TopRight) },
+        PaletteItem { id: 51u64, title: "CoS: Snap Top-Left", category: "CoS", shortcut: "", msg: .SetCosCorner(.TopLeft) },
         PaletteItem { id: 1u64, title: "View: Terminals Workspace", category: "View", shortcut: "Alt+1", msg: .SetWorkspaceMode(.Terminals) },
         PaletteItem { id: 2u64, title: "View: Mission Control (Topology)", category: "View", shortcut: "Alt+2", msg: .SetWorkspaceMode(.Mission) },
         PaletteItem { id: 34u64, title: "View: Mission Board (Kanban)", category: "View", shortcut: "", msg: .OpenMissionBoard },
@@ -1397,6 +1652,89 @@ priv fn draw_icon_down_arrow(ink: ui.Color, mut v: ui.View<VeinMsg>) {
         c.line(ui.canvas.Pt.new(5.0, 1.6), ui.canvas.Pt.new(5.0, 8.2), st)
         c.line(ui.canvas.Pt.new(2.4, 5.6), ui.canvas.Pt.new(5.0, 8.2), st)
         c.line(ui.canvas.Pt.new(7.6, 5.6), ui.canvas.Pt.new(5.0, 8.2), st)
+    })
+    v.decorative()
+}
+
+priv fn draw_icon_minimize(ink: ui.Color, mut v: ui.View<VeinMsg>) {
+    let st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: 1.3, ink, caps: ui.CAP_ROUND }
+    v.canvas_static("ic_min", ui.Size.new(10.0, 10.0), |mut c| {
+        c.line(ui.canvas.Pt.new(2.0, 5.4), ui.canvas.Pt.new(8.0, 5.4), st)
+    })
+    v.decorative()
+}
+
+priv fn draw_icon_expand_up(ink: ui.Color, mut v: ui.View<VeinMsg>) {
+    let st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: 1.3, ink, caps: ui.CAP_ROUND }
+    v.canvas_static("ic_up", ui.Size.new(10.0, 10.0), |mut c| {
+        c.line(ui.canvas.Pt.new(2.2, 6.4), ui.canvas.Pt.new(5.0, 3.4), st)
+        c.line(ui.canvas.Pt.new(5.0, 3.4), ui.canvas.Pt.new(7.8, 6.4), st)
+    })
+    v.decorative()
+}
+
+priv fn draw_icon_float_pip(ink: ui.Color, mut v: ui.View<VeinMsg>) {
+    let st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: 1.15, ink, caps: ui.CAP_ROUND }
+    v.canvas_static("ic_pip", ui.Size.new(12.0, 10.0), |mut c| {
+        c.line(ui.canvas.Pt.new(1.5, 1.5), ui.canvas.Pt.new(10.5, 1.5), st)
+        c.line(ui.canvas.Pt.new(10.5, 1.5), ui.canvas.Pt.new(10.5, 8.5), st)
+        c.line(ui.canvas.Pt.new(10.5, 8.5), ui.canvas.Pt.new(1.5, 8.5), st)
+        c.line(ui.canvas.Pt.new(1.5, 8.5), ui.canvas.Pt.new(1.5, 1.5), st)
+        c.line(ui.canvas.Pt.new(5.6, 4.8), ui.canvas.Pt.new(9.2, 4.8), st)
+        c.line(ui.canvas.Pt.new(9.2, 4.8), ui.canvas.Pt.new(9.2, 7.2), st)
+        c.line(ui.canvas.Pt.new(9.2, 7.2), ui.canvas.Pt.new(5.6, 7.2), st)
+        c.line(ui.canvas.Pt.new(5.6, 7.2), ui.canvas.Pt.new(5.6, 4.8), st)
+    })
+    v.decorative()
+}
+
+priv fn draw_cos_corner_dots(corner: CosCorner, active_col: ui.Color, dim_col: ui.Color, mut v: ui.View<VeinMsg>) {
+    let tl_st: ui.StyleId = v.style(ui.Style { bg: .Some(if corner is .TopLeft { active_col } else { dim_col }), radius: 1.0 })
+    let tr_st: ui.StyleId = v.style(ui.Style { bg: .Some(if corner is .TopRight { active_col } else { dim_col }), radius: 1.0 })
+    let bl_st: ui.StyleId = v.style(ui.Style { bg: .Some(if corner is .BottomLeft { active_col } else { dim_col }), radius: 1.0 })
+    let br_st: ui.StyleId = v.style(ui.Style { bg: .Some(if corner is .BottomRight { active_col } else { dim_col }), radius: 1.0 })
+    v.col("cos_cdots", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+        v.row("cd_t", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+            v.rect("tl", ui.Box { w: .Fixed { pt: 2.2 }, h: .Fixed { pt: 2.2 }, style: tl_st })
+            v.decorative()
+            v.rect("tr", ui.Box { w: .Fixed { pt: 2.2 }, h: .Fixed { pt: 2.2 }, style: tr_st })
+            v.decorative()
+        }
+        v.row("cd_b", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+            v.rect("bl", ui.Box { w: .Fixed { pt: 2.2 }, h: .Fixed { pt: 2.2 }, style: bl_st })
+            v.decorative()
+            v.rect("br", ui.Box { w: .Fixed { pt: 2.2 }, h: .Fixed { pt: 2.2 }, style: br_st })
+            v.decorative()
+        }
+    }
+    v.decorative()
+}
+
+priv fn draw_cos_resize_grip(corner: CosCorner, ink: ui.Color, mut v: ui.View<VeinMsg>) {
+    let st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: 1.1, ink, caps: ui.CAP_ROUND }
+    v.canvas_static("cos_grip", ui.Size.new(COS_GRIP_SIZE_PT, COS_GRIP_SIZE_PT), |mut c| {
+        match corner {
+            .BottomRight => {
+                // Inner corner is top-left
+                c.line(ui.canvas.Pt.new(3.0, 9.5), ui.canvas.Pt.new(9.5, 3.0), st)
+                c.line(ui.canvas.Pt.new(3.0, 6.2), ui.canvas.Pt.new(6.2, 3.0), st)
+            }
+            .BottomLeft => {
+                // Inner corner is top-right
+                c.line(ui.canvas.Pt.new(4.5, 3.0), ui.canvas.Pt.new(11.0, 9.5), st)
+                c.line(ui.canvas.Pt.new(7.8, 3.0), ui.canvas.Pt.new(11.0, 6.2), st)
+            }
+            .TopRight => {
+                // Inner corner is bottom-left
+                c.line(ui.canvas.Pt.new(3.0, 4.5), ui.canvas.Pt.new(9.5, 11.0), st)
+                c.line(ui.canvas.Pt.new(3.0, 7.8), ui.canvas.Pt.new(6.2, 11.0), st)
+            }
+            .TopLeft => {
+                // Inner corner is bottom-right
+                c.line(ui.canvas.Pt.new(4.5, 11.0), ui.canvas.Pt.new(11.0, 4.5), st)
+                c.line(ui.canvas.Pt.new(7.8, 11.0), ui.canvas.Pt.new(11.0, 7.8), st)
+            }
+        }
     })
     v.decorative()
 }
@@ -1978,16 +2316,34 @@ priv fn draw_semantic_status_pill(state: str, prog: Option<u8>, t: VeinThemeConf
     v.text("sp_lbl", lbl, st)
 }
 
-/// Per-workspace 3-mode Switcher (`Term | Mission | Logs`) rendered directly beneath every expanded workspace header.
+priv fn cos_state_dot_color(m: VeinModel, session_id: str, t: VeinThemeConfig) -> Option<ui.Color> {
+    let bid_opt: Option<str> = if m.cos_global_active && !m.global_cos_block.is_empty() && (m.rex.active_session_id() == .Some(session_id.clone())) {
+        .Some(m.global_cos_block.clone())
+    } else {
+        vein_cos_bound_block(m, session_id)
+    }
+    let .Some(bid) = bid_opt else { return .None }
+    let st: str = m.rex.block_agent_state(bid)
+    if st == "working" { return .Some(col(t.accent_hover_rgb)) }
+    if st == "blocked" { return .Some(col(0xF59E0Bu32)) }
+    if st == "error" { return .Some(col(0xF07188u32)) }
+    if st == "done" { return .Some(col(0x34D399u32)) }
+    .Some(col(t.text_muted_rgb).with_alpha(0.75))
+}
+
+/// Per-workspace 4-mode Switcher (`CoS | Term | Mission | Logs`) rendered directly beneath every expanded workspace header.
 priv fn draw_session_mode_switcher(
     m: VeinModel,
     si: u64,
+    session_id: str,
     has_att: bool,
     is_active_session: bool,
     mut tip: TooltipSlot,
     mut v: ui.View<VeinMsg>,
 ) {
     let t: VeinThemeConfig = m.theme
+    let cos_dot: Option<ui.Color> = cos_state_dot_color(m, session_id, t)
+    let is_cos_on: bool = is_active_session && (m.workspace_mode is .CoS)
     let wrap_st: ui.StyleId = v.style(ui.Style {
         bg: .Some(if is_active_session { col(t.bg_rgb) } else { col_a(t.bg_rgb, 0.55) }),
         border: .Some(if is_active_session { col(t.border_rgb) } else { col_a(t.border_rgb, 0.55) }),
@@ -1999,8 +2355,8 @@ priv fn draw_session_mode_switcher(
         bg: .Some(col(t.surface_hover_rgb)),
         color: .Some(col(t.text_rgb)),
         radius: 5.0,
-        pad: ui.Insets { left: 5.0, top: 3.0, right: 5.0, bottom: 3.0, specified: true },
-        font: ui.Font.aligned(10.0, ui.FACE_MEDIUM, .Center),
+        pad: ui.Insets { left: 3.0, top: 3.0, right: 3.0, bottom: 3.0, specified: true },
+        font: ui.Font.aligned(9.5, ui.FACE_MEDIUM, .Center),
         text_trim: .Cap,
     })
     let off_st: ui.StyleId = v.style(ui.Style {
@@ -2009,16 +2365,21 @@ priv fn draw_session_mode_switcher(
         color: .Some(if is_active_session { muted_readable_col(t) } else { muted_readable_col(t).with_alpha(0.82) }),
         hover_color: .Some(col(t.text_dim_rgb)),
         radius: 5.0,
-        pad: ui.Insets { left: 5.0, top: 3.0, right: 5.0, bottom: 3.0, specified: true },
-        font: ui.Font.aligned(10.0, ui.FACE_REGULAR, .Center),
+        pad: ui.Insets { left: 3.0, top: 3.0, right: 3.0, bottom: 3.0, specified: true },
+        font: ui.Font.aligned(9.5, ui.FACE_REGULAR, .Center),
+        text_trim: .Cap,
+    })
+    let cos_txt_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(if is_cos_on { col(t.text_rgb) } else if is_active_session { muted_readable_col(t) } else { muted_readable_col(t).with_alpha(0.82) }),
+        font: ui.Font.aligned(9.5, if is_cos_on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, .Center),
         text_trim: .Cap,
     })
     let att_on_st: ui.StyleId = v.style(ui.Style {
         bg: .Some(col(t.surface_hover_rgb)),
         color: .Some(col(0xFBBF24u32)),
         radius: 5.0,
-        pad: ui.Insets { left: 5.0, top: 3.0, right: 5.0, bottom: 3.0, specified: true },
-        font: ui.Font.aligned(10.0, ui.FACE_SEMIBOLD, .Center),
+        pad: ui.Insets { left: 3.0, top: 3.0, right: 3.0, bottom: 3.0, specified: true },
+        font: ui.Font.aligned(9.5, ui.FACE_SEMIBOLD, .Center),
         text_trim: .Cap,
     })
     let att_off_st: ui.StyleId = v.style(ui.Style {
@@ -2026,11 +2387,11 @@ priv fn draw_session_mode_switcher(
         hover_bg: .Some(col(0x332410u32)),
         color: .Some(col(0xFBBF24u32)),
         radius: 5.0,
-        pad: ui.Insets { left: 5.0, top: 3.0, right: 5.0, bottom: 3.0, specified: true },
-        font: ui.Font.aligned(10.0, ui.FACE_SEMIBOLD, .Center),
+        pad: ui.Insets { left: 3.0, top: 3.0, right: 3.0, bottom: 3.0, specified: true },
+        font: ui.Font.aligned(9.5, ui.FACE_SEMIBOLD, .Center),
         text_trim: .Cap,
     })
-    let mission_lbl: str = if has_att { "Mission !" } else { "Mission" }
+    let mission_lbl: str = if has_att { "Mission!" } else { "Mission" }
     let miss_st: ui.StyleId = if is_active_session && (m.workspace_mode is .Mission) {
         if has_att { att_on_st } else { on_st }
     } else if has_att {
@@ -2039,7 +2400,21 @@ priv fn draw_session_mode_switcher(
         off_st
     }
 
-    v.row("mode_seg_${si}", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: wrap_st }) { mut v =>
+    v.row("mode_seg_${si}", ui.Box { w: .Fill, h: .Hug, gap: 1.5, style: wrap_st }) { mut v =>
+        v.row("m_cos_${si}", ui.Box {
+            w: .Fill, h: .Hug, gap: 3.5, align: .Center, justify: .Center,
+            style: if is_cos_on { on_st } else { off_st },
+        }) { mut v =>
+            tip_match(m, v.scope_id(), "Chief of Staff (C-S-O float)", "Alt+0", mut tip)
+            if cos_dot is .Some(dc) {
+                let d_st: ui.StyleId = v.style(ui.Style { bg: .Some(dc), radius: 2.25 })
+                v.rect("cos_d", ui.Box { w: .Fixed { pt: 4.5 }, h: .Fixed { pt: 4.5 }, style: d_st })
+                v.decorative()
+            }
+            v.text("cos_l", "CoS", cos_txt_st)
+        }
+        v.on_click(VeinMsg.SetSessionWorkspaceMode(si, .CoS))
+
         v.button_box(
             "m_term_${si}",
             "Term",
@@ -2070,11 +2445,13 @@ priv fn draw_session_mode_switcher(
     }
 }
 
-/// Sleek 3-mode Workspace Switcher (`Terminals | Mission | Logs`) for the collapsed topbar.
+/// Sleek 4-mode Workspace Switcher (`CoS | Term | Mission | Logs`) for the collapsed topbar.
 priv fn draw_mode_switcher(m: VeinModel, compact: bool, mut tip: TooltipSlot, mut v: ui.View<VeinMsg>) {
     let t: VeinThemeConfig = m.theme
     let active_sid: str = m.rex.active_session_id() ?? ""
     let has_att: bool = session_needs_attention(m.rex, active_sid)
+    let cos_dot: Option<ui.Color> = cos_state_dot_color(m, active_sid, t)
+    let is_cos_on: bool = m.workspace_mode is .CoS
     let wrap_st: ui.StyleId = v.style(ui.Style {
         bg: .Some(col(t.bg_rgb)),
         border: .Some(col(t.border_rgb)),
@@ -2086,8 +2463,8 @@ priv fn draw_mode_switcher(m: VeinModel, compact: bool, mut tip: TooltipSlot, mu
         bg: .Some(col(t.surface_hover_rgb)),
         color: .Some(col(t.text_rgb)),
         radius: 5.5,
-        pad: ui.Insets { left: if compact { 7.0 } else { 6.0 }, top: 3.5, right: if compact { 7.0 } else { 6.0 }, bottom: 3.5, specified: true },
-        font: ui.Font.aligned(10.5, ui.FACE_MEDIUM, .Center),
+        pad: ui.Insets { left: if compact { 6.5 } else { 5.5 }, top: 3.5, right: if compact { 6.5 } else { 5.5 }, bottom: 3.5, specified: true },
+        font: ui.Font.aligned(10.0, ui.FACE_MEDIUM, .Center),
         text_trim: .Cap,
     })
     let off_st: ui.StyleId = v.style(ui.Style {
@@ -2096,8 +2473,13 @@ priv fn draw_mode_switcher(m: VeinModel, compact: bool, mut tip: TooltipSlot, mu
         color: .Some(muted_readable_col(t)),
         hover_color: .Some(col(t.text_dim_rgb)),
         radius: 5.5,
-        pad: ui.Insets { left: if compact { 7.0 } else { 6.0 }, top: 3.5, right: if compact { 7.0 } else { 6.0 }, bottom: 3.5, specified: true },
-        font: ui.Font.aligned(10.5, ui.FACE_REGULAR, .Center),
+        pad: ui.Insets { left: if compact { 6.5 } else { 5.5 }, top: 3.5, right: if compact { 6.5 } else { 5.5 }, bottom: 3.5, specified: true },
+        font: ui.Font.aligned(10.0, ui.FACE_REGULAR, .Center),
+        text_trim: .Cap,
+    })
+    let cos_txt_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(if is_cos_on { col(t.text_rgb) } else { muted_readable_col(t) }),
+        font: ui.Font.aligned(10.0, if is_cos_on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, .Center),
         text_trim: .Cap,
     })
     let att_st: ui.StyleId = v.style(ui.Style {
@@ -2105,14 +2487,28 @@ priv fn draw_mode_switcher(m: VeinModel, compact: bool, mut tip: TooltipSlot, mu
         hover_bg: .Some(col(0x332410u32)),
         color: .Some(col(0xFBBF24u32)),
         radius: 5.5,
-        pad: ui.Insets { left: if compact { 7.0 } else { 6.0 }, top: 3.5, right: if compact { 7.0 } else { 6.0 }, bottom: 3.5, specified: true },
-        font: ui.Font.aligned(10.5, ui.FACE_SEMIBOLD, .Center),
+        pad: ui.Insets { left: if compact { 6.5 } else { 5.5 }, top: 3.5, right: if compact { 6.5 } else { 5.5 }, bottom: 3.5, specified: true },
+        font: ui.Font.aligned(10.0, ui.FACE_SEMIBOLD, .Center),
         text_trim: .Cap,
     })
     let item_w: ui.Sizing = if compact { .Hug } else { .Fill }
     let mission_lbl: str = if has_att { "Mission !" } else { "Mission" }
 
     v.row("mode_seg", ui.Box { w: if compact { .Hug } else { .Fill }, h: .Hug, gap: 2.0, style: wrap_st }) { mut v =>
+        v.row("ms_cos", ui.Box {
+            w: item_w, h: .Hug, gap: 4.0, align: .Center, justify: .Center,
+            style: if is_cos_on { on_st } else { off_st },
+        }) { mut v =>
+            tip_match(m, v.scope_id(), "Chief of Staff (C-S-O float)", "Alt+0", mut tip)
+            if cos_dot is .Some(dc) {
+                let d_st: ui.StyleId = v.style(ui.Style { bg: .Some(dc), radius: 2.5 })
+                v.rect("cos_d", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: d_st })
+                v.decorative()
+            }
+            v.text("cos_l", "CoS", cos_txt_st)
+        }
+        v.on_click(VeinMsg.SetWorkspaceMode(.CoS))
+
         v.button_box(
             "ms_term",
             "Term",
@@ -2545,9 +2941,9 @@ priv fn draw_sidebar_sessions_tree(m: VeinModel, sb_w: f32, mut tip: TooltipSlot
                 if !is_collapsed {
                     v.row("ws_mode_wrap_${si}", ui.Box {
                         w: .Fill, h: .Hug,
-                        pad: ui.Insets { left: 10.0, top: 2.0, right: 2.0, bottom: 5.0, specified: true },
+                        pad: ui.Insets { left: 6.0, top: 2.0, right: 2.0, bottom: 5.0, specified: true },
                     }) { mut v =>
-                        draw_session_mode_switcher(m, si, s_att_cnt > 0u64, is_act_s, mut tip, mut v)
+                        draw_session_mode_switcher(m, si, s.session_id, s_att_cnt > 0u64, is_act_s, mut tip, mut v)
                     }
 
                     let drew_windows: bool = false
@@ -3950,9 +4346,11 @@ priv fn draw_mission_inspector(m: VeinModel, sel_bid: str, ws_w: f32, mut tip: T
         }
 
         // Quick Action Controls (with two-click Close confirmation)
-        v.row("mi_acts", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        v.row("mi_acts", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
             v.button_styled("a_foc", "Focus", pri_btn_st, VeinMsg.JumpToMetaTerminal(mi))
             tip_match(m, v.last_id(), "Focus Terminal", "", mut tip)
+            v.button_styled("a_cos", "CoS", sec_btn_st, VeinMsg.PinMetaAsCos(mi))
+            tip_match(m, v.last_id(), "Pin as Workspace CoS", "", mut tip)
             v.button_styled("a_zm", "Zoom", sec_btn_st, VeinMsg.ZoomMissionMeta(mi))
             tip_match(m, v.last_id(), "Zoom Pane", "C-S-Z", mut tip)
             v.button_styled("a_sp", "Split", sec_btn_st, VeinMsg.SplitMissionMeta(mi))
@@ -6029,6 +6427,643 @@ priv fn draw_tooltip_pill(m: VeinModel, tip: TooltipSlot, mut v: ui.View<VeinMsg
 }
 
 // ---------------------------------------------------------------------------
+// First-Class Chief of Staff (`CoS`) Full-Canvas View & Orca Floating PiP
+// ---------------------------------------------------------------------------
+
+priv fn cos_status_dot_col(state: str, bound: bool, t: VeinThemeConfig) -> ui.Color {
+    if state == "working" { return col(t.accent_hover_rgb) }
+    if state == "blocked" { return col(0xF59E0Bu32) }
+    if state == "error" { return col(0xF07188u32) }
+    if state == "done" { return col(0x34D399u32) }
+    if bound { return col(t.accent_rgb) }
+    col(t.text_muted_rgb)
+}
+
+priv fn draw_cos_view(m: VeinModel, ws_w: f32, ws_h: f32, mut tip: TooltipSlot, mut v: ui.View<VeinMsg>) {
+    let t: VeinThemeConfig = m.theme
+    let active_sid: str = m.rex.active_session_id() ?? ""
+    let ws_lbl: str = if m.cos_global_active {
+        "Global"
+    } else if !active_sid.is_empty() {
+        session_display_name(m.rex, active_sid)
+    } else {
+        "Workspace"
+    }
+
+    let bid_opt: Option<str> = vein_cos_active_block(m)
+    let ws_panes: Vec<u64> = []
+    for i in 0u64..m.rex.block_meta.len() {
+        let bm = m.rex.block_meta[i]
+        if !m.cos_global_active && !active_sid.is_empty() && bm.session_id != active_sid {
+            continue
+        }
+        if bid_opt is .Some(cbid) && bm.block_id == cbid {
+            continue
+        }
+        ws_panes.push(i)
+    }
+
+    // Unbound onboarding card
+    let .Some(cos_bid) = bid_opt else {
+        let card_w: f32 = if ws_w > 580.0 { 540.0 } else if ws_w > 300.0 { ws_w - 32.0 } else { 280.0 }
+        let card_st: ui.StyleId = v.style(ui.Style {
+            bg: .Some(col(t.card_rgb)),
+            border: .Some(pill_active_border(t)),
+            border_w: 1.0,
+            radius: 12.0,
+            pad: ui.Insets { left: 22.0, top: 20.0, right: 22.0, bottom: 20.0, specified: true },
+            clip_children: true,
+        })
+        let ttl_st: ui.StyleId = v.style(ui.Style {
+            color: .Some(col(t.text_rgb)), font: ui.Font.sized(15.5, ui.FACE_SEMIBOLD), text_trim: .Cap,
+        })
+        let sub_st: ui.StyleId = v.style(ui.Style {
+            color: .Some(muted_readable_col(t)), font: ui.Font.sized(12.0, ui.FACE_REGULAR), text_trim: .Cap,
+        })
+        let sec_st: ui.StyleId = v.style(ui.Style {
+            color: .Some(muted_readable_col(t)), font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), text_trim: .Cap,
+        })
+        let pri_btn_st: ui.StyleId = v.style(ui.Style {
+            bg: .Some(col(t.accent_rgb)),
+            hover_bg: .Some(col(t.accent_hover_rgb)),
+            color: .Some(col(0xFFFFFFu32)),
+            radius: 7.0,
+            pad: ui.Insets { left: 12.0, top: 6.5, right: 12.0, bottom: 6.5, specified: true },
+            font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD),
+            text_trim: .Cap,
+        })
+        let sec_btn_st: ui.StyleId = v.style(ui.Style {
+            bg: .Some(col(t.surface_rgb)),
+            hover_bg: .Some(col(t.surface_hover_rgb)),
+            border: .Some(col(t.border_rgb)),
+            border_w: 0.75,
+            color: .Some(col(t.text_rgb)),
+            radius: 7.0,
+            pad: ui.Insets { left: 11.0, top: 6.5, right: 11.0, bottom: 6.5, specified: true },
+            font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
+            text_trim: .Cap,
+        })
+        let pin_btn_st: ui.StyleId = v.style(ui.Style {
+            bg: .Some(accent_soft_bg(t)),
+            hover_bg: .Some(accent_soft_hover(t)),
+            border: .Some(card_focus_border(t)),
+            border_w: 0.75,
+            color: .Some(col(t.text_rgb)),
+            radius: 5.5,
+            pad: ui.Insets { left: 8.0, top: 3.5, right: 8.0, bottom: 3.5, specified: true },
+            font: ui.Font.sized(10.0, ui.FACE_MEDIUM),
+            text_trim: .Cap,
+        })
+        let row_st: ui.StyleId = v.style(ui.Style {
+            bg: .Some(col(t.bg_rgb)),
+            hover_bg: .Some(col(t.surface_rgb)),
+            border: .Some(col(t.border_rgb)),
+            border_w: 0.75,
+            radius: 8.0,
+            pad: ui.Insets { left: 9.0, top: 6.0, right: 8.0, bottom: 6.0, specified: true },
+            clip_children: true,
+        })
+        let rttl_st: ui.StyleId = v.style(ui.Style {
+            color: .Some(col(t.text_rgb)), font: ui.Font.sized(12.0, ui.FACE_MEDIUM), text_trim: .Cap,
+        })
+        let rcwd_st: ui.StyleId = v.style(ui.Style {
+            color: .Some(muted_readable_col(t)), font: ui.Font.sized(10.5, ui.FACE_REGULAR), text_trim: .Cap,
+        })
+        let line_st: ui.StyleId = v.style(ui.Style { bg: .Some(col(t.border_rgb)) })
+
+        v.col("vein_cos_empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("cos_onb_card", ui.Box { w: .Fixed { pt: card_w }, h: .Hug, gap: 14.0, style: card_st }) { mut v =>
+                v.col("cos_onb_head", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                    v.row("cos_onb_trow", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.row("cos_onb_tl", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            let dot_st: ui.StyleId = v.style(ui.Style { bg: .Some(col(t.accent_rgb)), radius: 4.0 })
+                            v.rect("cos_dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_st })
+                            v.decorative()
+                            v.text("cos_t", "Chief of Staff · ${truncate_str(ws_lbl, 24u64)}", ttl_st)
+                        }
+                        if !m.cos_global_active && !m.global_cos_block.is_empty() {
+                            v.button_styled("cos_oglb", "Global CoS", pin_btn_st, VeinMsg.OpenGlobalCos)
+                            tip_match(m, v.last_id(), "Switch to Global Chief of Staff", "", mut tip)
+                        }
+                    }
+                    v.text("cos_sub", "Async dispatcher scoped to this workspace's panels.", sub_st)
+                }
+
+                v.col("cos_launch", ui.Box { w: .Fill, h: .Hug, gap: 7.0 }) { mut v =>
+                    v.text("cos_ll", "SPAWN DEDICATED CHIEF OF STAFF", sec_st)
+                    v.row("cos_lbtns", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                        v.button_styled("cos_sp_agy", "Antigravity", pri_btn_st, VeinMsg.SpawnCosAgent(.Agy))
+                        tip_match(m, v.last_id(), "Spawn Antigravity CoS Tab", "", mut tip)
+                        v.button_styled("cos_sp_cld", "Claude Code", sec_btn_st, VeinMsg.SpawnCosAgent(.Claude))
+                        tip_match(m, v.last_id(), "Spawn Claude Code CoS Tab", "", mut tip)
+                        v.button_styled("cos_sp_cdx", "Codex", sec_btn_st, VeinMsg.SpawnCosAgent(.Codex))
+                        tip_match(m, v.last_id(), "Spawn Codex CoS Tab", "", mut tip)
+                        v.button_styled("cos_sp_omp", "OMP", sec_btn_st, VeinMsg.SpawnCosAgent(.Omp))
+                        tip_match(m, v.last_id(), "Spawn OMP CoS Tab", "", mut tip)
+                        v.button_styled("cos_sp_sh", "Shell", sec_btn_st, VeinMsg.SpawnCosAgent(.Shell))
+                        tip_match(m, v.last_id(), "Spawn Shell CoS Tab", "", mut tip)
+                    }
+                }
+
+                if !ws_panes.is_empty() {
+                    v.rect("cos_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
+                    v.decorative()
+
+                    v.col("cos_pin_sec", ui.Box { w: .Fill, h: .Hug, gap: 7.0 }) { mut v =>
+                        v.text("cos_pl", "PIN EXISTING PANE · ${ws_panes.len()}", sec_st)
+                        v.scroll("cos_pin_list", ui.Box { w: .Fill, h: .Hug, max_h: 204.0, gap: 5.0 }) { mut v =>
+                            for k in 0u64..ws_panes.len() {
+                                let mi: u64 = ws_panes[k]
+                                let bm = m.rex.block_meta[mi]
+                                let win_lbl: str = window_display_name(m.rex, bm.session_id, bm.window_id)
+                                let raw_t: str = m.rex.block_display_title(bm.block_id, bm.label)
+                                let badge: ProgramBadge = infer_program_badge(bm.app_name, win_lbl, bm.label, raw_t)
+                                let short_dir: str = shorten_cwd(bm.pwd, m.home_dir, 26u64)
+                                v.row_ix(mi + 280_000u64, ui.Box {
+                                    w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween, style: row_st,
+                                }) { mut v =>
+                                    v.row("cpl", ui.Box {
+                                        w: .Fill, h: .Hug, gap: 8.0, align: .Center,
+                                        style: v.style(ui.Style { clip_children: true }),
+                                    }) { mut v =>
+                                        draw_program_badge(badge, 18.0, mut v)
+                                        v.col("cpt", ui.Box { w: .Fill, h: .Hug, gap: 1.5 }) { mut v =>
+                                            v.text("t", truncate_str(raw_t, 34u64), rttl_st)
+                                            if !short_dir.is_empty() {
+                                                v.text("c", short_dir, rcwd_st)
+                                            }
+                                        }
+                                    }
+                                    v.row("cpr", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                                        draw_status_indicator(bm.agent_state, bm.agent_progress, bm.has_bell, t, mut v)
+                                        v.button_styled("pin_b", "Pin", pin_btn_st, VeinMsg.PinMetaAsCos(mi))
+                                        tip_match(m, v.last_id(), "Pin Pane as Chief of Staff", "", mut tip)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    // Bound Full-Canvas CoS Terminal + Right-Hand 236pt Sub-Panels Rail
+    let show_rail: bool = ws_w >= 640.0
+    let card_w: f32 = if show_rail { ws_w - COS_RAIL_W_PT - 8.0 } else { ws_w }
+    let inner_h: f32 = if ws_h > PANE_CARD_BORDER_PT * 2.0 + COS_HEADER_H_PT + 1.0 {
+        ws_h - PANE_CARD_BORDER_PT * 2.0 - COS_HEADER_H_PT
+    } else {
+        1.0
+    }
+    let cos_state: str = m.rex.block_agent_state(cos_bid)
+    let cos_prog: Option<u8> = m.rex.block_agent_progress(cos_bid)
+    let cos_title: str = m.rex.block_display_title(cos_bid, "cos")
+    let cos_pwd: str = shorten_cwd(m.rex.block_pwd(cos_bid), m.home_dir, 26u64)
+    let dot_col: ui.Color = cos_status_dot_col(cos_state, true, t)
+
+    let card_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(col(t.card_rgb)),
+        border: .Some(if m.is_focused { card_focus_border(t) } else { col(t.border_rgb) }),
+        border_w: PANE_CARD_BORDER_PT,
+        radius: vein_pane_radius(m),
+        clip_children: true,
+    })
+    let hdr_ttl_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(col(t.text_rgb)), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), text_trim: .Cap,
+    })
+    let hdr_dim_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(muted_readable_col(t)), font: ui.Font.sized(11.0, ui.FACE_REGULAR), text_trim: .Cap,
+    })
+    let hdr_btn_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(col(t.surface_rgb)),
+        hover_bg: .Some(col(t.surface_hover_rgb)),
+        border: .Some(col(t.border_rgb)),
+        border_w: 0.75,
+        color: .Some(col(t.text_dim_rgb)),
+        hover_color: .Some(col(t.text_rgb)),
+        radius: 5.5,
+        pad: ui.Insets { left: 7.0, top: 3.0, right: 7.0, bottom: 3.0, specified: true },
+        font: ui.Font.sized(10.0, ui.FACE_MEDIUM),
+        text_trim: .Cap,
+    })
+    let hdr_pri_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(accent_soft_bg(t)),
+        hover_bg: .Some(accent_soft_hover(t)),
+        border: .Some(card_focus_border(t)),
+        border_w: 0.75,
+        color: .Some(col(t.text_rgb)),
+        radius: 5.5,
+        pad: ui.Insets { left: 7.0, top: 3.0, right: 7.0, bottom: 3.0, specified: true },
+        font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD),
+        text_trim: .Cap,
+    })
+
+    v.row("vein_cos_view", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+        // Left/Main CoS Terminal Card (matches `vein_cos_term_rect(m)` pixel-for-pixel)
+        v.col("cos_main_card", ui.Box {
+            w: .Fixed { pt: card_w }, h: .Fixed { pt: ws_h },
+            pad: ui.Insets.all(PANE_CARD_BORDER_PT), style: card_st,
+        }) { mut v =>
+            v.row("cos_hdr", ui.Box {
+                w: .Fill, h: .Fixed { pt: COS_HEADER_H_PT }, gap: 8.0, align: .Center, justify: .SpaceBetween,
+                pad: ui.Insets { left: 10.0, top: 0.0, right: 6.0, bottom: 0.0, specified: true },
+                style: v.style(ui.Style { clip_children: true }),
+            }) { mut v =>
+                v.row("cos_hl", ui.Box {
+                    w: .Fill, h: .Fill, gap: 7.0, align: .Center,
+                    style: v.style(ui.Style { clip_children: true }),
+                }) { mut v =>
+                    let d_st: ui.StyleId = v.style(ui.Style { bg: .Some(dot_col), radius: 3.5 })
+                    v.rect("cos_hd", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: d_st })
+                    v.decorative()
+                    v.text("cos_ht", "CoS · ${truncate_str(ws_lbl, 20u64)}", hdr_ttl_st)
+                    if !cos_title.is_empty() && cos_title != "cos" {
+                        v.text("cos_hsub", truncate_str(cos_title, 22u64), hdr_dim_st)
+                    }
+                    if !cos_pwd.is_empty() && card_w >= 480.0 {
+                        v.text("cos_hpwd", cos_pwd, hdr_dim_st)
+                    }
+                    if cos_state == "working" || cos_state == "blocked" || cos_state == "error" {
+                        draw_semantic_status_pill(cos_state, cos_prog, t, mut v)
+                    }
+                }
+                v.row("cos_hr", ui.Box { w: .Hug, h: .Fill, gap: 5.0, align: .Center }) { mut v =>
+                    v.row("cos_flt_btn", ui.Box {
+                        w: .Hug, h: .Fixed { pt: 21.0 }, gap: 5.0, align: .Center, style: hdr_pri_st,
+                    }) { mut v =>
+                        tip_match(m, v.scope_id(), "Float CoS over Terminals", "C-S-O", mut tip)
+                        draw_icon_float_pip(col(t.text_rgb), mut v)
+                        v.text("fl_t", "Float", v.style(ui.Style {
+                            color: .Some(col(t.text_rgb)), font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), text_trim: .Cap,
+                        }))
+                    }
+                    v.on_click(VeinMsg.ToggleCosFloat)
+
+                    if m.cos_global_active || !m.global_cos_block.is_empty() {
+                        v.button_styled("cos_glb_btn", if m.cos_global_active { "Local" } else { "Global" }, hdr_btn_st, VeinMsg.OpenGlobalCos)
+                        tip_match(m, v.last_id(), "Switch Global / Workspace CoS", "", mut tip)
+                    }
+
+                    v.button_styled("cos_unpin", "Unpin", hdr_btn_st, VeinMsg.UnpinActiveCos)
+                    tip_match(m, v.last_id(), "Unpin Chief of Staff", "", mut tip)
+                }
+            }
+
+            v.stack("cos_term", ui.Box {
+                w: .Fill, h: .Fixed { pt: inner_h },
+                style: v.style(ui.Style { bg: .Some(col(t.card_rgb)), clip_children: true }),
+            }) { mut v =>
+                if m.rex.find_pane_idx(cos_bid) is .Some(pi) {
+                    ui.terminal.view_pane(m.rex.panes[pi].pane, mut v)
+                } else {
+                    let wait_st: ui.StyleId = v.style(ui.Style {
+                        color: .Some(col(t.text_muted_rgb)), font: ui.Font.sized(12.0, ui.FACE_MONO),
+                    })
+                    v.col("cos_wait", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.text("cw_txt", "Attaching to Chief of Staff...", wait_st)
+                    }
+                }
+            }
+        }
+
+        // Right-Hand 236pt Sub-Panels Rail
+        if show_rail {
+            let rail_st: ui.StyleId = v.style(ui.Style {
+                bg: .Some(col(t.sidebar_rgb)),
+                border: .Some(col(t.border_rgb)),
+                border_w: 1.0,
+                radius: vein_pane_radius(m),
+                pad: ui.Insets.all(10.0),
+                clip_children: true,
+            })
+            let sec_st: ui.StyleId = v.style(ui.Style {
+                color: .Some(muted_readable_col(t)), font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), text_trim: .Cap,
+            })
+            let sp_card_st: ui.StyleId = v.style(ui.Style {
+                bg: .Some(col(t.card_rgb)),
+                hover_bg: .Some(col(t.surface_rgb)),
+                border: .Some(col(t.border_rgb)),
+                border_w: 0.75,
+                radius: 8.5,
+                pad: ui.Insets { left: 9.0, top: 8.0, right: 9.0, bottom: 8.0, specified: true },
+                clip_children: true,
+            })
+            let sp_ttl_st: ui.StyleId = v.style(ui.Style {
+                color: .Some(col(t.text_rgb)), font: ui.Font.sized(11.5, ui.FACE_MEDIUM), text_trim: .Cap,
+            })
+            let sp_dim_st: ui.StyleId = v.style(ui.Style {
+                color: .Some(muted_readable_col(t)), font: ui.Font.sized(10.0, ui.FACE_REGULAR), text_trim: .Cap,
+            })
+            let spark_base: ui.Color = col(t.border_rgb)
+
+            v.col("cos_rail", ui.Box { w: .Fixed { pt: COS_RAIL_W_PT }, h: .Fill, gap: 8.0, style: rail_st }) { mut v =>
+                v.row("cr_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("cr_t", "SUB-PANELS · ${ws_panes.len()}", sec_st)
+                    v.button_styled("cr_add", "+ Worker", hdr_pri_st, VeinMsg.SmartWorkerSplit)
+                    tip_match(m, v.last_id(), "Smart Worker Split", "", mut tip)
+                }
+
+                v.scroll("cr_list", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+                    if ws_panes.is_empty() {
+                        let emp_st: ui.StyleId = v.style(ui.Style {
+                            color: .Some(col(t.text_muted_rgb)), font: ui.Font.sized(11.0, ui.FACE_REGULAR),
+                            pad: ui.Insets { left: 4.0, top: 10.0, right: 4.0, bottom: 6.0, specified: true },
+                        })
+                        v.text("cr_emp", "No sub-panels in this workspace yet.", emp_st)
+                    } else {
+                        for k in 0u64..ws_panes.len() {
+                            let mi: u64 = ws_panes[k]
+                            let bm = m.rex.block_meta[mi]
+                            let win_lbl: str = window_display_name(m.rex, bm.session_id, bm.window_id)
+                            let raw_t: str = m.rex.block_display_title(bm.block_id, bm.label)
+                            let badge: ProgramBadge = infer_program_badge(bm.app_name, win_lbl, bm.label, raw_t)
+                            let short_dir: str = shorten_cwd(bm.pwd, m.home_dir, 18u64)
+                            let pi_opt: Option<u64> = m.rex.find_pane_idx(bm.block_id)
+                            let is_wrk: bool = bm.agent_state == "working"
+
+                            v.col_ix(mi + 290_000u64, ui.Box { w: .Fill, h: .Hug, gap: 5.0, style: sp_card_st }) { mut v =>
+                                v.row("sr1", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                    v.row("sr1l", ui.Box {
+                                        w: .Fill, h: .Hug, gap: 6.0, align: .Center,
+                                        style: v.style(ui.Style { clip_children: true }),
+                                    }) { mut v =>
+                                        draw_program_badge(badge, 16.0, mut v)
+                                        v.text("st", truncate_str(raw_t, 16u64), sp_ttl_st)
+                                    }
+                                    draw_status_indicator(bm.agent_state, bm.agent_progress, bm.has_bell, t, mut v)
+                                }
+                                v.row("sr2", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                                    v.text("sc", if !short_dir.is_empty() { short_dir } else { truncate_str(win_lbl, 16u64) }, sp_dim_st)
+                                    draw_mission_sparkline(
+                                        "cr_sp_${mi}",
+                                        m.rex,
+                                        pi_opt,
+                                        56.0,
+                                        14.0,
+                                        t.accent_rgb,
+                                        spark_base,
+                                        is_wrk,
+                                        m.ghost_phase,
+                                        mi.to_f32() * 0.7,
+                                        mut v,
+                                    )
+                                }
+                            }
+                            v.on_click(VeinMsg.JumpToMetaTerminal(mi))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Orca-style floating Chief of Staff panel rendered in base band ABOVE `vein_root` and BELOW modal overlays.
+priv fn draw_cos_floating_panel(m: VeinModel, mut tip: TooltipSlot, mut v: ui.View<VeinMsg>) {
+    if !m.cos_floating || (m.workspace_mode is .CoS) {
+        return
+    }
+    let t: VeinThemeConfig = m.theme
+    let active_sid: str = m.rex.active_session_id() ?? ""
+    let ws_lbl: str = if m.cos_global_active {
+        "Global"
+    } else if !active_sid.is_empty() {
+        session_display_name(m.rex, active_sid)
+    } else {
+        "Workspace"
+    }
+    let bid_opt: Option<str> = vein_cos_active_block(m)
+    let is_bound: bool = bid_opt is .Some(_)
+    let cos_state: str = match bid_opt {
+        .Some(b) => m.rex.block_agent_state(b),
+        .None => "",
+    }
+    let is_working: bool = cos_state == "working"
+    let is_blocked: bool = cos_state == "blocked"
+    let dot_col: ui.Color = cos_status_dot_col(cos_state, is_bound, t)
+
+    // Collapsed corner pill
+    if m.cos_collapsed {
+        let pr: ui.Rect = vein_cos_pill_rect(m)
+        let pill_bdr: ui.Color = if is_blocked {
+            col_a(0xF59E0Bu32, 0.72)
+        } else if is_working {
+            tint(t.border_rgb, t.accent_rgb, 65u32)
+        } else {
+            pill_active_border(t)
+        }
+        let pill_st: ui.StyleId = v.style(ui.Style {
+            bg: .Some(col_a(VeinThemeConfig.tint_rgb(t.card_rgb, t.surface_rgb, 36u32), 0.96)),
+            hover_bg: .Some(col(t.surface_hover_rgb)),
+            border: .Some(pill_bdr),
+            border_w: 1.0,
+            radius: 16.0,
+            pad: ui.Insets { left: 10.0, top: 0.0, right: 9.0, bottom: 0.0, specified: true },
+            shadow_blur: 20.0,
+            shadow_dy: 8.0,
+            shadow_alpha: 0.48,
+            clip_children: true,
+        })
+        let ttl_st: ui.StyleId = v.style(ui.Style {
+            color: .Some(col(t.text_rgb)), font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), text_trim: .Cap,
+        })
+        let dim_st: ui.StyleId = v.style(ui.Style {
+            color: .Some(muted_readable_col(t)), font: ui.Font.sized(10.5, ui.FACE_REGULAR), text_trim: .Cap,
+        })
+
+        v.col("cos_pill_wrap", ui.Box {
+            w: .Fill, h: .Fill, align: .Start, justify: .Start,
+            pad: ui.Insets { left: pr.x, top: pr.y, right: 0.0, bottom: 0.0, specified: true },
+        }) { mut v =>
+            v.row("cos_pill_btn", ui.Box {
+                w: .Fixed { pt: pr.w }, h: .Fixed { pt: pr.h }, gap: 6.0, align: .Center, justify: .SpaceBetween, style: pill_st,
+            }) { mut v =>
+                tip_match(m, v.scope_id(), "Expand Chief of Staff", "C-S-O", mut tip)
+                v.row("cp_l", ui.Box {
+                    w: .Fill, h: .Fill, gap: 6.0, align: .Center,
+                    style: v.style(ui.Style { clip_children: true }),
+                }) { mut v =>
+                    let d_st: ui.StyleId = v.style(ui.Style { bg: .Some(dot_col), radius: 3.5 })
+                    v.rect("cp_d", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: d_st })
+                    v.decorative()
+                    v.text("cp_t", "CoS", ttl_st)
+                    v.text("cp_w", truncate_str(ws_lbl, 11u64), dim_st)
+                }
+                v.row("cp_r", ui.Box { w: .Hug, h: .Fill, gap: 4.0, align: .Center }) { mut v =>
+                    if is_working || is_blocked {
+                        draw_status_indicator(cos_state, .None, false, t, mut v)
+                    }
+                    draw_icon_expand_up(col(t.text_dim_rgb), mut v)
+                }
+            }
+            v.on_click(VeinMsg.ToggleCosCollapse)
+        }
+        return
+    }
+
+    // Expanded Orca-style floating panel
+    let fr: ui.Rect = vein_cos_float_rect(m)
+    let inner_h: f32 = if fr.h > PANE_CARD_BORDER_PT * 2.0 + COS_HEADER_H_PT + 1.0 {
+        fr.h - PANE_CARD_BORDER_PT * 2.0 - COS_HEADER_H_PT
+    } else {
+        1.0
+    }
+    let card_bdr: ui.Color = if m.cos_pane_focused {
+        tint(t.border_rgb, t.accent_rgb, 68u32)
+    } else if is_blocked {
+        col_a(0xF59E0Bu32, 0.72)
+    } else {
+        pill_active_border(t)
+    }
+    let card_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(col(t.card_rgb)),
+        border: .Some(card_bdr),
+        border_w: PANE_CARD_BORDER_PT,
+        radius: 11.0,
+        shadow_blur: 28.0,
+        shadow_dy: 10.0,
+        shadow_alpha: 0.56,
+        clip_children: true,
+    })
+    let hdr_bg_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(col(VeinThemeConfig.tint_rgb(t.card_rgb, t.surface_rgb, 28u32))),
+        clip_children: true,
+    })
+    let ttl_st: ui.StyleId = v.style(ui.Style {
+        color: .Some(col(t.text_rgb)), font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), text_trim: .Cap,
+    })
+    let ibtn_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(col(t.surface_hover_rgb)), radius: 5.0,
+    })
+    let close_st: ui.StyleId = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(accent_soft_hover(t)), radius: 5.0,
+    })
+    let hdr_pad_l: f32 = if m.cos_corner is .BottomRight { 16.0 } else { 10.0 }
+    let hdr_pad_r: f32 = if m.cos_corner is .BottomLeft { 16.0 } else { 6.0 }
+    let ctrl_ink: ui.Color = col(t.text_dim_rgb)
+
+    let grip_align: ui.Align = match m.cos_corner {
+        .BottomRight => .Start,
+        .BottomLeft => .End,
+        .TopRight => .Start,
+        .TopLeft => .End,
+    }
+    let grip_justify: ui.Justify = match m.cos_corner {
+        .BottomRight => .Start,
+        .BottomLeft => .Start,
+        .TopRight => .End,
+        .TopLeft => .End,
+    }
+
+    v.col("cos_float_wrap", ui.Box {
+        w: .Fill, h: .Fill, align: .Start, justify: .Start,
+        pad: ui.Insets { left: fr.x, top: fr.y, right: 0.0, bottom: 0.0, specified: true },
+    }) { mut v =>
+        v.stack("cos_float_stack", ui.Box { w: .Fixed { pt: fr.w }, h: .Fixed { pt: fr.h } }) { mut v =>
+            v.col("cos_float_card", ui.Box {
+                w: .Fill, h: .Fill, pad: ui.Insets.all(PANE_CARD_BORDER_PT), style: card_st,
+            }) { mut v =>
+                // 30pt Drag Titlebar
+                v.row("cos_fhdr", ui.Box {
+                    w: .Fill, h: .Fixed { pt: COS_HEADER_H_PT }, gap: 6.0, align: .Center, justify: .SpaceBetween,
+                    pad: ui.Insets { left: hdr_pad_l, top: 0.0, right: hdr_pad_r, bottom: 0.0, specified: true },
+                    style: hdr_bg_st,
+                }) { mut v =>
+                    v.row("cos_fhl", ui.Box {
+                        w: .Fill, h: .Fill, gap: 7.0, align: .Center,
+                        style: v.style(ui.Style { clip_children: true }),
+                    }) { mut v =>
+                        let d_st: ui.StyleId = v.style(ui.Style { bg: .Some(dot_col), radius: 3.5 })
+                        v.rect("cos_fd", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: d_st })
+                        v.decorative()
+                        v.text("cos_ft", "CoS · ${truncate_str(ws_lbl, 16u64)}", ttl_st)
+                        draw_cos_corner_dots(m.cos_corner, col(t.accent_hover_rgb), col(t.text_muted_rgb).with_alpha(0.45), mut v)
+                        if is_working || is_blocked {
+                            draw_status_indicator(cos_state, .None, false, t, mut v)
+                        }
+                    }
+
+                    v.row("cos_fhr", ui.Box { w: .Hug, h: .Fill, gap: 2.0, align: .Center }) { mut v =>
+                        v.row("cos_fmin", ui.Box { w: .Fixed { pt: 21.0 }, h: .Fixed { pt: 21.0 }, align: .Center, justify: .Center, style: ibtn_st }) { mut v =>
+                            tip_match(m, v.scope_id(), "Collapse CoS Pill", "", mut tip)
+                            draw_icon_minimize(ctrl_ink, mut v)
+                        }
+                        v.on_click(VeinMsg.ToggleCosCollapse)
+
+                        v.row("cos_ffull", ui.Box { w: .Fixed { pt: 21.0 }, h: .Fixed { pt: 21.0 }, align: .Center, justify: .Center, style: ibtn_st }) { mut v =>
+                            tip_match(m, v.scope_id(), "Open Full CoS Tab", "Alt+0", mut tip)
+                            draw_icon_zoom(ctrl_ink, false, mut v)
+                        }
+                        v.on_click(VeinMsg.SetWorkspaceMode(.CoS))
+
+                        v.row("cos_fhide", ui.Box { w: .Fixed { pt: 21.0 }, h: .Fixed { pt: 21.0 }, align: .Center, justify: .Center, style: close_st }) { mut v =>
+                            tip_match(m, v.scope_id(), "Hide Floating CoS", "C-S-O", mut tip)
+                            draw_icon_close(ctrl_ink, 9.5, mut v)
+                        }
+                        v.on_click(VeinMsg.SetCosFloat(false))
+                    }
+                }
+
+                // Terminal Viewport or Compact Quick-Spawn Prompt
+                v.stack("cos_fterm", ui.Box {
+                    w: .Fill, h: .Fixed { pt: inner_h },
+                    style: v.style(ui.Style { bg: .Some(col(t.card_rgb)), clip_children: true }),
+                }) { mut v =>
+                    if bid_opt is .Some(cos_bid) {
+                        if m.rex.find_pane_idx(cos_bid) is .Some(pi) {
+                            ui.terminal.view_pane(m.rex.panes[pi].pane, mut v)
+                        } else {
+                            let wait_st: ui.StyleId = v.style(ui.Style {
+                                color: .Some(col(t.text_muted_rgb)), font: ui.Font.sized(11.5, ui.FACE_MONO),
+                            })
+                            v.col("cos_fwait", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                v.text("cfw_t", "Attaching to Chief of Staff...", wait_st)
+                            }
+                        }
+                    } else {
+                        let sub_st: ui.StyleId = v.style(ui.Style {
+                            color: .Some(muted_readable_col(t)), font: ui.Font.sized(11.5, ui.FACE_REGULAR), text_trim: .Cap,
+                        })
+                        let pri_st: ui.StyleId = v.style(ui.Style {
+                            bg: .Some(col(t.accent_rgb)), hover_bg: .Some(col(t.accent_hover_rgb)),
+                            color: .Some(col(0xFFFFFFu32)), radius: 6.0,
+                            pad: ui.Insets { left: 9.0, top: 5.0, right: 9.0, bottom: 5.0, specified: true },
+                            font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD), text_trim: .Cap,
+                        })
+                        let sec_st: ui.StyleId = v.style(ui.Style {
+                            bg: .Some(col(t.surface_rgb)), hover_bg: .Some(col(t.surface_hover_rgb)),
+                            border: .Some(col(t.border_rgb)), border_w: 0.75,
+                            color: .Some(col(t.text_rgb)), radius: 6.0,
+                            pad: ui.Insets { left: 8.0, top: 5.0, right: 8.0, bottom: 5.0, specified: true },
+                            font: ui.Font.sized(10.5, ui.FACE_MEDIUM), text_trim: .Cap,
+                        })
+                        v.col("cos_fempty", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, justify: .Center, pad: ui.Insets.all(14.0) }) { mut v =>
+                            v.text("cfe_m", "Spawn Chief of Staff for ${truncate_str(ws_lbl, 18u64)}", sub_st)
+                            v.row("cfe_b", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                                v.button_styled("cf_agy", "Agy", pri_st, VeinMsg.SpawnCosAgent(.Agy))
+                                v.button_styled("cf_cld", "Claude", sec_st, VeinMsg.SpawnCosAgent(.Claude))
+                                v.button_styled("cf_cdx", "Codex", sec_st, VeinMsg.SpawnCosAgent(.Codex))
+                                v.button_styled("cf_omp", "OMP", sec_st, VeinMsg.SpawnCosAgent(.Omp))
+                                v.button_styled("cf_sh", "Shell", sec_st, VeinMsg.SpawnCosAgent(.Shell))
+                            }
+                            v.button_styled("cf_open", "Pin Existing in CoS Tab", sec_st, VeinMsg.SetWorkspaceMode(.CoS))
+                        }
+                    }
+                }
+            }
+
+            // Inner-corner diagonal resize grip lines (visual match to `vein_cos_resize_grip_rect(m)`)
+            v.col("cos_grip_pos", ui.Box { w: .Fill, h: .Fill, align: grip_align, justify: grip_justify }) { mut v =>
+                draw_cos_resize_grip(m.cos_corner, col(t.text_muted_rgb).with_alpha(0.65), mut v)
+            }
+            v.decorative()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Root View Entry Point
 // ---------------------------------------------------------------------------
 
@@ -6064,6 +7099,9 @@ pub fn vein_draw(m: VeinModel, mut v: ui.View<VeinMsg>) {
                 }
                 v.col("vein_ws", ui.Box { w: .Fill, h: .Fill, pad: ws_pad }) { mut v =>
                     match m.workspace_mode {
+                        .CoS => {
+                            draw_cos_view(m, ws_w, ws_h, mut tip, mut v)
+                        }
                         .Mission => {
                             draw_mission_view(m, ws_w, ws_h, mut tip, mut v)
                         }
@@ -6097,6 +7135,11 @@ pub fn vein_draw(m: VeinModel, mut v: ui.View<VeinMsg>) {
                     }
                 }
             }
+        }
+
+        // Orca-style floating Chief of Staff panel (above workspace panes, below modal overlays)
+        if m.cos_floating && !(m.workspace_mode is .CoS) {
+            draw_cos_floating_panel(m, mut tip, mut v)
         }
 
         // Render precedence MUST match `handle_overlay_key_event` & `EV_SCROLL` so an unsolicited

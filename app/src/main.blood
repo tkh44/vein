@@ -157,6 +157,12 @@ priv struct RuntimeState {
     split_drag: SplitDragState,
     term_drag_block: Option<str>,
     term_drag_button: ui.Button,
+    cos_drag_off_x: f32,
+    cos_drag_off_y: f32,
+    cos_resize_start_x: f32,
+    cos_resize_start_y: f32,
+    cos_resize_start_w: f32,
+    cos_resize_start_h: f32,
     last_hover_block: Option<str>,
     scene_had_hover: bool,
     header_press_block: Option<str>,
@@ -366,6 +372,11 @@ priv fn close_all_watched_fds(mut rt: RuntimeState) needs { ui.WindowHost } {
 priv fn set_active_workspace_mode(mut m: VeinModel, mut rt: RuntimeState, mode: VeinWorkspaceMode) {
     m.workspace_mode = mode
     dismiss_tooltip(mut m, mut rt)
+    if mode is .CoS {
+        m.cos_pane_focused = true
+    } else if !cos_float_is_shown(m) || m.cos_collapsed {
+        m.cos_pane_focused = false
+    }
     if !(mode is .Logs) {
         m.log_search_focused = false
     }
@@ -543,13 +554,137 @@ priv fn rex_has_ghost_activity(rc: RexClient) -> bool {
 }
 
 priv fn is_liquid_animating(m: VeinModel) -> bool {
-    let visible: bool = (m.show_sidebar && !m.watch_mode) || (m.workspace_mode is .Mission)
+    let visible: bool = (m.show_sidebar && !m.watch_mode)
+        || (m.workspace_mode is .Mission)
+        || (m.workspace_mode is .CoS)
     visible && rex_has_ghost_activity(m.rex)
+}
+
+priv fn point_in_ui_rect(r: ui.Rect, px: f32, py: f32) -> bool {
+    r.w > 0.0 && r.h > 0.0 && px >= r.x && py >= r.y && px <= r.x + r.w && py <= r.y + r.h
+}
+
+priv fn cos_float_is_shown(m: VeinModel) -> bool {
+    m.cos_floating && !(m.workspace_mode is .CoS)
+}
+
+priv fn active_cos_term_block_and_rect(m: VeinModel) -> Option<(str, RexRect)> {
+    let .Some(bid) = vein_cos_active_block(m) else { return .None }
+    let .Some(r) = vein_cos_term_rect(m) else { return .None }
+    .Some((bid, RexRect { x: r.x, y: r.y, w: r.w, h: r.h }))
+}
+
+priv fn active_input_term_block(m: VeinModel) -> Option<str> {
+    if m.workspace_mode is .CoS {
+        return vein_cos_active_block(m)
+    }
+    if cos_float_is_shown(m) && !m.cos_collapsed && m.cos_pane_focused {
+        if vein_cos_active_block(m) is .Some(bid) {
+            return .Some(bid)
+        }
+    }
+    if m.workspace_mode is .Terminals {
+        return m.rex.focused_block_id()
+    }
+    .None
+}
+
+priv fn sync_pinned_cos_blocks(mut m: VeinModel) {
+    let pinned: Vec<str> = []
+    for i in 0u64..m.cos_bindings.len() {
+        if (try std.text.split_once(m.cos_bindings[i], "=")) is .Ok(p) {
+            let bid: str = std.text.trim(p.after)
+            if !bid.is_empty() && !str_vec_contains(pinned.view_of(), bid) {
+                pinned.push(bid)
+            }
+        }
+    }
+    let g: str = std.text.trim(m.global_cos_block)
+    if !g.is_empty() && !str_vec_contains(pinned.view_of(), g) {
+        pinned.push(g)
+    }
+    if vein_cos_active_block(m) is .Some(ab) {
+        if !ab.is_empty() && !str_vec_contains(pinned.view_of(), ab) {
+            pinned.push(ab)
+        }
+    }
+    m.rex.set_pinned_cos_blocks(move pinned)
+}
+
+priv fn pin_cos_for_session(mut m: VeinModel, session_id: str, block_id: str) {
+    let sid: str = std.text.trim(session_id)
+    let bid: str = std.text.trim(block_id)
+    if sid.is_empty() || bid.is_empty() {
+        return
+    }
+    let prefix: str = "${sid}="
+    let entry: str = "${sid}=${bid}"
+    let updated: bool = false
+    for i in 0u64..m.cos_bindings.len() {
+        if std.text.starts_with(m.cos_bindings[i], prefix) {
+            m.cos_bindings[i] = entry.clone()
+            updated = true
+            break
+        }
+    }
+    if !updated {
+        m.cos_bindings.push(entry)
+    }
+    m.cos_global_active = false
+    sync_pinned_cos_blocks(mut m)
+    m.rex.view_dirty = true
+}
+
+priv fn unpin_cos_for_active(mut m: VeinModel) {
+    if m.cos_global_active {
+        m.global_cos_block = ""
+        m.cos_global_active = false
+    } else if m.rex.active_session_id() is .Some(sid) && !sid.is_empty() {
+        let prefix: str = "${sid}="
+        let kept: Vec<str> = Vec.with_capacity<str>(m.cos_bindings.len())
+        for i in 0u64..m.cos_bindings.len() {
+            if !std.text.starts_with(m.cos_bindings[i], prefix) {
+                kept.push(m.cos_bindings[i].clone())
+            }
+        }
+        m.cos_bindings = move kept
+    }
+    sync_pinned_cos_blocks(mut m)
+    m.rex.view_dirty = true
+}
+
+priv fn build_cos_status_json(m: VeinModel) -> str {
+    let sid: str = m.rex.active_session_id() ?? ""
+    let active_b: str = vein_cos_active_block(m) ?? ""
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"workspace_mode\":\"")
+    out.push_str(vein_workspace_mode_str(m.workspace_mode))
+    out.push_str("\",\"session_id\":\"")
+    out.push_str(escape_json_str(sid))
+    out.push_str("\",\"active_block\":\"")
+    out.push_str(escape_json_str(active_b))
+    out.push_str("\",\"global_block\":\"")
+    out.push_str(escape_json_str(m.global_cos_block))
+    out.push_str("\",\"global_active\":")
+    out.push_str(if m.cos_global_active { "true" } else { "false" })
+    out.push_str(",\"floating\":")
+    out.push_str(if m.cos_floating { "true" } else { "false" })
+    out.push_str(",\"collapsed\":")
+    out.push_str(if m.cos_collapsed { "true" } else { "false" })
+    out.push_str(",\"corner\":\"")
+    out.push_str(cos_corner_to_str(m.cos_corner))
+    out.push_str("\",\"w\":${m.cos_w.to_i64()},\"h\":${m.cos_h.to_i64()}")
+    out.push_str(",\"focused\":")
+    out.push_str(if m.cos_pane_focused { "true" } else { "false" })
+    out.push_str(",\"bindings_count\":${m.cos_bindings.len()}}")
+    out.to_str() catch { _ => "{}" }
 }
 
 priv fn parse_workspace_mode(raw: str) -> VeinWorkspaceMode {
     let low: str = std.text.ascii_lower_str(std.text.trim(raw))
-    if low == "mission" || low == "topology" || low == "board" {
+    if low == "cos" || low == "chief" || low == "chief-of-staff" {
+        .CoS
+    } else if low == "mission" || low == "topology" || low == "board" {
         .Mission
     } else if low == "logs" || low == "log" {
         .Logs
@@ -672,8 +807,8 @@ priv fn current_epoch_secs() -> u64 needs { std.sys.Clock } {
 priv fn print_help() needs { std.sys.Stdio } {
     write_stdout("vein ${VEIN_VERSION} — Native Linux GPU client for the Rex multiplexer (built in Blood)\n\n")
     write_stdout("Usage: vein [OPTIONS] | vein <COMMAND> [ARGS]\n\n")
-    write_stdout("Commands:\n  skill [status|setup|print|remove]  Install/manage Rex & Vein agent skills\n  ctl <cmd...>                       Send a live command to control.sock\n  layout apply <file.json>           Apply a declarative JSON Rex workspace layout\n  layout export [session]            Export a live Rex session to layout JSON\n  coord status|post|task ...         Read/post agent coordination notes & board tasks\n  log emit|tail ...                  Emit or tail structured Vein activity logs\n\n")
-    write_stdout("GUI Options:\n  --socket PATH              Rex server Unix socket (default: $$XDG_RUNTIME_DIR/rex/server.sock)\n  --session ID|LABEL         Attach to a specific Rex session on startup\n  --window ID|LABEL          Focus a specific Rex window on startup\n  --view terminals|mission|logs  Initial workspace mode (default: terminals)\n  --mission-tab topology|board   Initial Mission sub-tab (default: topology)\n  --theme PRESET             Built-in theme preset (vein-obsidian, rex-midnight, tokyo-night,\n                             catppuccin-mocha, gruvbox-dark, solarized-dark)\n  --width PX / --height PX   Initial window size in points (default: 1320x840)\n  --no-sidebar               Start with horizontal top tab bar (sidebar collapsed)\n  --watch                    Start in Watch / Activity sidebar mode\n  --palette / --switcher     Open Command Palette or Session Switcher on startup\n  --screenshot PATH          Render one headless 2x PNG and exit\n  -V, --version              Print version\n  -h, --help                 Print help\n\nShortcuts:\n  Alt+1 / 2 / 3        Switch workspace mode: Terminals / Mission / Logs\n  Ctrl+Shift+P         Command Palette (includes Rex init.lua actions)\n  Ctrl+Shift+K         Session / Project Switcher (Filter or create...)\n  Ctrl+Shift+R         Rename Workspace / Session\n  Ctrl+Shift+S / B     Toggle Vertical Sidebar <-> Horizontal Top Tab Bar\n  Ctrl+Shift+A         Toggle Activity / Watch sidebar\n  Ctrl+Shift+T         New Rex window (tab)\n  Ctrl+Shift+D / E     Split right / Split down\n  Ctrl+Shift+Z         Toggle zoom on focused pane\n  Ctrl+Shift+W         Close focused pane\n  Ctrl+Shift+U         Undo close\n  Ctrl+Shift+N         New Rex session\n  Alt+Arrow            Focus pane in direction (multi-pane windows)\n  Ctrl+1..9            Switch to window tab 1..9\n  Ctrl+Tab             Next window tab (Ctrl+Shift+Tab previous)\n  Ctrl+= / - / 0       Increase / Decrease / Reset font size\n  Shift+PgUp/PgDn/Home/End  Scroll terminal scrollback\n  Ctrl+Click           Open URL or file path\n  Ctrl+Shift+C / V     Copy / Paste\n  Ctrl+Shift+F         Find in terminal\n")
+    write_stdout("Commands:\n  skill [status|setup|print|remove]  Install/manage Rex & Vein agent skills\n  ctl <cmd...>                       Send a live command to control.sock\n  cos <open|close|toggle|float|collapse|snap|pin|unpin|status|global|note>  Per-workspace Chief of Staff\n  layout apply <file.json>           Apply a declarative JSON Rex workspace layout\n  layout export [session]            Export a live Rex session to layout JSON\n  coord status|post|task ...         Read/post agent coordination notes & board tasks\n  log emit|tail ...                  Emit or tail structured Vein activity logs\n\n")
+    write_stdout("GUI Options:\n  --socket PATH              Rex server Unix socket (default: $$XDG_RUNTIME_DIR/rex/server.sock)\n  --session ID|LABEL         Attach to a specific Rex session on startup\n  --window ID|LABEL          Focus a specific Rex window on startup\n  --view cos|terminals|mission|logs  Initial workspace mode (default: terminals)\n  --mission-tab topology|board   Initial Mission sub-tab (default: topology)\n  --theme PRESET             Built-in theme preset (vein-obsidian, rex-midnight, tokyo-night,\n                             catppuccin-mocha, gruvbox-dark, solarized-dark)\n  --width PX / --height PX   Initial window size in points (default: 1320x840)\n  --no-sidebar               Start with horizontal top tab bar (sidebar collapsed)\n  --watch                    Start in Watch / Activity sidebar mode\n  --palette / --switcher     Open Command Palette or Session Switcher on startup\n  --screenshot PATH          Render one headless 2x PNG and exit\n  -V, --version              Print version\n  -h, --help                 Print help\n\nShortcuts:\n  Alt+0 / 1 / 2 / 3    Switch workspace mode: CoS / Terminals / Mission / Logs\n  Ctrl+Shift+O         Toggle Floating Chief of Staff (PiP corner panel)\n  Ctrl+Shift+P         Command Palette (includes Rex init.lua actions)\n  Ctrl+Shift+K         Session / Project Switcher (Filter or create...)\n  Ctrl+Shift+R         Rename Workspace / Session\n  Ctrl+Shift+S / B     Toggle Vertical Sidebar <-> Horizontal Top Tab Bar\n  Ctrl+Shift+A         Toggle Activity / Watch sidebar\n  Ctrl+Shift+T         New Rex window (tab)\n  Ctrl+Shift+D / E     Split right / Split down\n  Ctrl+Shift+Z         Toggle zoom on focused pane\n  Ctrl+Shift+W         Close focused pane\n  Ctrl+Shift+U         Undo close\n  Ctrl+Shift+N         New Rex session\n  Alt+Arrow            Focus pane in direction (multi-pane windows)\n  Ctrl+1..9            Switch to window tab 1..9\n  Ctrl+Tab             Next window tab (Ctrl+Shift+Tab previous)\n  Ctrl+= / - / 0       Increase / Decrease / Reset font size\n  Shift+PgUp/PgDn/Home/End  Scroll terminal scrollback\n  Ctrl+Click           Open URL or file path\n  Ctrl+Shift+C / V     Copy / Paste\n  Ctrl+Shift+F         Find in terminal\n")
 }
 
 priv fn clamp_font_pt(pt: f32) -> f32 {
@@ -1133,6 +1268,32 @@ priv fn is_binary_executable_path(path: str) -> bool needs { std.os.Libc } {
 ///   (including `+x` text scripts like `build.sh` that open in the text editor), and symlinks to
 ///   them (opened with `O_NONBLOCK | O_CLOEXEC` so a symlink to a FIFO never freezes the UI),
 ///   while still blocking `.desktop`/launcher files and compiled ELF/Mach-O/PE binaries.
+priv fn dirname_of(path: str) -> str {
+    let raw: Vec<u8> = std.bytes.of_str(path)
+    let end: u64 = raw.len()
+    while end > 1u64 && raw[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    let last: Option<u64> = .None
+    for i in 0u64..end {
+        if raw[i] == '/' {
+            last = .Some(i)
+        }
+    }
+    match last {
+        .Some(pos) => {
+            if pos == 0u64 {
+                "/"
+            } else {
+                let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pos)
+                b.push_bytes(raw.view_of()[0u64..pos])
+                b.to_str() catch { _ => "." }
+            }
+        }
+        .None => ".",
+    }
+}
+
 priv fn is_safe_file_to_open(path: str, require_regular: bool) -> bool needs { std.os.Libc, std.sys.Fs } {
     if path.is_empty() || path.len() > 8192u64 || has_control_or_nul(path) || is_dangerous_open_ext(path) {
         return false
@@ -1159,9 +1320,38 @@ priv fn is_safe_file_to_open(path: str, require_regular: bool) -> bool needs { s
         return true
     }
     if ftype == 0o120000u16 {
-        // Check symlink target extension too so `notes.txt -> evil.desktop` cannot bypass the filter.
-        let link_target: str = std.sys.Fs.read_link(path) catch { _ => "" }
-        if !link_target.is_empty() && is_dangerous_open_ext(link_target) {
+        // Walk chained symlinks (up to depth 8) so `a -> b -> evil.desktop` cannot bypass the filter.
+        let cur_path: str = path.clone()
+        let hops: u64 = 0u64
+        while hops < 8u64 {
+            let link_target: str = std.sys.Fs.read_link(cur_path) catch { _ => return false }
+            if link_target.is_empty() || has_control_or_nul(link_target) || is_dangerous_open_ext(link_target) {
+                return false
+            }
+            let next_path: str = if std.text.starts_with(link_target, "/") {
+                link_target
+            } else {
+                let dir: str = dirname_of(cur_path)
+                if dir == "." {
+                    link_target
+                } else if dir == "/" {
+                    "/${link_target}"
+                } else {
+                    "${dir}/${link_target}"
+                }
+            }
+            if is_dangerous_open_ext(next_path) {
+                return false
+            }
+            let nst: std.sys.CStat = std.os.lstat(next_path) catch { _ => return false }
+            let nftype: u16 = std.sys.stat_mode(nst) & 0o170000u16
+            cur_path = next_path
+            if nftype != 0o120000u16 {
+                break
+            }
+            hops += 1u64
+        }
+        if hops >= 8u64 {
             return false
         }
         // Open with O_NONBLOCK | O_CLOEXEC so a symlink to a FIFO/named pipe never blocks the UI thread.
@@ -1702,7 +1892,15 @@ priv fn build_live_state_json(m: VeinModel, font_pt: f32) -> str {
     out.push_str(if m.palette_open { "true" } else { "false" })
     out.push_str(",\"switcher_open\":")
     out.push_str(if m.switcher_open { "true" } else { "false" })
-    out.push_str(",\"theme_preset\":\"")
+    out.push_str(",\"cos_floating\":")
+    out.push_str(if m.cos_floating { "true" } else { "false" })
+    out.push_str(",\"cos_collapsed\":")
+    out.push_str(if m.cos_collapsed { "true" } else { "false" })
+    out.push_str(",\"cos_corner\":\"")
+    out.push_str(cos_corner_to_str(m.cos_corner))
+    out.push_str("\",\"cos_block\":\"")
+    out.push_str(escape_json_str(vein_cos_active_block(m) ?? ""))
+    out.push_str("\",\"theme_preset\":\"")
     out.push_str(escape_json_str(m.theme_preset))
     out.push_str("\",\"font_pt\":${finite_f32_or(font_pt, VEIN_DEFAULT_FONT_PT)},\"pane_radius\":${finite_f32_or(m.theme.pane_radius, 8.0)},\"pane_gap\":${finite_f32_or(m.theme.pane_gap, 8.0)}")
     out.push_str(",\"sessions_count\":${m.rex.sessions.len()},\"remote_hosts_count\":${m.rex.remote_hosts.len()}")
@@ -2110,9 +2308,17 @@ priv fn drain_rex_side_effects(
     mut sh: ui.Window,
     now_ns: u64,
 ) needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process } {
-    // Focused-pane-only OSC 52 / clipboard_written policy so background panes cannot hijack clipboard.
+    // Auto-pin newly spawned Chief of Staff panes (`spawn_cos_pane` -> `pending_cos_binds`).
+    let spawned_cos: Vec<(str, str)> = m.rex.take_spawned_cos_blocks()
+    for i in 0u64..spawned_cos.len() {
+        let (cos_sid, cos_bid) = spawned_cos[i]
+        pin_cos_for_session(mut m, cos_sid, cos_bid)
+        m.cos_pane_focused = true
+        show_toast(mut m, mut rt, "Chief of Staff ready", now_ns)
+    }
+    // Focused-pane-only OSC 52 / clipboard_written policy (including focused full-canvas/floating CoS).
     let copies: Vec<RexClipboardCopy> = m.rex.take_clipboard_copies()
-    let focused_bid: str = m.rex.focused_block_id() ?? ""
+    let focused_bid: str = active_input_term_block(m) ?? (m.rex.focused_block_id() ?? "")
     for i in 0u64..copies.len() {
         let c = copies[i]
         if m.is_focused && !c.text.is_empty() && !focused_bid.is_empty() && c.block_id == focused_bid {
@@ -2512,9 +2718,105 @@ priv fn str_vec_contains(list: [str], needle: str) -> bool {
     false
 }
 
+priv fn sync_one_pane_layout(
+    mut m: VeinModel,
+    block_id: str,
+    term_rect: RexRect,
+    want_focus: bool,
+    theme: ui.terminal.Theme,
+    cw_px: u64,
+    ch_px: u64,
+    mut rt: RuntimeState,
+    mut sh: ui.Window,
+    now_ns: u64,
+) needs { ui.WindowHost, ui.desktop.Host, std.os.Libc, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(pi) = m.rex.find_pane_idx(block_id) else { return }
+
+    // 1. Apply custom theme once per pane (or after live theme change) & sync pane flags.
+    m.rex.panes[pi].pane.copy_on_select = rt.copy_on_select
+    m.rex.panes[pi].pane.safepaste_ignore_bracketed_newlines = true
+    if m.rex.panes[pi].pane.local_hostname.is_empty() && !rt.local_hostname.is_empty() {
+        m.rex.panes[pi].pane.local_hostname = rt.local_hostname.clone()
+    }
+    if !m.rex.panes[pi].theme_applied {
+        m.rex.panes[pi].pane.set_custom_theme(theme.clone(), .Dark)
+        m.rex.panes[pi].theme_applied = true
+    }
+
+    // 2. Apply focus on first layout or any focus state transition / mismatch.
+    // Suppress PTY SendBytes on initial attach so unfocused panes never get spurious `\x1b[O`.
+    let is_first_layout: bool = m.rex.panes[pi].last_layout_w <= 0.0 || m.rex.panes[pi].last_layout_h <= 0.0
+    let newly_visible: bool = !str_vec_contains(rt.prev_visible_blocks.view_of(), block_id)
+    if is_first_layout || m.rex.panes[pi].last_focus != want_focus || m.rex.panes[pi].pane.focused != want_focus {
+        let emit_focus_bytes: bool = !is_first_layout && (m.rex.panes[pi].last_focus != want_focus)
+        m.rex.panes[pi].last_focus = want_focus
+        if want_focus {
+            m.rex.clear_block_bell(block_id)
+        }
+        let f_actions: Vec<ui.terminal.PaneAction> = []
+        m.rex.panes[pi].pane.handle_input(.Focus(want_focus), now_ns, mut f_actions)
+        if !f_actions.is_empty() {
+            drain_pane_actions_ex(mut m, block_id, mut rt, mut sh, mut f_actions, emit_focus_bytes, now_ns)
+        }
+    }
+
+    // 3. Resize ONLY when exact terminal viewport dimensions actually changed.
+    // Suppress SendBytes on Resize/tick so Vein never double-sends CSI 48 or CSI ?997;1n
+    // (Rex Server's own libghostty VT already replies to PTY queries & in-band resize!).
+    let dw: f32 = std.f32.abs(m.rex.panes[pi].last_layout_w - term_rect.w)
+    let dh: f32 = std.f32.abs(m.rex.panes[pi].last_layout_h - term_rect.h)
+    if is_first_layout || dw > 0.25 || dh > 0.25 {
+        m.rex.panes[pi].last_layout_w = term_rect.w
+        m.rex.panes[pi].last_layout_h = term_rect.h
+        if is_first_layout || newly_visible {
+            let past_ns: u64 = if now_ns >= VEIN_INITIAL_RESIZE_OFFSET_NS {
+                now_ns - VEIN_INITIAL_RESIZE_OFFSET_NS
+            } else {
+                0u64
+            }
+            let tick_ns: u64 = if now_ns >= VEIN_INITIAL_RESIZE_OFFSET_NS {
+                now_ns
+            } else {
+                VEIN_INITIAL_RESIZE_OFFSET_NS
+            }
+            let init_actions: Vec<ui.terminal.PaneAction> = []
+            m.rex.panes[pi].pane.handle_input(
+                .Resize { width_pt: term_rect.w, height_pt: term_rect.h },
+                past_ns,
+                mut init_actions,
+            )
+            m.rex.panes[pi].pane.tick(tick_ns, mut init_actions)
+            m.rex.panes[pi].pane.flush_snapshot()
+            if !init_actions.is_empty() {
+                drain_pane_actions_ex(mut m, block_id, mut rt, mut sh, mut init_actions, false, now_ns)
+            }
+            let cur_sz: vt.GridSize = m.rex.panes[pi].pane.term.size()
+            m.rex.resize_block_with_cell(block_id, cur_sz.cols, cur_sz.rows, cw_px, ch_px)
+        } else {
+            let r_actions: Vec<ui.terminal.PaneAction> = []
+            m.rex.panes[pi].pane.handle_input(
+                .Resize { width_pt: term_rect.w, height_pt: term_rect.h },
+                now_ns,
+                mut r_actions,
+            )
+            if !r_actions.is_empty() {
+                drain_pane_actions_ex(mut m, block_id, mut rt, mut sh, mut r_actions, false, now_ns)
+            }
+        }
+    }
+
+    // 4. Trigger VT screen hydration only AFTER initial pane & Rex sizing has been sent
+    // AND `/api/data` has reached `.LiveVt` (otherwise `.LiveVt` transition right after
+    // `GHOSTSNP` triggers `rehydrate_pane_from_format` automatically with zero dead gap!).
+    if !m.rex.panes[pi].format_requested && m.rex.pane_is_data_live(block_id) {
+        m.rex.request_format_hydration(block_id)
+    }
+}
+
 /// Bulletproof terminal sizing, theme, focus, and initial hydration sync:
 /// Uses `vein_terminal_pane_rects(m)` so active-window panes stay accurately sized & hydrated
-/// even while the user inspects Mission Control or Logs!
+/// even while the user inspects Mission Control or Logs, plus exact sizing/focus for the
+/// active Chief of Staff pane (full-canvas `.CoS` or expanded floating PiP)!
 priv fn sync_pane_sizes_and_themes(
     mut m: VeinModel,
     mut rt: RuntimeState,
@@ -2522,6 +2824,7 @@ priv fn sync_pane_sizes_and_themes(
     now_ns: u64,
 ) needs { ui.WindowHost, ui.desktop.Host, std.os.Libc, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     sync_per_session_workspace_mode(mut m, mut rt)
+    sync_pinned_cos_blocks(mut m)
     if m.rex.connected && !rt.rex_theme_synced && !m.rex.panes.is_empty() {
         sync_rex_server_theme(mut m, mut rt)
     }
@@ -2531,94 +2834,51 @@ priv fn sync_pane_sizes_and_themes(
     let has_overlay: bool = vein_has_overlay(m)
     let in_terminals: bool = m.workspace_mode is .Terminals
     let (cw_px, ch_px) = cell_px_dims(rt.style)
-    let next_visible: Vec<str> = Vec.with_capacity<str>(cards.len())
+    let cos_opt: Option<(str, RexRect)> = active_cos_term_block_and_rect(m)
+    let cos_bid_active: str = match cos_opt {
+        .Some((cb, _)) => cb.clone(),
+        .None => "",
+    }
+    let cos_float_focused: bool = cos_float_is_shown(m) && !m.cos_collapsed && m.cos_pane_focused && !cos_bid_active.is_empty()
+    let next_visible: Vec<str> = Vec.with_capacity<str>(cards.len() + 1u64)
 
     for i in 0u64..cards.len() {
         let card = cards[i]
+        if !cos_bid_active.is_empty() && card.block_id == cos_bid_active {
+            continue
+        }
         next_visible.push(card.block_id.clone())
-        let .Some(pi) = m.rex.find_pane_idx(card.block_id) else { continue }
         let term_rect: RexRect = vein_pane_term_rect(m, card)
+        let want_focus: bool = m.is_focused && in_terminals && !has_overlay && !cos_float_focused && card.block_id == focused_bid
+        sync_one_pane_layout(
+            mut m,
+            card.block_id,
+            term_rect,
+            want_focus,
+            theme.clone(),
+            cw_px,
+            ch_px,
+            mut rt,
+            mut sh,
+            now_ns,
+        )
+    }
 
-        // 1. Apply custom theme once per pane (or after live theme change) & sync pane flags.
-        m.rex.panes[pi].pane.copy_on_select = rt.copy_on_select
-        m.rex.panes[pi].pane.safepaste_ignore_bracketed_newlines = true
-        if m.rex.panes[pi].pane.local_hostname.is_empty() && !rt.local_hostname.is_empty() {
-            m.rex.panes[pi].pane.local_hostname = rt.local_hostname.clone()
-        }
-        if !m.rex.panes[pi].theme_applied {
-            m.rex.panes[pi].pane.set_custom_theme(theme.clone(), .Dark)
-            m.rex.panes[pi].theme_applied = true
-        }
-
-        // 2. Apply focus on first layout or any focus state transition / mismatch.
-        // Suppress PTY SendBytes on initial attach so unfocused panes never get spurious `\x1b[O`.
-        let is_first_layout: bool = m.rex.panes[pi].last_layout_w <= 0.0 || m.rex.panes[pi].last_layout_h <= 0.0
-        let newly_visible: bool = !str_vec_contains(rt.prev_visible_blocks.view_of(), card.block_id)
-        let want_focus: bool = m.is_focused && in_terminals && !has_overlay && card.block_id == focused_bid
-        if is_first_layout || m.rex.panes[pi].last_focus != want_focus || m.rex.panes[pi].pane.focused != want_focus {
-            let emit_focus_bytes: bool = !is_first_layout && (m.rex.panes[pi].last_focus != want_focus)
-            m.rex.panes[pi].last_focus = want_focus
-            if want_focus {
-                m.rex.clear_block_bell(card.block_id)
-            }
-            let f_actions: Vec<ui.terminal.PaneAction> = []
-            m.rex.panes[pi].pane.handle_input(.Focus(want_focus), now_ns, mut f_actions)
-            if !f_actions.is_empty() {
-                drain_pane_actions_ex(mut m, card.block_id, mut rt, mut sh, mut f_actions, emit_focus_bytes, now_ns)
-            }
-        }
-
-        // 3. Resize ONLY when exact terminal viewport dimensions actually changed.
-        // Suppress SendBytes on Resize/tick so Vein never double-sends CSI 48 or CSI ?997;1n
-        // (Rex Server's own libghostty VT already replies to PTY queries & in-band resize!).
-        let dw: f32 = std.f32.abs(m.rex.panes[pi].last_layout_w - term_rect.w)
-        let dh: f32 = std.f32.abs(m.rex.panes[pi].last_layout_h - term_rect.h)
-        if is_first_layout || dw > 0.25 || dh > 0.25 {
-            m.rex.panes[pi].last_layout_w = term_rect.w
-            m.rex.panes[pi].last_layout_h = term_rect.h
-            if is_first_layout || newly_visible {
-                let past_ns: u64 = if now_ns >= VEIN_INITIAL_RESIZE_OFFSET_NS {
-                    now_ns - VEIN_INITIAL_RESIZE_OFFSET_NS
-                } else {
-                    0u64
-                }
-                let tick_ns: u64 = if now_ns >= VEIN_INITIAL_RESIZE_OFFSET_NS {
-                    now_ns
-                } else {
-                    VEIN_INITIAL_RESIZE_OFFSET_NS
-                }
-                let init_actions: Vec<ui.terminal.PaneAction> = []
-                m.rex.panes[pi].pane.handle_input(
-                    .Resize { width_pt: term_rect.w, height_pt: term_rect.h },
-                    past_ns,
-                    mut init_actions,
-                )
-                m.rex.panes[pi].pane.tick(tick_ns, mut init_actions)
-                m.rex.panes[pi].pane.flush_snapshot()
-                if !init_actions.is_empty() {
-                    drain_pane_actions_ex(mut m, card.block_id, mut rt, mut sh, mut init_actions, false, now_ns)
-                }
-                let cur_sz: vt.GridSize = m.rex.panes[pi].pane.term.size()
-                m.rex.resize_block_with_cell(card.block_id, cur_sz.cols, cur_sz.rows, cw_px, ch_px)
-            } else {
-                let r_actions: Vec<ui.terminal.PaneAction> = []
-                m.rex.panes[pi].pane.handle_input(
-                    .Resize { width_pt: term_rect.w, height_pt: term_rect.h },
-                    now_ns,
-                    mut r_actions,
-                )
-                if !r_actions.is_empty() {
-                    drain_pane_actions_ex(mut m, card.block_id, mut rt, mut sh, mut r_actions, false, now_ns)
-                }
-            }
-        }
-
-        // 4. Trigger VT screen hydration only AFTER initial pane & Rex sizing has been sent
-        // AND `/api/data` has reached `.LiveVt` (otherwise `.LiveVt` transition right after
-        // `GHOSTSNP` triggers `rehydrate_pane_from_format` automatically with zero dead gap!).
-        if !m.rex.panes[pi].format_requested && m.rex.pane_is_data_live(card.block_id) {
-            m.rex.request_format_hydration(card.block_id)
-        }
+    if cos_opt is .Some((cos_bid, cos_rect)) {
+        next_visible.push(cos_bid.clone())
+        let cos_want_focus: bool = m.is_focused && !has_overlay && ((m.workspace_mode is .CoS) || cos_float_focused)
+        sync_one_pane_layout(
+            mut m,
+            cos_bid,
+            cos_rect,
+            cos_want_focus,
+            theme.clone(),
+            cw_px,
+            ch_px,
+            mut rt,
+            mut sh,
+            now_ns,
+        )
     }
     rt.prev_visible_blocks = move next_visible
 }
@@ -2637,14 +2897,14 @@ priv fn cancel_active_pointer_drags(mut m: VeinModel, mut rt: RuntimeState) {
             m.rex.panes[pi].pane.cancel_pointer()
         }
     }
+    m.cos_dragging = false
+    m.cos_resizing = false
+    rt.overlay_scroll_acc = 0.0
     rt.header_press_block = .None
 }
 
 priv fn focused_pane_has_overlay(m: VeinModel) -> bool {
-    if !(m.workspace_mode is .Terminals) {
-        return false
-    }
-    let .Some(fbid) = m.rex.focused_block_id() else { return false }
+    let .Some(fbid) = active_input_term_block(m) else { return false }
     let .Some(pi) = m.rex.find_pane_idx(fbid) else { return false }
     !(m.rex.panes[pi].pane.overlay is .None)
 }
@@ -2681,6 +2941,44 @@ priv fn sync_ime_cursor(m: VeinModel, mut rt: RuntimeState, mut sh: ui.Window)
             active: 1u32,
             pad: 0u32,
         }
+    } else if !vein_has_overlay(m)
+        && ((m.workspace_mode is .CoS) || (cos_float_is_shown(m) && !m.cos_collapsed && m.cos_pane_focused))
+        && (active_cos_term_block_and_rect(m) is .Some(_))
+    {
+        let res: ui.ImeCursor = ui.ImeCursor.inactive()
+        if active_cos_term_block_and_rect(m) is .Some((cos_bid, trect)) {
+            if m.rex.find_pane_idx(cos_bid) is .Some(pi) {
+                let pm: ui.terminal.CellMetrics = m.rex.panes[pi].pane.metrics
+                if m.rex.panes[pi].pane.overlay is ui.terminal.Overlay.Find(_) {
+                    let fx: f32 = if trect.w > 220.0 { trect.x + trect.w - 200.0 } else { trect.x + 12.0 }
+                    res = ui.ImeCursor {
+                        x: fx,
+                        y: trect.y + 12.0,
+                        w: 2.0,
+                        h: 18.0,
+                        sel_start: 0u32,
+                        sel_end: 0u32,
+                        active: 1u32,
+                        pad: 0u32,
+                    }
+                } else {
+                    let cur: vt.Cursor = m.rex.panes[pi].pane.term.cursor()
+                    let cx: f32 = trect.x + pm.pad_x + cur.col.to_f32() * pm.cell_w
+                    let cy: f32 = trect.y + pm.pad_y + cur.row.to_f32() * pm.cell_h
+                    res = ui.ImeCursor {
+                        x: cx,
+                        y: cy,
+                        w: pm.cell_w,
+                        h: pm.cell_h,
+                        sel_start: 0u32,
+                        sel_end: 0u32,
+                        active: 1u32,
+                        pad: 0u32,
+                    }
+                }
+            }
+        }
+        res
     } else if (m.workspace_mode is .Terminals) && !vein_has_overlay(m) {
         let focused_bid: str = m.rex.focused_block_id() ?? ""
         let cards: Vec<ComputedPaneRect> = vein_pane_card_rects(m)
@@ -2944,6 +3242,134 @@ priv fn drain_ui_msgs(
                     sync_per_session_workspace_mode(mut m, mut rt)
                 }
             }
+            .ToggleCosFloat => {
+                dismiss_tooltip(mut m, mut rt)
+                if m.workspace_mode is .CoS {
+                    set_active_workspace_mode(mut m, mut rt, .Terminals)
+                    m.cos_floating = true
+                    m.cos_collapsed = false
+                    m.cos_pane_focused = true
+                } else {
+                    m.cos_floating = !m.cos_floating
+                    if m.cos_floating {
+                        m.cos_collapsed = false
+                        m.cos_pane_focused = true
+                    } else {
+                        m.cos_pane_focused = false
+                        m.cos_dragging = false
+                        m.cos_resizing = false
+                    }
+                }
+                m.rex.view_dirty = true
+            }
+            .SetCosFloat(on) => {
+                dismiss_tooltip(mut m, mut rt)
+                m.cos_floating = on
+                if on {
+                    m.cos_collapsed = false
+                    m.cos_pane_focused = true
+                } else {
+                    m.cos_pane_focused = false
+                    m.cos_dragging = false
+                    m.cos_resizing = false
+                }
+                m.rex.view_dirty = true
+            }
+            .ToggleCosCollapse => {
+                dismiss_tooltip(mut m, mut rt)
+                if !m.cos_floating {
+                    m.cos_floating = true
+                    m.cos_collapsed = false
+                    m.cos_pane_focused = true
+                } else {
+                    m.cos_collapsed = !m.cos_collapsed
+                    m.cos_pane_focused = !m.cos_collapsed
+                    if m.cos_collapsed {
+                        m.cos_dragging = false
+                        m.cos_resizing = false
+                    }
+                }
+                m.rex.view_dirty = true
+            }
+            .SetCosCorner(corner) => {
+                m.cos_corner = corner
+                m.cos_dragging = false
+                m.rex.view_dirty = true
+            }
+            .SpawnCosAgent(kind) => {
+                if m.rex.active_session_id() is .Some(sid) {
+                    let cwd: str = match m.rex.focused_block_id() {
+                        .Some(fbid) => {
+                            let p: str = m.rex.block_pwd(fbid)
+                            if !p.is_empty() { p } else { m.home_dir.clone() }
+                        }
+                        .None => m.home_dir.clone(),
+                    }
+                    let kstr: str = cos_agent_kind_str(kind)
+                    m.cos_global_active = false
+                    m.rex.spawn_cos_pane(sid, kstr, cwd)
+                    show_toast(mut m, mut rt, "Spawning CoS (${kstr})...", now_ns)
+                    m.rex.view_dirty = true
+                }
+            }
+            .PinMetaAsCos(mi) => {
+                if vein_resolve_block_meta(m, mi) is .Some((sid, _, bid)) {
+                    let target_sid: str = if !sid.is_empty() { sid } else { m.rex.active_session_id() ?? "" }
+                    if !target_sid.is_empty() {
+                        pin_cos_for_session(mut m, target_sid, bid)
+                        m.cos_pane_focused = true
+                        show_toast(mut m, mut rt, "Pinned Chief of Staff", now_ns)
+                    }
+                }
+            }
+            .PinPaneAsCos(bi) => {
+                if vein_resolve_active_block(m, bi) is .Some(bid) {
+                    if m.rex.active_session_id() is .Some(sid) {
+                        pin_cos_for_session(mut m, sid, bid)
+                        m.cos_pane_focused = true
+                        show_toast(mut m, mut rt, "Pinned Chief of Staff", now_ns)
+                    }
+                }
+            }
+            .UnpinActiveCos => {
+                unpin_cos_for_active(mut m)
+                show_toast(mut m, mut rt, "Unpinned Chief of Staff", now_ns)
+            }
+            .OpenGlobalCos => {
+                if m.cos_global_active {
+                    m.cos_global_active = false
+                    show_toast(mut m, mut rt, "Workspace Chief of Staff", now_ns)
+                } else {
+                    if m.global_cos_block.is_empty() {
+                        if vein_cos_active_block(m) is .Some(cur_b) {
+                            m.global_cos_block = cur_b
+                        } else if m.rex.focused_block_id() is .Some(fbid) {
+                            m.global_cos_block = fbid
+                        }
+                    }
+                    m.cos_global_active = true
+                    sync_pinned_cos_blocks(mut m)
+                    show_toast(mut m, mut rt, "Global Chief of Staff", now_ns)
+                }
+                m.rex.view_dirty = true
+            }
+            .FocusCosPane => {
+                if vein_cos_active_block(m) is .Some(cos_bid) {
+                    if m.rex.find_block_meta_idx(cos_bid) is .Some(mi) {
+                        let sid: str = m.rex.block_meta[mi].session_id.clone()
+                        let wid: str = m.rex.block_meta[mi].window_id.clone()
+                        if !sid.is_empty() && !wid.is_empty() {
+                            prepare_jump_to_session_terminals(mut m, mut rt, sid)
+                            m.rex.focus_or_open_window_for_block(sid, wid, cos_bid)
+                            m.cos_pane_focused = false
+                        }
+                    } else {
+                        set_active_workspace_mode(mut m, mut rt, .Terminals)
+                        m.rex.focus_block(cos_bid)
+                    }
+                    m.rex.view_dirty = true
+                }
+            }
             .SetMissionTab(tab) => {
                 m.mission_tab = tab
                 m.mission_focus_idx = 0u64
@@ -3119,12 +3545,12 @@ priv fn drain_ui_msgs(
                 let bid: str = if !m.ctx_menu_block_id.is_empty() {
                     m.ctx_menu_block_id.clone()
                 } else {
-                    m.rex.focused_block_id() ?? ""
+                    active_input_term_block(m) ?? (m.rex.focused_block_id() ?? "")
                 }
                 m.ctx_menu_open = false
                 m.ctx_menu_block_id = ""
                 m.ctx_menu_idx = 0u64
-                if !(m.workspace_mode is .Terminals) {
+                if !(m.workspace_mode is .Terminals) && !(m.workspace_mode is .CoS) && !(cos_float_is_shown(m) && !m.cos_collapsed) {
                     set_active_workspace_mode(mut m, mut rt, .Terminals)
                 }
                 if !bid.is_empty() {
@@ -3581,7 +4007,8 @@ priv fn drain_ui_msgs(
                 m.rex.view_dirty = true
             }
             .PaletteCopy => {
-                if m.rex.focused_block_id() is .Some(fbid) {
+                if (active_input_term_block(m) ?? (m.rex.focused_block_id() ?? "")) != "" {
+                    let fbid: str = active_input_term_block(m) ?? (m.rex.focused_block_id() ?? "")
                     if m.rex.find_pane_idx(fbid) is .Some(pi) {
                         let actions: Vec<ui.terminal.PaneAction> = []
                         m.rex.panes[pi].pane.handle_input(.Copy, now_ns, mut actions)
@@ -3590,14 +4017,16 @@ priv fn drain_ui_msgs(
                 }
             }
             .PalettePaste => {
-                if m.rex.focused_block_id() is .Some(fbid) {
+                let fbid: str = active_input_term_block(m) ?? (m.rex.focused_block_id() ?? "")
+                if !fbid.is_empty() {
                     if vein_clipboard_read(sh, m.is_focused, false) is .Some(clip) && !clip.is_empty() {
                         paste_text_into_pane(mut m, fbid, clip, mut rt, mut sh, now_ns)
                     }
                 }
             }
             .PaletteCopyVisible => {
-                if m.rex.focused_block_id() is .Some(fbid) {
+                let fbid: str = active_input_term_block(m) ?? (m.rex.focused_block_id() ?? "")
+                if !fbid.is_empty() {
                     let txt: str = visible_pane_text(m, fbid)
                     if !txt.is_empty() && vein_clipboard_write(mut sh, m.is_focused, txt) {
                         show_copy_toast(mut m, mut rt, txt, now_ns)
@@ -4287,7 +4716,7 @@ priv fn handle_overlay_key_event(
 }
 
 priv fn scroll_focused_primary(mut m: VeinModel, delta: i64, to_extreme: i32, now_ns: u64) -> bool {
-    let .Some(fbid) = m.rex.focused_block_id() else { return false }
+    let .Some(fbid) = active_input_term_block(m) else { return false }
     let .Some(pi) = m.rex.find_pane_idx(fbid) else { return false }
     if !(m.rex.panes[pi].pane.overlay is .None) || m.rex.panes[pi].pane.term.is_alt_screen() {
         return false
@@ -4341,12 +4770,12 @@ priv fn try_handle_shortcut(
 
     // Logs inline search input captures typing while focused (with Paste/Copy + global nav pass-through).
     if (m.workspace_mode is .Logs) && m.log_search_focused {
-        // Allow Alt+1/2/3 workspace mode switch to pass through cleanly (defocusing search).
+        // Allow Alt+0/1/2/3 workspace mode switch to pass through cleanly (defocusing search).
         if mods.alt && !mods.ctrl && !mods.shift && !mods.super_key && !is_repeat {
             let dcp: i32 = if ev.kind == ui.engine.EV_TEXT { ev.b } else if ev.kind == ui.engine.EV_KEY { ev.a } else { 0i32 }
-            if dcp == 49i32 || dcp == 50i32 || dcp == 51i32 {
+            if dcp == 48i32 || dcp == 49i32 || dcp == 50i32 || dcp == 51i32 {
                 m.log_search_focused = false
-                // Fall through to global Alt+1/2/3 handler below.
+                // Fall through to global Alt+0/1/2/3 handler below.
             } else if ev.kind == ui.engine.EV_KEY {
                 return true
             }
@@ -4458,7 +4887,7 @@ priv fn try_handle_shortcut(
         }
     }
 
-    // Wave 2: Alt+1 / Alt+2 / Alt+3 switch workspace mode (Terminals / Mission / Logs).
+    // Alt+0 / Alt+1 / Alt+2 / Alt+3 switch workspace mode (CoS / Terminals / Mission / Logs).
     // Note: on Linux Wayland, Alt+<digit> may arrive as EV_TEXT (ev.b) OR EV_KEY (ev.a)!
     if mods.alt && !mods.ctrl && !mods.shift && !mods.super_key && !is_repeat {
         let digit_cp: i32 = if ev.kind == ui.engine.EV_TEXT {
@@ -4467,6 +4896,10 @@ priv fn try_handle_shortcut(
             ev.a
         } else {
             0i32
+        }
+        if digit_cp == 48i32 { // Alt+0 -> Chief of Staff
+            set_active_workspace_mode(mut m, mut rt, .CoS)
+            return true
         }
         if digit_cp == 49i32 { // Alt+1 -> Terminals
             set_active_workspace_mode(mut m, mut rt, .Terminals)
@@ -4487,7 +4920,7 @@ priv fn try_handle_shortcut(
     }
     let code: i32 = ev.a
 
-    // Escape cancels pending confirmations first (even in Terminals mode).
+    // Escape cancels pending confirmations first (even in Terminals/CoS mode).
     if code == ui.engine.HOST_KEY_ESCAPE && !mods.ctrl && !mods.alt && !mods.super_key && !is_repeat {
         if !(m.confirm_destroy_session is .None) || !(m.confirm_close_block is .None) {
             m.confirm_destroy_session = .None
@@ -4497,8 +4930,12 @@ priv fn try_handle_shortcut(
         }
     }
 
-    // Escape in Mission/Logs closes Mission Inspector or returns to Terminals.
-    if !(m.workspace_mode is .Terminals) && code == ui.engine.HOST_KEY_ESCAPE && !mods.ctrl && !mods.alt && !mods.super_key && !is_repeat {
+    // Escape in Mission/Logs closes Mission Inspector or returns to Terminals
+    // (never hijack Escape in `.CoS` or when floating CoS is focused!).
+    let cos_float_has_focus: bool = cos_float_is_shown(m) && !m.cos_collapsed && m.cos_pane_focused
+    if ((m.workspace_mode is .Mission) || (m.workspace_mode is .Logs)) && !cos_float_has_focus
+        && code == ui.engine.HOST_KEY_ESCAPE && !mods.ctrl && !mods.alt && !mods.super_key && !is_repeat
+    {
         if (m.workspace_mode is .Mission) && (m.mission_selected_block is .Some(_)) {
             m.mission_selected_block = .None
             m.confirm_close_block = .None
@@ -4509,8 +4946,8 @@ priv fn try_handle_shortcut(
         return true
     }
 
-    // Keyboard navigation in Logs & Mission views (#32).
-    if !(m.workspace_mode is .Terminals) && !mods.ctrl && !mods.alt && !mods.super_key && !is_repeat {
+    // Keyboard navigation in Logs & Mission views (#32, only when floating CoS is not focused).
+    if ((m.workspace_mode is .Mission) || (m.workspace_mode is .Logs)) && !cos_float_has_focus && !mods.ctrl && !mods.alt && !mods.super_key && !is_repeat {
         if m.workspace_mode is .Logs {
             let active_sid: str = m.rex.active_session_id() ?? ""
             let eff_frozen: u64 = if m.log_follow { 0u64 } else { m.log_frozen_seq }
@@ -4608,12 +5045,13 @@ priv fn try_handle_shortcut(
         }
     }
 
-    // P1-1: Shift+PageUp / Shift+PageDown / Shift+Home / Shift+End scrollback on primary screen.
-    if (m.workspace_mode is .Terminals) && mods.shift && !mods.ctrl && !mods.alt && !mods.super_key {
+    // P1-1: Shift+PageUp / Shift+PageDown / Shift+Home / Shift+End scrollback on primary screen
+    // (works in Terminals, full-canvas CoS, and focused floating CoS).
+    if mods.shift && !mods.ctrl && !mods.alt && !mods.super_key {
         if code == ui.engine.HOST_KEY_PAGE_UP || code == ui.engine.HOST_KEY_PAGE_DOWN
             || code == ui.engine.HOST_KEY_HOME || code == ui.engine.HOST_KEY_END
         {
-            if m.rex.focused_block_id() is .Some(fbid) {
+            if active_input_term_block(m) is .Some(fbid) {
                 if m.rex.find_pane_idx(fbid) is .Some(pi) {
                     let rows: u64 = m.rex.panes[pi].pane.term.size().rows
                     let page: i64 = if rows > 2u64 { (rows - 1u64).to_i64() } else { 1i64 }
@@ -4679,6 +5117,11 @@ priv fn try_handle_shortcut(
                 }
                 if lc == 97u32 { // Cmd+Shift+A: Toggle Watch sidebar
                     m.pending_msgs.push(.ToggleWatchMode)
+                    let _ = drain_ui_msgs(mut m, mut live_cfg, mut rt, mut sh, now_ns)
+                    return true
+                }
+                if lc == 111u32 { // Cmd+Shift+O: Toggle Floating Chief of Staff
+                    m.pending_msgs.push(.ToggleCosFloat)
                     let _ = drain_ui_msgs(mut m, mut live_cfg, mut rt, mut sh, now_ns)
                     return true
                 }
@@ -4785,8 +5228,13 @@ priv fn try_handle_shortcut(
                 let _ = drain_ui_msgs(mut m, mut live_cfg, mut rt, mut sh, now_ns)
                 return true
             }
-            if lc == 102u32 { // F: Find in focused terminal
-                if (m.workspace_mode is .Terminals) && m.rex.focused_block_id() is .Some(fbid) {
+            if lc == 111u32 { // O: Toggle Floating Chief of Staff (PiP corner panel)
+                m.pending_msgs.push(.ToggleCosFloat)
+                let _ = drain_ui_msgs(mut m, mut live_cfg, mut rt, mut sh, now_ns)
+                return true
+            }
+            if lc == 102u32 { // F: Find in focused terminal (including CoS)
+                if active_input_term_block(m) is .Some(fbid) {
                     if m.rex.find_pane_idx(fbid) is .Some(pi) {
                         let actions: Vec<ui.terminal.PaneAction> = []
                         m.rex.panes[pi].pane.handle_input(.OpenFind, now_ns, mut actions)
@@ -4796,7 +5244,7 @@ priv fn try_handle_shortcut(
                 }
                 return true
             }
-            if lc == 99u32 && !(m.workspace_mode is .Terminals) { // Ctrl+Shift+C in Mission / Logs
+            if lc == 99u32 && ((m.workspace_mode is .Mission) || (m.workspace_mode is .Logs)) && !cos_float_has_focus { // Ctrl+Shift+C in Mission / Logs
                 if m.workspace_mode is .Mission {
                     m.pending_msgs.push(.CopyMissionTail)
                 } else {
@@ -4809,7 +5257,7 @@ priv fn try_handle_shortcut(
     }
 
     // Super+C, Ctrl+Shift+C (with or without held Super on Omarchy), or Ctrl+Insert in Mission / Logs.
-    if !(m.workspace_mode is .Terminals) {
+    if ((m.workspace_mode is .Mission) || (m.workspace_mode is .Logs)) && !cos_float_has_focus {
         let is_nonterm_copy: bool = (code == ui.engine.HOST_KEY_INSERT && mods.ctrl && !mods.shift && !mods.alt && !mods.super_key)
             || (!mods.alt && ((mods.ctrl && mods.shift) || (mods.super_key && !mods.ctrl)) && match key_opt {
                 .Some(.Char(cp)) => cp == 99u32 || cp == 67u32,
@@ -4826,13 +5274,13 @@ priv fn try_handle_shortcut(
         }
     }
 
-    // P0-1: Smart Ctrl+C in Terminals — if text is selected, copy & clear selection instead of
-    // sending SIGINT! When nothing is selected, return false so Ctrl+C sends SIGINT normally.
-    if (m.workspace_mode is .Terminals) && rt.smart_ctrl_c && mods.ctrl && !mods.shift && !mods.alt && !mods.super_key {
+    // P0-1: Smart Ctrl+C in active terminal (Terminals, full-canvas CoS, or focused floating CoS) —
+    // if text is selected, copy & clear selection instead of sending SIGINT!
+    if rt.smart_ctrl_c && mods.ctrl && !mods.shift && !mods.alt && !mods.super_key {
         if key_opt is .Some(.Char(cp)) {
             let lc: u32 = if cp >= 65u32 && cp <= 90u32 { cp + 32u32 } else { cp }
             if lc == 99u32 {
-                if m.rex.focused_block_id() is .Some(fbid) {
+                if active_input_term_block(m) is .Some(fbid) {
                     if m.rex.find_pane_idx(fbid) is .Some(pi) {
                         if m.rex.panes[pi].pane.selection is .Some(_) {
                             let actions: Vec<ui.terminal.PaneAction> = []
@@ -4897,10 +5345,17 @@ priv fn clear_pane_dirty(mut m: VeinModel) {
 }
 
 priv fn sync_all_gpu_media(mut m: VeinModel, mut sh: ui.Window) needs { ui.WindowHost } {
-    // Only upload GPU media textures for currently visible panes (#42).
+    // Only upload GPU media textures for currently visible panes (including active CoS, #42).
     let cards: Vec<ComputedPaneRect> = vein_pane_card_rects(m)
     for ci in 0u64..cards.len() {
         if m.rex.find_pane_idx(cards[ci].block_id) is .Some(pi) {
+            if m.rex.panes[pi].pane.has_pending_media_sync() {
+                m.rex.panes[pi].pane.sync_gpu_media(mut sh)
+            }
+        }
+    }
+    if active_cos_term_block_and_rect(m) is .Some((cos_bid, _)) {
+        if m.rex.find_pane_idx(cos_bid) is .Some(pi) {
             if m.rex.panes[pi].pane.has_pending_media_sync() {
                 m.rex.panes[pi].pane.sync_gpu_media(mut sh)
             }
@@ -4927,7 +5382,38 @@ priv fn update_pointer_cursor(
     let py: f32 = rt.ptr_y
     let want: ui.PointerCursor = if rt.split_drag.active {
         if rt.split_drag.horizontal { .ResizeEW } else { .ResizeNS }
-    } else if vein_has_overlay(m) || !(m.workspace_mode is .Terminals) {
+    } else if m.cos_resizing {
+        .ResizeEW
+    } else if m.cos_dragging {
+        .Pointer
+    } else if vein_has_overlay(m) {
+        .Default
+    } else if cos_float_is_shown(m) && m.cos_collapsed && point_in_ui_rect(vein_cos_pill_rect(m), px, py) {
+        .Pointer
+    } else if cos_float_is_shown(m) && !m.cos_collapsed && point_in_ui_rect(vein_cos_float_rect(m), px, py) {
+        if point_in_ui_rect(vein_cos_resize_grip_rect(m), px, py) {
+            .ResizeEW
+        } else if point_in_ui_rect(vein_cos_header_rect(m), px, py) {
+            let hr: ui.Rect = vein_cos_header_rect(m)
+            if px >= hr.x + hr.w - 86.0 { .Pointer } else { .Default }
+        } else if active_cos_term_block_and_rect(m) is .Some((cos_bid, cos_trect)) && point_in_rect(cos_trect, px, py) {
+            match m.rex.find_pane_idx(cos_bid) {
+                .Some(pi) => if m.rex.panes[pi].pane.hover is .Some(_) { .Pointer } else { .Text },
+                .None => .Text,
+            }
+        } else {
+            .Default
+        }
+    } else if m.workspace_mode is .CoS {
+        if active_cos_term_block_and_rect(m) is .Some((cos_bid, cos_trect)) && point_in_rect(cos_trect, px, py) {
+            match m.rex.find_pane_idx(cos_bid) {
+                .Some(pi) => if m.rex.panes[pi].pane.hover is .Some(_) { .Pointer } else { .Text },
+                .None => .Text,
+            }
+        } else {
+            .Default
+        }
+    } else if !(m.workspace_mode is .Terminals) {
         .Default
     } else {
         let divs: Vec<ComputedSplitDivider> = vein_pane_split_dividers(m)
@@ -4994,6 +5480,20 @@ priv fn all_visible_panes_settled(m: VeinModel) -> bool {
     if !m.rex.connected || (m.rex.active_view is .None) {
         return false
     }
+    if m.workspace_mode is .CoS {
+        match vein_cos_active_block(m) {
+            .Some(cos_bid) => {
+                let .Some(pi) = m.rex.find_pane_idx(cos_bid) else { return false }
+                let p = m.rex.panes[pi]
+                if !p.hydrated || p.last_cols == 0u64 || p.last_rows == 0u64 {
+                    return false
+                }
+                let sz: vt.GridSize = p.pane.term.size()
+                return sz.cols == p.last_cols && sz.rows == p.last_rows
+            }
+            .None => return true,
+        }
+    }
     let cards: Vec<ComputedPaneRect> = vein_terminal_pane_rects(m)
     if cards.is_empty() {
         return false
@@ -5010,6 +5510,117 @@ priv fn all_visible_panes_settled(m: VeinModel) -> bool {
         }
     }
     true
+}
+
+/// Routes a pointer/scroll event inside the active CoS terminal viewport (full-canvas or floating PiP).
+priv fn route_cos_term_pointer_event(
+    ev: ui.engine.HostEvent,
+    cos_bid: str,
+    trect: RexRect,
+    mut model: VeinModel,
+    mut scene: ui.Scene<VeinMsg>,
+    mut rt: RuntimeState,
+    mut sh: ui.Window,
+    ev_now: u64,
+) needs { ui.WindowHost, ui.desktop.Host, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } {
+    if rt.scene_had_hover && ev.kind == ui.engine.EV_MOVE {
+        rt.scene_had_hover = false
+        if ui.engine.HostEvent.input(ev, rt.ptr_x, rt.ptr_y) is .Some(inp) {
+            scene.input_with(mut model, inp, vein_draw, vein_on_msg)
+            model.rex.view_dirty = true
+        }
+        sync_tooltip_hover(mut model, mut rt, scene, ev_now)
+    }
+    if ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_SCROLL {
+        dismiss_tooltip(mut model, mut rt)
+    }
+    if ev.kind == ui.engine.EV_UP {
+        rt.header_press_block = .None
+    }
+    if rt.last_hover_block is .Some(prev_bid) && prev_bid != cos_bid {
+        let pbid: str = prev_bid.clone()
+        clear_pane_pointer_hover(mut model, pbid)
+    }
+    rt.last_hover_block = .Some(cos_bid.clone())
+    rt.trace.record(ev, "cos_pane", cos_bid)
+
+    if ev.kind == ui.engine.EV_DOWN {
+        let btn: ui.Button = ui.engine.button_from_mods(ev.mods)
+        let ptr_mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods | rt.tracked_mods, rt.platform)
+        let mouse_tracked: bool = match model.rex.find_pane_idx(cos_bid) {
+            .Some(pi) => !(model.rex.panes[pi].pane.term.modes().mouse_tracking is vt.MouseTracking.None),
+            .None => false,
+        }
+        let bypass_app_mouse: bool = !mouse_tracked || ptr_mods.shift
+        let was_focused: bool = model.cos_pane_focused
+        model.cos_pane_focused = true
+        model.rex.clear_block_bell(cos_bid)
+        if !was_focused {
+            sync_pane_sizes_and_themes(mut model, mut rt, mut sh, ev_now)
+            model.rex.view_dirty = true
+        }
+        if (btn is .Middle) && bypass_app_mouse {
+            let sel_clip: str = ""
+            for spi in 0u64..model.rex.panes.len() {
+                if model.rex.panes[spi].pane.selection is .Some(_) {
+                    let stxt: str = model.rex.panes[spi].pane.term.selected_text()
+                    if !stxt.is_empty() {
+                        sel_clip = stxt
+                        break
+                    }
+                }
+            }
+            if !sel_clip.is_empty() {
+                paste_text_into_pane(mut model, cos_bid, sel_clip, mut rt, mut sh, ev_now)
+            } else if vein_clipboard_read(sh, model.is_focused, true) is .Some(clip) && !clip.is_empty() {
+                paste_text_into_pane(mut model, cos_bid, clip, mut rt, mut sh, ev_now)
+            }
+            return
+        }
+        if (btn is .Right) && !ptr_mods.shift {
+            cancel_active_pointer_drags(mut model, mut rt)
+            clear_pane_pointer_hover(mut model, cos_bid.clone())
+            model.ctx_menu_open = true
+            model.ctx_menu_x = rt.ptr_x
+            model.ctx_menu_y = rt.ptr_y
+            model.ctx_menu_block_id = cos_bid.clone()
+            model.ctx_menu_idx = 0u64
+            model.rex.view_dirty = true
+            update_pointer_cursor(model, mut rt, mut sh)
+            return
+        }
+        rt.term_drag_block = .Some(cos_bid.clone())
+        rt.term_drag_button = btn
+    }
+    if model.rex.find_pane_idx(cos_bid) is .Some(pi) {
+        let shifted: ui.engine.HostEvent = shift_ev_xy(ev, trect.x, trect.y)
+        let ev_mono: ui.engine.HostEvent = ui.engine.HostEvent { t_ns: ev_now, ..shifted }
+        model.rex.panes[pi].tracker.tracked_mods = rt.tracked_mods
+        let ctx: ui.terminal.InputContext = ui.terminal.InputContext {
+            overlay_open: !(model.rex.panes[pi].pane.overlay is .None),
+            has_selection: model.rex.panes[pi].pane.selection is .Some(_),
+            platform: rt.platform,
+        }
+        let p_metrics: ui.terminal.CellMetrics = model.rex.panes[pi].pane.metrics
+        let p_size: vt.GridSize = model.rex.panes[pi].pane.term.size()
+        if ui.terminal.translate_host_event(
+            ev_mono,
+            p_metrics,
+            p_size,
+            rt.ptr_x - trect.x,
+            rt.ptr_y - trect.y,
+            ctx,
+            "",
+            mut model.rex.panes[pi].tracker,
+        ) is .Some(pinp) {
+            let actions: Vec<ui.terminal.PaneAction> = []
+            model.rex.panes[pi].pane.handle_input(pinp, ev_now, mut actions)
+            drain_pane_actions(mut model, cos_bid, mut rt, mut sh, mut actions, ev_now)
+        }
+    }
+    if ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_SCROLL {
+        update_pointer_cursor(model, mut rt, mut sh)
+    }
 }
 
 /// Unified event dispatcher used identically by BOTH real Wayland events (`sh.poll`) and
@@ -5196,6 +5807,55 @@ priv fn dispatch_host_event(
             return
         }
     }
+    rt.overlay_scroll_acc = 0.0
+
+    // Active floating CoS titlebar drag captures pointer move and left-button snap release.
+    if model.cos_dragging && is_ptr_ev {
+        if ev.kind == ui.engine.EV_MOVE {
+            model.cos_drag_x = rt.ptr_x - rt.cos_drag_off_x
+            model.cos_drag_y = rt.ptr_y - rt.cos_drag_off_y
+            model.rex.view_dirty = true
+            rt.trace.record(ev, "cos_drag", "move")
+        } else if ev.kind == ui.engine.EV_UP && (ui.engine.button_from_mods(ev.mods) is .Left) {
+            let fr: ui.Rect = vein_cos_float_rect(model)
+            model.cos_corner = vein_cos_snap_corner(model, fr.x + fr.w * 0.5, fr.y + fr.h * 0.5)
+            model.cos_dragging = false
+            model.rex.view_dirty = true
+            rt.trace.record(ev, "cos_drag", "snap ${cos_corner_to_str(model.cos_corner)}")
+            update_pointer_cursor(model, mut rt, mut sh)
+        }
+        return
+    }
+
+    // Active floating CoS inner-corner resize drag captures pointer move and left-button release.
+    if model.cos_resizing && is_ptr_ev {
+        if ev.kind == ui.engine.EV_MOVE {
+            let dx: f32 = rt.ptr_x - rt.cos_resize_start_x
+            let dy: f32 = rt.ptr_y - rt.cos_resize_start_y
+            let (raw_w, raw_h) = match model.cos_corner {
+                .BottomRight => (rt.cos_resize_start_w - dx, rt.cos_resize_start_h - dy),
+                .BottomLeft => (rt.cos_resize_start_w + dx, rt.cos_resize_start_h - dy),
+                .TopRight => (rt.cos_resize_start_w - dx, rt.cos_resize_start_h + dy),
+                .TopLeft => (rt.cos_resize_start_w + dx, rt.cos_resize_start_h + dy),
+            }
+            let (_, _, ws_w, ws_h) = vein_workspace_origin(model)
+            let max_w: f32 = if ws_w - COS_MARGIN_PT * 2.0 < COS_MAX_W_PT { ws_w - COS_MARGIN_PT * 2.0 } else { COS_MAX_W_PT }
+            let max_h: f32 = if ws_h - COS_MARGIN_PT * 2.0 < COS_MAX_H_PT { ws_h - COS_MARGIN_PT * 2.0 } else { COS_MAX_H_PT }
+            let eff_max_w: f32 = if max_w > COS_MIN_W_PT { max_w } else { COS_MIN_W_PT }
+            let eff_max_h: f32 = if max_h > COS_MIN_H_PT { max_h } else { COS_MIN_H_PT }
+            model.cos_w = if raw_w < COS_MIN_W_PT { COS_MIN_W_PT } else if raw_w > eff_max_w { eff_max_w } else { raw_w }
+            model.cos_h = if raw_h < COS_MIN_H_PT { COS_MIN_H_PT } else if raw_h > eff_max_h { eff_max_h } else { raw_h }
+            model.rex.view_dirty = true
+            sync_pane_sizes_and_themes(mut model, mut rt, mut sh, ev_now)
+            rt.trace.record(ev, "cos_resize", "${model.cos_w.to_i64()}x${model.cos_h.to_i64()}")
+        } else if ev.kind == ui.engine.EV_UP && (ui.engine.button_from_mods(ev.mods) is .Left) {
+            model.cos_resizing = false
+            sync_pane_sizes_and_themes(mut model, mut rt, mut sh, ev_now)
+            update_pointer_cursor(model, mut rt, mut sh)
+            rt.trace.record(ev, "cos_resize", "end")
+        }
+        return
+    }
 
     // Active split-divider drag captures pointer move and left-button release.
     if rt.split_drag.active && is_ptr_ev {
@@ -5291,7 +5951,7 @@ priv fn dispatch_host_event(
     if is_ptr_ev {
         let cards: Vec<ComputedPaneRect> = vein_pane_card_rects(model)
 
-        // 1) Active terminal pointer drag capture.
+        // 1) Active terminal pointer drag capture (supports both workspace cards and CoS pane).
         if rt.term_drag_block is .Some(raw_drag_bid) && (ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_UP) {
             let drag_bid: str = raw_drag_bid.clone()
             let end_drag: bool = ev.kind == ui.engine.EV_UP && (ui.engine.button_from_mods(ev.mods) == rt.term_drag_button)
@@ -5299,42 +5959,188 @@ priv fn dispatch_host_event(
                 rt.term_drag_block = .None
             }
             rt.trace.record(ev, "pane_drag", drag_bid)
-            for ci in 0u64..cards.len() {
-                if cards[ci].block_id == drag_bid {
-                    let trect: RexRect = vein_pane_term_rect(model, cards[ci])
-                    if model.rex.find_pane_idx(drag_bid) is .Some(pi) {
-                        let shifted: ui.engine.HostEvent = shift_ev_xy(ev, trect.x, trect.y)
-                        let ev_mono: ui.engine.HostEvent = ui.engine.HostEvent { t_ns: ev_now, ..shifted }
-                        model.rex.panes[pi].tracker.tracked_mods = rt.tracked_mods
-                        let ctx: ui.terminal.InputContext = ui.terminal.InputContext {
-                            overlay_open: !(model.rex.panes[pi].pane.overlay is .None),
-                            has_selection: model.rex.panes[pi].pane.selection is .Some(_),
-                            platform: rt.platform,
-                        }
-                        let p_metrics: ui.terminal.CellMetrics = model.rex.panes[pi].pane.metrics
-                        let p_size: vt.GridSize = model.rex.panes[pi].pane.term.size()
-                        if ui.terminal.translate_host_event(
-                            ev_mono,
-                            p_metrics,
-                            p_size,
-                            rt.ptr_x - trect.x,
-                            rt.ptr_y - trect.y,
-                            ctx,
-                            "",
-                            mut model.rex.panes[pi].tracker,
-                        ) is .Some(pinp) {
-                            let actions: Vec<ui.terminal.PaneAction> = []
-                            model.rex.panes[pi].pane.handle_input(pinp, ev_now, mut actions)
-                            drain_pane_actions(mut model, drag_bid, mut rt, mut sh, mut actions, ev_now)
-                        }
+            let drag_trect_opt: Option<RexRect> = match active_cos_term_block_and_rect(model) {
+                .Some((cbid, cr)) => if cbid == drag_bid { .Some(cr) } else { .None },
+                .None => .None,
+            }
+            if drag_trect_opt is .None {
+                for ci in 0u64..cards.len() {
+                    if cards[ci].block_id == drag_bid {
+                        drag_trect_opt = .Some(vein_pane_term_rect(model, cards[ci]))
+                        break
                     }
-                    break
+                }
+            }
+            if drag_trect_opt is .Some(trect) {
+                if model.rex.find_pane_idx(drag_bid) is .Some(pi) {
+                    let shifted: ui.engine.HostEvent = shift_ev_xy(ev, trect.x, trect.y)
+                    let ev_mono: ui.engine.HostEvent = ui.engine.HostEvent { t_ns: ev_now, ..shifted }
+                    model.rex.panes[pi].tracker.tracked_mods = rt.tracked_mods
+                    let ctx: ui.terminal.InputContext = ui.terminal.InputContext {
+                        overlay_open: !(model.rex.panes[pi].pane.overlay is .None),
+                        has_selection: model.rex.panes[pi].pane.selection is .Some(_),
+                        platform: rt.platform,
+                    }
+                    let p_metrics: ui.terminal.CellMetrics = model.rex.panes[pi].pane.metrics
+                    let p_size: vt.GridSize = model.rex.panes[pi].pane.term.size()
+                    if ui.terminal.translate_host_event(
+                        ev_mono,
+                        p_metrics,
+                        p_size,
+                        rt.ptr_x - trect.x,
+                        rt.ptr_y - trect.y,
+                        ctx,
+                        "",
+                        mut model.rex.panes[pi].tracker,
+                    ) is .Some(pinp) {
+                        let actions: Vec<ui.terminal.PaneAction> = []
+                        model.rex.panes[pi].pane.handle_input(pinp, ev_now, mut actions)
+                        drain_pane_actions(mut model, drag_bid, mut rt, mut sh, mut actions, ev_now)
+                    }
                 }
             }
             if ev.kind == ui.engine.EV_MOVE || end_drag {
                 update_pointer_cursor(model, mut rt, mut sh)
             }
             return
+        }
+
+        // 1b) Floating CoS PiP hit-testing (intercepts BEFORE split dividers and workspace cards).
+        if cos_float_is_shown(model) {
+            if model.cos_collapsed {
+                let pr: ui.Rect = vein_cos_pill_rect(model)
+                if point_in_ui_rect(pr, rt.ptr_x, rt.ptr_y) {
+                    if ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_SCROLL {
+                        dismiss_tooltip(mut model, mut rt)
+                    }
+                    if rt.last_hover_block is .Some(prev_bid) {
+                        let pbid: str = prev_bid.clone()
+                        rt.last_hover_block = .None
+                        clear_pane_pointer_hover(mut model, pbid)
+                    }
+                    rt.scene_had_hover = true
+                    rt.trace.record(ev, "cos_pill", "")
+                    if ui.engine.HostEvent.input(ev, rt.ptr_x, rt.ptr_y) is .Some(inp) {
+                        scene.input_with(mut model, inp, vein_draw, vein_on_msg)
+                        let _ = drain_ui_msgs(mut model, mut live_cfg, mut rt, mut sh, ev_now)
+                        sync_pane_sizes_and_themes(mut model, mut rt, mut sh, ev_now)
+                        model.rex.view_dirty = true
+                    }
+                    if ev.kind == ui.engine.EV_MOVE {
+                        sync_tooltip_hover(mut model, mut rt, scene, ev_now)
+                        update_pointer_cursor(model, mut rt, mut sh)
+                    }
+                    return
+                }
+            } else {
+                let fr: ui.Rect = vein_cos_float_rect(model)
+                if point_in_ui_rect(fr, rt.ptr_x, rt.ptr_y) {
+                    let gr: ui.Rect = vein_cos_resize_grip_rect(model)
+                    if point_in_ui_rect(gr, rt.ptr_x, rt.ptr_y) {
+                        if ev.kind == ui.engine.EV_DOWN && (ui.engine.button_from_mods(ev.mods) is .Left) {
+                            dismiss_tooltip(mut model, mut rt)
+                            if rt.last_hover_block is .Some(prev_bid) {
+                                let pbid: str = prev_bid.clone()
+                                rt.last_hover_block = .None
+                                clear_pane_pointer_hover(mut model, pbid)
+                            }
+                            model.cos_resizing = true
+                            rt.cos_resize_start_x = rt.ptr_x
+                            rt.cos_resize_start_y = rt.ptr_y
+                            rt.cos_resize_start_w = fr.w
+                            rt.cos_resize_start_h = fr.h
+                            rt.trace.record(ev, "cos_resize", "start")
+                            update_pointer_cursor(model, mut rt, mut sh)
+                            return
+                        }
+                        if ev.kind == ui.engine.EV_MOVE {
+                            update_pointer_cursor(model, mut rt, mut sh)
+                        }
+                        return
+                    }
+                    let hr: ui.Rect = vein_cos_header_rect(model)
+                    if point_in_ui_rect(hr, rt.ptr_x, rt.ptr_y) {
+                        let in_hdr_btns: bool = rt.ptr_x >= hr.x + hr.w - 86.0
+                        if !in_hdr_btns && ev.kind == ui.engine.EV_DOWN && (ui.engine.button_from_mods(ev.mods) is .Left) {
+                            dismiss_tooltip(mut model, mut rt)
+                            if rt.last_hover_block is .Some(prev_bid) {
+                                let pbid: str = prev_bid.clone()
+                                rt.last_hover_block = .None
+                                clear_pane_pointer_hover(mut model, pbid)
+                            }
+                            model.cos_dragging = true
+                            model.cos_drag_x = fr.x
+                            model.cos_drag_y = fr.y
+                            rt.cos_drag_off_x = rt.ptr_x - fr.x
+                            rt.cos_drag_off_y = rt.ptr_y - fr.y
+                            model.cos_pane_focused = true
+                            sync_pane_sizes_and_themes(mut model, mut rt, mut sh, ev_now)
+                            model.rex.view_dirty = true
+                            rt.trace.record(ev, "cos_drag", "start")
+                            update_pointer_cursor(model, mut rt, mut sh)
+                            return
+                        }
+                        if ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_SCROLL {
+                            dismiss_tooltip(mut model, mut rt)
+                        }
+                        if rt.last_hover_block is .Some(prev_bid) {
+                            let pbid: str = prev_bid.clone()
+                            rt.last_hover_block = .None
+                            clear_pane_pointer_hover(mut model, pbid)
+                        }
+                        rt.scene_had_hover = true
+                        rt.trace.record(ev, "cos_header", "")
+                        if ui.engine.HostEvent.input(ev, rt.ptr_x, rt.ptr_y) is .Some(inp) {
+                            scene.input_with(mut model, inp, vein_draw, vein_on_msg)
+                            let _ = drain_ui_msgs(mut model, mut live_cfg, mut rt, mut sh, ev_now)
+                            sync_pane_sizes_and_themes(mut model, mut rt, mut sh, ev_now)
+                            model.rex.view_dirty = true
+                        }
+                        if ev.kind == ui.engine.EV_MOVE {
+                            sync_tooltip_hover(mut model, mut rt, scene, ev_now)
+                            update_pointer_cursor(model, mut rt, mut sh)
+                        }
+                        return
+                    }
+                    if active_cos_term_block_and_rect(model) is .Some((cos_bid, cos_trect))
+                        && point_in_rect(cos_trect, rt.ptr_x, rt.ptr_y)
+                    {
+                        route_cos_term_pointer_event(ev, cos_bid, cos_trect, mut model, mut scene, mut rt, mut sh, ev_now)
+                        return
+                    }
+                    // Unbound floating CoS quick-spawn buttons or card border -> route to ui.Scene.
+                    if ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_SCROLL {
+                        dismiss_tooltip(mut model, mut rt)
+                    }
+                    rt.scene_had_hover = true
+                    rt.trace.record(ev, "cos_float_ui", "")
+                    if ui.engine.HostEvent.input(ev, rt.ptr_x, rt.ptr_y) is .Some(inp) {
+                        scene.input_with(mut model, inp, vein_draw, vein_on_msg)
+                        let _ = drain_ui_msgs(mut model, mut live_cfg, mut rt, mut sh, ev_now)
+                        sync_pane_sizes_and_themes(mut model, mut rt, mut sh, ev_now)
+                        model.rex.view_dirty = true
+                    }
+                    if ev.kind == ui.engine.EV_MOVE {
+                        sync_tooltip_hover(mut model, mut rt, scene, ev_now)
+                        update_pointer_cursor(model, mut rt, mut sh)
+                    }
+                    return
+                } else if ev.kind == ui.engine.EV_DOWN && model.cos_pane_focused {
+                    model.cos_pane_focused = false
+                    sync_pane_sizes_and_themes(mut model, mut rt, mut sh, ev_now)
+                    model.rex.view_dirty = true
+                }
+            }
+        }
+
+        // 1c) Full-canvas `.CoS` mode terminal viewport hit-testing (header + Sub-Panels rail route to ui.Scene).
+        if model.workspace_mode is .CoS {
+            if active_cos_term_block_and_rect(model) is .Some((cos_bid, cos_trect))
+                && point_in_rect(cos_trect, rt.ptr_x, rt.ptr_y)
+            {
+                route_cos_term_pointer_event(ev, cos_bid, cos_trect, mut model, mut scene, mut rt, mut sh, ev_now)
+                return
+            }
         }
 
         // 2) Split divider drag initiation on left-button press.
@@ -5571,14 +6377,14 @@ priv fn dispatch_host_event(
         return
     }
 
-    // Keyboard / text / IME events route to the focused Rex terminal block (only in Terminals mode).
-    if is_key_ev && (model.workspace_mode is .Terminals) {
-        let ime_text: str = if (ev.kind == ui.engine.EV_PREEDIT || ev.kind == ui.engine.EV_COMMIT) && sh.has_cap(ui.CAP_IME) {
-            ui.field_ime_text(sh.host_handle(), ev)
-        } else {
-            ""
-        }
-        if model.rex.focused_block_id() is .Some(fbid) {
+    // Keyboard / text / IME events route to the active terminal (Terminals, full-canvas CoS, or focused floating CoS).
+    if is_key_ev {
+        if active_input_term_block(model) is .Some(fbid) {
+            let ime_text: str = if (ev.kind == ui.engine.EV_PREEDIT || ev.kind == ui.engine.EV_COMMIT) && sh.has_cap(ui.CAP_IME) {
+                ui.field_ime_text(sh.host_handle(), ev)
+            } else {
+                ""
+            }
             if model.rex.find_pane_idx(fbid) is .Some(pi) {
                 rt.trace.record(ev, "key", fbid)
                 let ev_mono: ui.engine.HostEvent = ui.engine.HostEvent { t_ns: ev_now, ..ev }
@@ -5654,6 +6460,10 @@ priv fn build_saved_state(m: VeinModel, rt: RuntimeState) -> VeinSavedState {
             mode_strs.push("${e.session_id}=${vein_workspace_mode_str(e.mode)}")
         }
     }
+    let cos_binds_copy: Vec<str> = Vec.with_capacity<str>(m.cos_bindings.len())
+    for i in 0u64..m.cos_bindings.len() {
+        cos_binds_copy.push(m.cos_bindings[i].clone())
+    }
     VeinSavedState {
         session_id: m.rex.active_session_id() ?? "",
         window_id: active_wid,
@@ -5672,6 +6482,13 @@ priv fn build_saved_state(m: VeinModel, rt: RuntimeState) -> VeinSavedState {
         smart_ctrl_c: rt.smart_ctrl_c,
         collapsed_sessions: move collapsed_copy,
         session_modes: move mode_strs,
+        cos_floating: m.cos_floating,
+        cos_collapsed: m.cos_collapsed,
+        cos_corner: cos_corner_to_str(m.cos_corner),
+        cos_w: m.cos_w,
+        cos_h: m.cos_h,
+        cos_bindings: move cos_binds_copy,
+        global_cos_block: m.global_cos_block.clone(),
     }
 }
 
@@ -5729,6 +6546,20 @@ priv fn compute_poll_wait_ms(
     let cards: Vec<ComputedPaneRect> = vein_terminal_pane_rects(m)
     for ci in 0u64..cards.len() {
         if m.rex.find_pane_idx(cards[ci].block_id) is .Some(pi) {
+            if m.rex.panes[pi].pane.next_tick_deadline_ns(now_ns) is .Some(dl) {
+                let rem_ms: u64 = if dl <= now_ns {
+                    1u64
+                } else {
+                    (dl - now_ns + 999_999u64) / 1_000_000u64
+                }
+                if rem_ms < wait_ms {
+                    wait_ms = rem_ms
+                }
+            }
+        }
+    }
+    if active_cos_term_block_and_rect(m) is .Some((cos_bid, _)) {
+        if m.rex.find_pane_idx(cos_bid) is .Some(pi) {
             if m.rex.panes[pi].pane.next_tick_deadline_ns(now_ns) is .Some(dl) {
                 let rem_ms: u64 = if dl <= now_ns {
                     1u64
@@ -5830,7 +6661,27 @@ priv fn run_app(args: CliArgs) -> u8
     }
     let init_collapsed: Vec<str> = []
     let init_session_modes: Vec<SessionModeEntry> = []
+    let init_cos_floating: bool = false
+    let init_cos_collapsed: bool = false
+    let init_cos_corner: CosCorner = .BottomRight
+    let init_cos_w: f32 = COS_DEFAULT_W_PT
+    let init_cos_h: f32 = COS_DEFAULT_H_PT
+    let init_cos_bindings: Vec<str> = []
+    let init_global_cos_block: str = ""
     if saved_opt is .Some(st) {
+        init_cos_floating = st.cos_floating
+        init_cos_collapsed = st.cos_collapsed
+        init_cos_corner = cos_corner_from_str(st.cos_corner)
+        if std.f32.is_finite(st.cos_w) && st.cos_w >= COS_MIN_W_PT && st.cos_w <= COS_MAX_W_PT {
+            init_cos_w = st.cos_w
+        }
+        if std.f32.is_finite(st.cos_h) && st.cos_h >= COS_MIN_H_PT && st.cos_h <= COS_MAX_H_PT {
+            init_cos_h = st.cos_h
+        }
+        for cbi in 0u64..st.cos_bindings.len() {
+            init_cos_bindings.push(st.cos_bindings[cbi].clone())
+        }
+        init_global_cos_block = st.global_cos_block.clone()
         for ci in 0u64..st.collapsed_sessions.len() {
             init_collapsed.push(st.collapsed_sessions[ci].clone())
         }
@@ -5921,6 +6772,19 @@ priv fn run_app(args: CliArgs) -> u8
         watch_mode: init_watch,
         watch_by_session: init_watch_by_session,
         workspace_mode: init_ws_mode,
+        cos_floating: init_cos_floating,
+        cos_collapsed: init_cos_collapsed,
+        cos_corner: init_cos_corner,
+        cos_w: init_cos_w,
+        cos_h: init_cos_h,
+        cos_drag_x: 0.0,
+        cos_drag_y: 0.0,
+        cos_dragging: false,
+        cos_resizing: false,
+        cos_bindings: move init_cos_bindings,
+        global_cos_block: init_global_cos_block,
+        cos_global_active: false,
+        cos_pane_focused: init_ws_mode is .CoS,
         mission_tab: init_mission_tab,
         mission_all_sessions: init_mission_all,
         mission_filter: .All,
@@ -5981,6 +6845,12 @@ priv fn run_app(args: CliArgs) -> u8
         split_drag: SplitDragState.inactive(),
         term_drag_block: .None,
         term_drag_button: .Left,
+        cos_drag_off_x: 0.0,
+        cos_drag_off_y: 0.0,
+        cos_resize_start_x: 0.0,
+        cos_resize_start_y: 0.0,
+        cos_resize_start_w: 0.0,
+        cos_resize_start_h: 0.0,
         last_hover_block: .None,
         scene_had_hover: false,
         header_press_block: .None,
@@ -6012,6 +6882,7 @@ priv fn run_app(args: CliArgs) -> u8
     }
     let scene: ui.Scene<VeinMsg> = ui.Scene.open<VeinMsg>(2048u64, init_w, init_h)
     scene.prefer(.Instant)
+    sync_pinned_cos_blocks(mut model)
 
     let ctrl: LiveCtrl = if is_headless { LiveCtrl.disabled() } else { LiveCtrl.open() }
 
@@ -6258,6 +7129,108 @@ priv fn run_app(args: CliArgs) -> u8
                     model.rex.rebalance_coordinator_grid()
                     ctrl.reply(conn_fd, "ok rebalance")
                 }
+                .Cos { conn_fd, action, arg } => {
+                    if action == "open" {
+                        set_active_workspace_mode(mut model, mut rt, .CoS)
+                        sync_pane_sizes_and_themes(mut model, mut rt, mut sh, now_ns)
+                        ctrl.reply(conn_fd, "ok cos=open")
+                    } else if action == "close" {
+                        if model.workspace_mode is .CoS {
+                            set_active_workspace_mode(mut model, mut rt, .Terminals)
+                        }
+                        model.cos_floating = false
+                        model.cos_pane_focused = false
+                        model.cos_dragging = false
+                        model.cos_resizing = false
+                        model.rex.view_dirty = true
+                        sync_pane_sizes_and_themes(mut model, mut rt, mut sh, now_ns)
+                        ctrl.reply(conn_fd, "ok cos=closed")
+                    } else if action == "toggle" {
+                        if model.workspace_mode is .CoS {
+                            set_active_workspace_mode(mut model, mut rt, .Terminals)
+                        } else {
+                            set_active_workspace_mode(mut model, mut rt, .CoS)
+                        }
+                        sync_pane_sizes_and_themes(mut model, mut rt, mut sh, now_ns)
+                        ctrl.reply(conn_fd, "ok cos=${vein_workspace_mode_str(model.workspace_mode)}")
+                    } else if action == "float" {
+                        if arg == "on" {
+                            model.cos_floating = true
+                            model.cos_collapsed = false
+                            model.cos_pane_focused = true
+                        } else if arg == "off" {
+                            model.cos_floating = false
+                            model.cos_pane_focused = false
+                            model.cos_dragging = false
+                            model.cos_resizing = false
+                        } else {
+                            model.cos_floating = !model.cos_floating
+                            if model.cos_floating {
+                                model.cos_collapsed = false
+                                model.cos_pane_focused = true
+                            } else {
+                                model.cos_pane_focused = false
+                                model.cos_dragging = false
+                                model.cos_resizing = false
+                            }
+                        }
+                        model.rex.view_dirty = true
+                        sync_pane_sizes_and_themes(mut model, mut rt, mut sh, now_ns)
+                        ctrl.reply(conn_fd, if model.cos_floating { "ok cos_float=on" } else { "ok cos_float=off" })
+                    } else if action == "collapse" {
+                        model.cos_floating = true
+                        if arg == "on" {
+                            model.cos_collapsed = true
+                            model.cos_pane_focused = false
+                        } else if arg == "off" {
+                            model.cos_collapsed = false
+                            model.cos_pane_focused = true
+                        } else {
+                            model.cos_collapsed = !model.cos_collapsed
+                            model.cos_pane_focused = !model.cos_collapsed
+                        }
+                        if model.cos_collapsed {
+                            model.cos_dragging = false
+                            model.cos_resizing = false
+                        }
+                        model.rex.view_dirty = true
+                        sync_pane_sizes_and_themes(mut model, mut rt, mut sh, now_ns)
+                        ctrl.reply(conn_fd, if model.cos_collapsed { "ok cos_collapsed=on" } else { "ok cos_collapsed=off" })
+                    } else if action == "snap" {
+                        model.cos_corner = cos_corner_from_str(arg)
+                        model.cos_dragging = false
+                        model.rex.view_dirty = true
+                        sync_pane_sizes_and_themes(mut model, mut rt, mut sh, now_ns)
+                        ctrl.reply(conn_fd, "ok cos_corner=${cos_corner_to_str(model.cos_corner)}")
+                    } else if action == "pin" {
+                        if model.rex.active_session_id() is .Some(sid) && !sid.is_empty() {
+                            pin_cos_for_session(mut model, sid, arg)
+                            sync_pane_sizes_and_themes(mut model, mut rt, mut sh, now_ns)
+                            ctrl.reply(conn_fd, "ok cos_pinned=${arg}")
+                        } else {
+                            ctrl.reply(conn_fd, "err no active session")
+                        }
+                    } else if action == "unpin" {
+                        unpin_cos_for_active(mut model)
+                        sync_pane_sizes_and_themes(mut model, mut rt, mut sh, now_ns)
+                        ctrl.reply(conn_fd, "ok cos_unpinned")
+                    } else if action == "global" {
+                        if !arg.is_empty() {
+                            model.global_cos_block = arg.clone()
+                            model.cos_global_active = true
+                        } else {
+                            model.cos_global_active = !model.cos_global_active
+                        }
+                        sync_pinned_cos_blocks(mut model)
+                        model.rex.view_dirty = true
+                        sync_pane_sizes_and_themes(mut model, mut rt, mut sh, now_ns)
+                        ctrl.reply(conn_fd, "ok cos_global=${if model.cos_global_active { "on" } else { "off" }}")
+                    } else if action == "status" {
+                        ctrl.reply(conn_fd, build_cos_status_json(model))
+                    } else {
+                        ctrl.reply(conn_fd, "err unknown cos action '${action}'")
+                    }
+                }
                 .Reload { conn_fd } => {
                     let _ = live_cfg.reload_now()
                     apply_live_config_to_model(mut model, live_cfg, mut rt, mut sh)
@@ -6399,7 +7372,7 @@ priv fn run_app(args: CliArgs) -> u8
 }
 
 priv fn is_cli_subcommand(tok: str) -> bool {
-    tok == "skill" || tok == "ctl" || tok == "layout" || tok == "coord" || tok == "log"
+    tok == "skill" || tok == "ctl" || tok == "cos" || tok == "layout" || tok == "coord" || tok == "log"
 }
 
 pub fn main() -> u8 {
@@ -6412,7 +7385,7 @@ pub fn main() -> u8 {
                 for i in 0u64..raw_args.len() {
                     cli_vec.push(raw_args[i].clone())
                 }
-            } else if raw_args.len() >= 2u64 && is_cli_subcommand(raw_args[1u64]) {
+            } else if raw_args.len() >= 2u64 && !std.text.starts_with(raw_args[0u64], "-") && is_cli_subcommand(raw_args[1u64]) {
                 for i in 1u64..raw_args.len() {
                     cli_vec.push(raw_args[i].clone())
                 }
@@ -6479,6 +7452,8 @@ test "is_safe_file_to_open allows user-clicked scripts/dirs and blocks binaries/
         let desk_path: str = "${base}/evil.desktop"
         let sym_path: str = "${base}/link.md"
         let sym_desk: str = "${base}/innocent.txt"
+        let sym_mid: str = "${base}/mid.txt"
+        let sym_chain_desk: str = "${base}/chained.txt"
         let _ = try std.sys.Fs.write(txt_path, std.bytes.of_str("hello\n"))
         let _ = try std.sys.Fs.write(sh_path, std.bytes.of_str("#!/bin/sh\necho hi\n"))
         let elf_bytes: Vec<u8> = [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8, 0x02u8, 0x01u8, 0x01u8, 0x00u8]
@@ -6494,6 +7469,8 @@ test "is_safe_file_to_open allows user-clicked scripts/dirs and blocks binaries/
         if fd_desk >= 0i32 { let _ = try std.os.fchmod(fd_desk, 0o644u32); std.os.close_quiet(std.os.from_raw(fd_desk)) }
         let _ = try std.os.symlink(txt_path, sym_path)
         let _ = try std.os.symlink(desk_path, sym_desk)
+        let _ = try std.os.symlink("evil.desktop", sym_mid)
+        let _ = try std.os.symlink("mid.txt", sym_chain_desk)
 
         // Regular non-exec file passes both strict and user modes.
         assert is_safe_file_to_open(txt_path, false)
@@ -6501,9 +7478,11 @@ test "is_safe_file_to_open allows user-clicked scripts/dirs and blocks binaries/
         // Symlink to regular file passes user Ctrl+Click, blocked in strict untrusted IPC mode.
         assert is_safe_file_to_open(sym_path, false)
         assert !is_safe_file_to_open(sym_path, true)
-        // Symlink to .desktop launcher MUST be blocked in both modes!
+        // Direct AND chained symlinks to .desktop launcher MUST be blocked in both modes!
         assert !is_safe_file_to_open(sym_desk, false)
         assert !is_safe_file_to_open(sym_desk, true)
+        assert !is_safe_file_to_open(sym_chain_desk, false)
+        assert !is_safe_file_to_open(sym_chain_desk, true)
         // Directory passes user Ctrl+Click, blocked in strict untrusted IPC mode.
         assert is_safe_file_to_open(base, false)
         assert !is_safe_file_to_open(base, true)

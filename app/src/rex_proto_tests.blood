@@ -943,3 +943,70 @@ test "Regression: JSON trailing-bytes rejection, nested session_label_changed & 
     assert !proc.child_name.contains("\x07")
     assert proc.child_name == "shell"
 }
+
+test "CoS label matching, launcher payload, CLI parsing, and diary path traversal rejection" {
+    // 1. is_cos_block_label
+    assert is_cos_block_label("cos")
+    assert is_cos_block_label("  CoS ")
+    assert is_cos_block_label("chief-of-staff")
+    assert is_cos_block_label("Chief_Of_Staff")
+    assert is_cos_block_label("commander")
+    assert is_cos_block_label("DIRECTOR")
+    assert !is_cos_block_label("worker-1")
+    assert !is_cos_block_label("cosmos")
+    assert !is_cos_block_label("")
+
+    // 2. cos_agent_command & build_cos_window_payload
+    assert cos_agent_command("agy") == .Some("agy")
+    assert cos_agent_command("Antigravity") == .Some("agy")
+    assert cos_agent_command("claude") == .Some("claude")
+    assert cos_agent_command("codex") == .Some("codex")
+    assert cos_agent_command("omp") == .Some("omp")
+    assert cos_agent_command("shell") is .None
+    let p_agy: str = build_cos_window_payload("session:1", "vein itself", "agy", "/home/u/vein")
+    assert p_agy.contains("\"window_label\":\"cos\"")
+    assert p_agy.contains("\"VEIN_COS_WORKSPACE\":\"vein itself\"")
+    assert p_agy.contains("\"command\":[\"agy\"]")
+    assert p_agy.contains("\"cwd\":\"/home/u/vein\"")
+    let p_sh: str = build_cos_window_payload("session:1", "work", "shell", "")
+    assert !p_sh.contains("\"command\"")
+
+    // 3. cli_parse_cos_ctl_cmd validation & sanitization
+    assert cli_parse_cos_ctl_cmd([]) is .Ok("cos status")
+    assert cli_parse_cos_ctl_cmd(["float", "on"]) is .Ok("cos float on")
+    assert cli_parse_cos_ctl_cmd(["float"]) is .Ok("cos float toggle")
+    assert cli_parse_cos_ctl_cmd(["collapse", "off"]) is .Ok("cos collapse off")
+    assert cli_parse_cos_ctl_cmd(["snap", "bl"]) is .Ok("cos snap bl")
+    assert cli_parse_cos_ctl_cmd(["pin", "block:9"]) is .Ok("cos pin block:9")
+    assert cli_parse_cos_ctl_cmd(["unpin"]) is .Ok("cos unpin")
+    assert cli_parse_cos_ctl_cmd(["global"]) is .Ok("cos global")
+    assert cli_parse_cos_ctl_cmd(["snap", "center"]) is .Err(_)
+    assert cli_parse_cos_ctl_cmd(["float", "maybe"]) is .Err(_)
+    assert cli_parse_cos_ctl_cmd(["pin", "block:1\nrm -rf /"]) is .Err(_)
+    assert cli_parse_cos_ctl_cmd(["pin"]) is .Err(_)
+    assert cli_parse_cos_ctl_cmd(["bogus"]) is .Err(_)
+
+    // 4. cli_sanitize_cos_ws_name & VEIN_COS_DIR traversal rejection
+    assert cli_sanitize_cos_ws_name("vein itself") == "vein-itself"
+    assert cli_sanitize_cos_ws_name("../../etc/passwd") == "etcpasswd"
+    assert cli_sanitize_cos_ws_name("   /..\\  ") == "default"
+    assert cli_sanitize_cos_ws_name("alpha_1-beta") == "alpha_1-beta"
+    let bad_env: std.sys.EnvMap = std.sys.EnvMap.from([("VEIN_COS_DIR", "/tmp/safe/../escape")]) catch { _ => std.sys.EnvMap.empty() }
+    provide { std.os.Libc, std.sys.Env.Fixed(move bad_env) } {
+        assert cli_resolve_cos_diary_path("my ws") is .Err(_)
+    }
+    let rel_env: std.sys.EnvMap = std.sys.EnvMap.from([("VEIN_COS_DIR", "relative/dir")]) catch { _ => std.sys.EnvMap.empty() }
+    provide { std.os.Libc, std.sys.Env.Fixed(move rel_env) } {
+        assert cli_resolve_cos_diary_path("my ws") is .Err(_)
+    }
+    let ok_env: std.sys.EnvMap = std.sys.EnvMap.from([("VEIN_COS_DIR", "/tmp/vein-cos-unit")]) catch { _ => std.sys.EnvMap.empty() }
+    provide { std.os.Libc, std.sys.Env.Fixed(move ok_env) } {
+        match cli_resolve_cos_diary_path("../../vein itself") {
+            .Ok((ws_dir, diary)) => {
+                assert ws_dir == "/tmp/vein-cos-unit/vein-itself"
+                assert diary == "/tmp/vein-cos-unit/vein-itself/diary.md"
+            }
+            .Err(_) => { assert false }
+        }
+    }
+}

@@ -19,6 +19,12 @@ pub const VEIN_PANE_HEADER_MIN_H: f32 = 18.0
 pub const VEIN_PANE_HEADER_MAX_H: f32 = 48.0
 pub const VEIN_FONT_MIN_PT: f32 = 8.0
 pub const VEIN_FONT_MAX_PT: f32 = 28.0
+pub const VEIN_COS_MIN_W: f32 = 320.0
+pub const VEIN_COS_MAX_W: f32 = 920.0
+pub const VEIN_COS_DEFAULT_W: f32 = 460.0
+pub const VEIN_COS_MIN_H: f32 = 200.0
+pub const VEIN_COS_MAX_H: f32 = 720.0
+pub const VEIN_COS_DEFAULT_H: f32 = 320.0
 
 /// POSIX private permission modes (`0o700` for runtime dir, `0o600` for sockets/state).
 pub const VEIN_DIR_MODE_PRIVATE: u32 = 0o700u32
@@ -1023,10 +1029,25 @@ pub struct VeinSavedState {
     pub smart_ctrl_c: bool = true,
     pub collapsed_sessions: Vec<str> = [],
     pub session_modes: Vec<str> = [],
+    pub cos_floating: bool = false,
+    pub cos_collapsed: bool = false,
+    pub cos_corner: str = "br",
+    pub cos_w: f32 = VEIN_COS_DEFAULT_W,
+    pub cos_h: f32 = VEIN_COS_DEFAULT_H,
+    pub cos_bindings: Vec<str> = [],
+    pub global_cos_block: str = "",
+}
+
+priv fn lc_normalize_cos_corner(raw: str) -> str {
+    let lower: str = std.text.ascii_lower_str(std.text.trim(raw))
+    if lower == "br" || lower == "bl" || lower == "tr" || lower == "tl" {
+        return lower
+    }
+    "br"
 }
 
 pub fn VeinSavedState.to_json(st: VeinSavedState) -> str {
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(640u64)
     b.push_str("{\"session_id\":")
     lc_push_json_str(mut b, st.session_id)
     b.push_str(",\"window_id\":")
@@ -1063,6 +1084,20 @@ pub fn VeinSavedState.to_json(st: VeinSavedState) -> str {
     lc_push_str_array(mut b, st.collapsed_sessions.view_of())
     b.push_str(",\"session_modes\":")
     lc_push_str_array(mut b, st.session_modes.view_of())
+    b.push_str(",\"cos_floating\":")
+    b.push_str(if st.cos_floating { "true" } else { "false" })
+    b.push_str(",\"cos_collapsed\":")
+    b.push_str(if st.cos_collapsed { "true" } else { "false" })
+    b.push_str(",\"cos_corner\":")
+    lc_push_json_str(mut b, lc_normalize_cos_corner(st.cos_corner))
+    b.push_str(",\"cos_w\":")
+    lc_push_f32(mut b, lc_clamp_f32(st.cos_w, VEIN_COS_MIN_W, VEIN_COS_MAX_W, VEIN_COS_DEFAULT_W))
+    b.push_str(",\"cos_h\":")
+    lc_push_f32(mut b, lc_clamp_f32(st.cos_h, VEIN_COS_MIN_H, VEIN_COS_MAX_H, VEIN_COS_DEFAULT_H))
+    b.push_str(",\"cos_bindings\":")
+    lc_push_str_array(mut b, st.cos_bindings.view_of())
+    b.push_str(",\"global_cos_block\":")
+    lc_push_json_str(mut b, st.global_cos_block)
     b.push_str("}\n")
     b.to_str() catch { _ => "{}\n" }
 }
@@ -1084,7 +1119,7 @@ pub fn VeinSavedState.from_json(text: str) -> Option<VeinSavedState> {
     let font_pt: f32 = match lc_read_f32_cursor(cur, "font_pt", VEIN_FONT_MIN_PT, VEIN_FONT_MAX_PT, 13.0, false) { .Ok(v) => v, .Err(_) => 13.0 }
     let theme_preset: str = cur.str_or("theme_preset", "") catch { _ => "" }
     let raw_mode: str = std.text.ascii_lower_str(cur.str_or("workspace_mode", "terminals") catch { _ => "terminals" })
-    let workspace_mode: str = if raw_mode == "mission" || raw_mode == "logs" { raw_mode } else { "terminals" }
+    let workspace_mode: str = if raw_mode == "mission" || raw_mode == "logs" || raw_mode == "cos" { raw_mode } else { "terminals" }
     let raw_tab: str = std.text.ascii_lower_str(cur.str_or("mission_tab", "topology") catch { _ => "topology" })
     let mission_tab: str = if raw_tab == "board" { "board" } else { "topology" }
     let watch_by_session: bool = cur.bool_or("watch_by_session", false) catch { _ => false }
@@ -1094,6 +1129,13 @@ pub fn VeinSavedState.from_json(text: str) -> Option<VeinSavedState> {
     let smart_ctrl_c: bool = cur.bool_or("smart_ctrl_c", true) catch { _ => true }
     let collapsed_sessions: Vec<str> = lc_read_str_array(cur, "collapsed_sessions")
     let session_modes: Vec<str> = lc_read_str_array(cur, "session_modes")
+    let cos_floating: bool = cur.bool_or("cos_floating", false) catch { _ => false }
+    let cos_collapsed: bool = cur.bool_or("cos_collapsed", false) catch { _ => false }
+    let cos_corner: str = lc_normalize_cos_corner(cur.str_or("cos_corner", "br") catch { _ => "br" })
+    let cos_w: f32 = match lc_read_f32_cursor(cur, "cos_w", VEIN_COS_MIN_W, VEIN_COS_MAX_W, VEIN_COS_DEFAULT_W, false) { .Ok(v) => v, .Err(_) => VEIN_COS_DEFAULT_W }
+    let cos_h: f32 = match lc_read_f32_cursor(cur, "cos_h", VEIN_COS_MIN_H, VEIN_COS_MAX_H, VEIN_COS_DEFAULT_H, false) { .Ok(v) => v, .Err(_) => VEIN_COS_DEFAULT_H }
+    let cos_bindings: Vec<str> = lc_read_str_array(cur, "cos_bindings")
+    let global_cos_block: str = cur.str_or("global_cos_block", "") catch { _ => "" }
     .Some(VeinSavedState {
         session_id,
         window_id,
@@ -1112,6 +1154,13 @@ pub fn VeinSavedState.from_json(text: str) -> Option<VeinSavedState> {
         smart_ctrl_c,
         collapsed_sessions: move collapsed_sessions,
         session_modes: move session_modes,
+        cos_floating,
+        cos_collapsed,
+        cos_corner,
+        cos_w,
+        cos_h,
+        cos_bindings: move cos_bindings,
+        global_cos_block,
     })
 }
 
@@ -1330,6 +1379,57 @@ test "VeinSavedState atomic 0600 save_to, load_peek, remove, and full field roun
 
         let _ = try std.sys.Fs.remove_tree(dir)
     }
+}
+
+test "VeinSavedState CoS fields roundtrip, clamp, and load legacy state.json cleanly" {
+    // 1. Legacy state.json without any CoS fields loads with clean defaults.
+    let legacy_json: str = "{\"session_id\":\"session:old\",\"window_id\":\"window:1\",\"show_sidebar\":true,\"watch_mode\":false,\"win_w\":1280,\"win_h\":800,\"font_pt\":13}"
+    let .Some(legacy) = VeinSavedState.from_json(legacy_json) else { assert false; return }
+    assert legacy.session_id == "session:old"
+    assert legacy.workspace_mode == "terminals"
+    assert !legacy.cos_floating
+    assert !legacy.cos_collapsed
+    assert legacy.cos_corner == "br"
+    assert legacy.cos_w == VEIN_COS_DEFAULT_W
+    assert legacy.cos_h == VEIN_COS_DEFAULT_H
+    assert legacy.cos_bindings.is_empty()
+    assert legacy.global_cos_block == ""
+
+    // 2. Full CoS fields roundtrip cleanly including workspace_mode="cos".
+    let full: VeinSavedState = VeinSavedState {
+        session_id: "session:1",
+        window_id: "window:2",
+        show_sidebar: true,
+        watch_mode: false,
+        win_w: 1600.0,
+        win_h: 900.0,
+        font_pt: 14.0,
+        workspace_mode: "cos",
+        cos_floating: true,
+        cos_collapsed: true,
+        cos_corner: "tl",
+        cos_w: 640.0,
+        cos_h: 410.0,
+        cos_bindings: ["session:1=block:10", "session:2=block:22"],
+        global_cos_block: "block:99",
+    }
+    let encoded: str = full.to_json()
+    let .Some(dec) = VeinSavedState.from_json(encoded) else { assert false; return }
+    assert dec.workspace_mode == "cos"
+    assert dec.cos_floating && dec.cos_collapsed
+    assert dec.cos_corner == "tl"
+    assert dec.cos_w == 640.0 && dec.cos_h == 410.0
+    assert dec.cos_bindings.len() == 2u64
+    assert dec.cos_bindings[0u64] == "session:1=block:10"
+    assert dec.cos_bindings[1u64] == "session:2=block:22"
+    assert dec.global_cos_block == "block:99"
+
+    // 3. Invalid corner & out-of-range dimensions clamp safely.
+    let bad_json: str = "{\"cos_corner\":\"center\",\"cos_w\":9999,\"cos_h\":50}"
+    let .Some(clamped) = VeinSavedState.from_json(bad_json) else { assert false; return }
+    assert clamped.cos_corner == "br"
+    assert clamped.cos_w == VEIN_COS_MAX_W
+    assert clamped.cos_h == VEIN_COS_MIN_H
 }
 
 test "VeinThemeConfig.terminal_theme uses high-contrast 78% selection tint" {

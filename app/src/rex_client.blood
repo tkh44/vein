@@ -33,6 +33,7 @@ pub enum PendingKind {
     RefreshView { session_id: str },
     SessionView { session_id: str },
     CreateSession,
+    SpawnCos { session_id: str },
     DataConnect { session_id: str, block_id: str },
     Format { session_id: str, block_id: str, gen: u64 },
     BlobRead { session_id: str, block_id: str, blob_id: u64, offset: u64, gen: u64, chunks: u32 },
@@ -200,6 +201,8 @@ pub struct RexClient {
     pub freeze_active_view: bool,
     pub needs_pane_sync: bool,
     pub warm_session_id: Option<str>,
+    pub pinned_cos_blocks: Vec<str>,
+    pub pending_cos_binds: Vec<(str, str)>,
     pub view_dirty: bool,
     pub auto_reconnect: bool,
     pub reconnect_attempts: u32,
@@ -311,6 +314,8 @@ pub fn RexClient.connect(socket_path: str, move preferred_session: Option<str>) 
             freeze_active_view: false,
             needs_pane_sync: false,
             warm_session_id: .None,
+            pinned_cos_blocks: [],
+            pending_cos_binds: [],
             view_dirty: true,
             auto_reconnect: true,
             reconnect_attempts: 0u32,
@@ -359,6 +364,8 @@ pub fn RexClient.connect(socket_path: str, move preferred_session: Option<str>) 
             freeze_active_view: false,
             needs_pane_sync: false,
             warm_session_id: .None,
+            pinned_cos_blocks: [],
+            pending_cos_binds: [],
             view_dirty: true,
             auto_reconnect: true,
             reconnect_attempts: 0u32,
@@ -1293,6 +1300,7 @@ pub fn RexClient.reconnect(mut rc: RexClient) needs { std.os.Libc, std.sys.Rando
     std.Map.clear<str, u64>(mut rc.meta_by_block)
     rc.active_view = .None
     rc.pending = []
+    rc.pending_cos_binds = []
     rc.clipboard_reads = []
     rc.active_prompt = .None
     rc.control_connect_started_ns = 0u64
@@ -1644,6 +1652,174 @@ pub fn RexClient.create_session(mut rc: RexClient, label: Option<str>, cwd: Opti
     }
     let payload: str = build_session_create_payload(label, cwd, cmd)
     let _ = rc.send_req("session.create", payload, .CreateSession)
+}
+
+priv fn cos_ascii_lower_str(raw: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(std.text.trim(raw))
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() {
+        out.push_byte(rex_ascii_lower_byte(bytes[i]))
+    }
+    out.to_str() catch { _ => "" }
+}
+
+/// Returns true if a block label designates a workspace Chief of Staff pane.
+pub fn is_cos_block_label(label: str) -> bool {
+    let lower: str = cos_ascii_lower_str(label)
+    lower == "cos"
+        || lower == "chief-of-staff"
+        || lower == "chief_of_staff"
+        || lower == "commander"
+        || lower == "director"
+}
+
+/// Returns the launcher executable name for a CoS agent preset, or `.None` for the default shell.
+pub fn cos_agent_command(agent_kind: str) -> Option<str> {
+    let lower: str = cos_ascii_lower_str(agent_kind)
+    if lower == "agy" || lower == "antigravity" { return .Some("agy") }
+    if lower == "claude" || lower == "claude-code" { return .Some("claude") }
+    if lower == "codex" { return .Some("codex") }
+    if lower == "omp" { return .Some("omp") }
+    .None
+}
+
+/// Builds a `session.new_window` payload creating a dedicated `"cos"` window/tab for a workspace CoS pane.
+pub fn build_cos_window_payload(session_id: str, session_label: str, agent_kind: str, cwd: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(384u64)
+    let ws_val: str = sanitize_untrusted_meta_str(
+        if session_label.is_empty() { session_id } else { session_label },
+        128u64,
+    )
+    b.push_str("{\"session_id\":")
+    push_json_str(mut b, session_id)
+    b.push_str(",\"window_label\":\"cos\",\"focus\":true,\"layout\":{\"block\":{\"flavor\":")
+    push_json_str(mut b, REX_TERMINAL_FLAVOR)
+    b.push_str(",\"label\":\"cos\",\"options\":{\"env\":{\"VEIN_COS_WORKSPACE\":")
+    push_json_str(mut b, ws_val)
+    b.push_str("}")
+    if !cwd.is_empty() {
+        b.push_str(",\"cwd\":")
+        push_json_str(mut b, cwd)
+    }
+    if cos_agent_command(agent_kind) is .Some(cmd) {
+        b.push_str(",\"command\":[")
+        push_json_str(mut b, cmd)
+        b.push_str("]")
+    }
+    b.push_str("}}}}")
+    b.to_str() catch { _ => "{}" }
+}
+
+priv fn parse_created_cos_block_id(payload_raw: str) -> Option<str> {
+    let bytes: Vec<u8> = std.bytes.of_str(payload_raw)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    if (cur.opt_field("block_ids") catch { _ => .None }) is .Some(arr_c) {
+        let arr: std.json.Cursor = arr_c
+        if (arr.next_elem() catch { _ => .None }) is .Some(first_c) {
+            let bid: str = first_c.as_str() catch { _ => "" }
+            if !bid.is_empty() {
+                return .Some(bid)
+            }
+        }
+    }
+    .None
+}
+
+/// Scans `block_meta` for an existing pane in `session_id` whose label matches `is_cos_block_label`.
+pub fn RexClient.find_auto_cos_block(rc: RexClient, session_id: str) -> Option<str> {
+    if session_id.is_empty() {
+        return .None
+    }
+    for i in 0u64..rc.block_meta.len() {
+        if rc.block_meta[i].session_id == session_id && is_cos_block_label(rc.block_meta[i].label) {
+            return .Some(rc.block_meta[i].block_id.clone())
+        }
+    }
+    .None
+}
+
+/// Updates the list of pinned CoS block IDs whose `/api/data` sockets must stay warm across tab/session switches.
+pub fn RexClient.set_pinned_cos_blocks(mut rc: RexClient, move blocks: Vec<str>) {
+    rc.pinned_cos_blocks = move blocks
+}
+
+/// Drains `(session_id, block_id)` pairs for newly spawned CoS panes returned by `session.new_window`.
+pub fn RexClient.take_spawned_cos_blocks(mut rc: RexClient) -> Vec<(str, str)> {
+    std.mem.replace(mut rc.pending_cos_binds, [])
+}
+
+/// Spawns a dedicated `"cos"` window/tab in `session_id` running the chosen agent launcher (or default shell),
+/// passing `VEIN_COS_WORKSPACE=<session_label>` in the block environment.
+pub fn RexClient.spawn_cos_pane(mut rc: RexClient, session_id: str, agent_kind: str, cwd: str)
+    needs { std.os.Libc, std.sys.Random }
+{
+    if !rc.connected {
+        return
+    }
+    let sid: str = if !session_id.is_empty() {
+        session_id.clone()
+    } else {
+        rc.active_session_id() ?? ""
+    }
+    if sid.is_empty() {
+        return
+    }
+    let slbl: str = session_label_for_id(rc, sid)
+    let payload: str = build_cos_window_payload(sid, slbl, agent_kind, cwd)
+    let _ = rc.send_req("session.new_window", payload, .SpawnCos { session_id: sid.clone() })
+    let kind_lbl: str = if agent_kind.is_empty() { "shell" } else { agent_kind }
+    rc.push_log(
+        rc.last_wall_secs,
+        0u8,
+        "cos",
+        sid,
+        "",
+        "vein",
+        "Spawning CoS window (${kind_lbl})",
+        cwd,
+    )
+}
+
+/// Switches to `sid`/`wid` (if different from active) and focuses `bid` so the block and its data socket become active.
+pub fn RexClient.focus_or_open_window_for_block(mut rc: RexClient, sid: str, wid: str, bid: str)
+    needs { std.os.Libc, std.sys.Random }
+{
+    if sid.is_empty() {
+        if !bid.is_empty() {
+            rc.focus_block(bid)
+        }
+        return
+    }
+    let same_session: bool = match rc.active_session_id() {
+        .Some(asid) => asid == sid,
+        .None => false,
+    }
+    if !same_session {
+        if !wid.is_empty() {
+            rc.select_session_window(sid, wid)
+        } else {
+            rc.select_session(sid)
+        }
+        if !bid.is_empty() {
+            rc.focus_block(bid)
+        }
+        return
+    }
+    if !wid.is_empty() {
+        rc.focus_window(wid)
+    }
+    if !bid.is_empty() {
+        rc.focus_block(bid)
+    }
+}
+
+priv fn is_pinned_cos_block(rc: RexClient, block_id: str) -> bool {
+    for i in 0u64..rc.pinned_cos_blocks.len() {
+        if rc.pinned_cos_blocks[i] == block_id {
+            return true
+        }
+    }
+    false
 }
 
 pub fn RexClient.create_shell_session(mut rc: RexClient, cwd: Option<str>)
@@ -2516,7 +2692,11 @@ priv fn enforce_warm_session_pane_budget(mut rc: RexClient, active_sid: str) nee
     let pi: u64 = 0u64
     while pi < rc.panes.len() {
         let psid: str = rc.panes[pi].session_id.clone()
-        if psid != active_sid && (warm_sid.is_empty() || psid != warm_sid) {
+        let pbid: str = rc.panes[pi].block_id.clone()
+        if psid != active_sid
+            && (warm_sid.is_empty() || psid != warm_sid)
+            && !is_pinned_cos_block(rc, pbid)
+        {
             retire_pane_at(mut rc, pi)
         } else {
             pi += 1u64
@@ -3394,6 +3574,16 @@ priv fn handle_control_msg(mut rc: RexClient, move msg: RexControlMsg, now_ns: u
                         rc.select_session(sid)
                     }
                     let _ = rc.send_req("session.list", "{}", .SessionList)
+                }
+                .SpawnCos { session_id } => {
+                    if parse_created_cos_block_id(payload_raw) is .Some(bid) {
+                        rc.pending_cos_binds.push((session_id.clone(), bid.clone()))
+                        if !is_pinned_cos_block(rc, bid) {
+                            rc.pinned_cos_blocks.push(bid)
+                        }
+                        rc.view_dirty = true
+                    }
+                    let _ = rc.send_req("session.view", build_session_id_payload(session_id), .SessionView { session_id })
                 }
                 .DataConnect { session_id: _, block_id } => {
                     let .Some(idx) = rc.find_pane_idx(block_id) else { return }

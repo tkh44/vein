@@ -18,6 +18,9 @@ pub const CTRL_TRACE_CAP: u64 = 64u64
 /// Maximum UTF-8 byte length accepted per `inject text <utf8>` command.
 pub const CTRL_MAX_INJECT_TEXT_BYTES: u64 = 1_024u64
 
+/// Maximum UTF-8 byte length accepted for a `cos <action> [arg]` argument.
+pub const CTRL_MAX_COS_ARG_BYTES: u64 = 256u64
+
 priv const CTRL_MAX_CONNS: u64 = 16u64
 priv const CTRL_MAX_LINE_BYTES: u64 = 16_384u64
 priv const CTRL_READ_CHUNK: u64 = 1_024u64
@@ -88,6 +91,7 @@ pub enum LiveCtrlCmd {
     LogsTail { conn_fd: i32, limit: u64 },
     LayoutSmartSplit { conn_fd: i32 },
     LayoutRebalance { conn_fd: i32 },
+    Cos { conn_fd: i32, action: str, arg: str },
 }
 
 // ---------------------------------------------------------------------------
@@ -798,6 +802,17 @@ priv fn ctrl_close_raw(fd: i32) needs { std.os.Libc } {
     }
 }
 
+/// Half-closes the write side of a Unix control socket client fd on POSIX; no-op on Windows
+/// so `x86_64-pc-windows-msvc` lowering never touches `@target(os: "linux", ...)` `Libc.shutdown`.
+priv fn ctrl_shutdown_write_raw(fd: i32) needs { std.os.Libc } {
+    if std.os.target() is .Windows || fd < 0i32 {
+        return
+    }
+    let owned: std.os.Fd = std.os.from_raw(fd)
+    let _ = try std.os.shutdown_write(owned)
+    let _ = std.os.into_raw(move owned)
+}
+
 priv fn ctrl_disabled_with_path(path: str) -> LiveCtrl {
     LiveCtrl {
         path: path.clone(),
@@ -1039,7 +1054,7 @@ pub fn LiveCtrl.reply(mut ctrl: LiveCtrl, conn_fd: i32, response: str) needs { s
     }
     let (sent, finished) = ctrl_try_write_nonblocking(conn_fd, payload.view_of(), 0u64)
     if finished || sent >= payload.len() {
-        let _ = try std.os.Libc.shutdown(conn_fd, std.os.SHUT_WR)
+        ctrl_shutdown_write_raw(conn_fd)
         ctrl_close_raw(conn_fd)
         return
     }
@@ -1048,7 +1063,7 @@ pub fn LiveCtrl.reply(mut ctrl: LiveCtrl, conn_fd: i32, response: str) needs { s
         ctrl.flush_writes(ctrl.last_poll_ns)
     }
     if ctrl.conns.len() >= CTRL_MAX_CONNS {
-        let _ = try std.os.Libc.shutdown(conn_fd, std.os.SHUT_WR)
+        ctrl_shutdown_write_raw(conn_fd)
         ctrl_close_raw(conn_fd)
         return
     }
@@ -1093,7 +1108,7 @@ pub fn LiveCtrl.flush_writes(mut ctrl: LiveCtrl, now_ns: u64) needs { std.os.Lib
         let (next_off, finished) = ctrl_try_write_nonblocking(fd, obuf.view_of(), off)
         let timed_out: bool = now_ns >= opened_ns && (now_ns - opened_ns) > CTRL_CONN_TIMEOUT_NS
         if finished || next_off >= obuf.len() || timed_out {
-            let _ = try std.os.Libc.shutdown(fd, std.os.SHUT_WR)
+            ctrl_shutdown_write_raw(fd)
             ctrl_close_raw(fd)
             continue
         }
@@ -1152,6 +1167,68 @@ priv fn ctrl_split_head_tail(s: str) -> (str, str) {
     }
 }
 
+priv fn ctrl_sanitize_cos_arg(raw: str) -> Result<str, str> {
+    let clean: str = std.text.trim(raw)
+    let bytes: Vec<u8> = std.bytes.of_str(clean)
+    if bytes.len() > CTRL_MAX_COS_ARG_BYTES {
+        return .Err("cos arg too long (max 256 bytes)")
+    }
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return .Err("cos arg contains control characters")
+        }
+    }
+    .Ok(clean)
+}
+
+/// Parses a `cos <open|close|toggle|float|collapse|snap|pin|unpin|status|global> [arg]`
+/// payload (with or without leading `"cos "`), validating subcommands and sanitizing `arg`.
+pub fn parse_live_cos_line(rest_raw: str) -> Result<(str, str), str> {
+    let (head_raw, tail_raw) = ctrl_split_head_tail(rest_raw)
+    let first: str = std.text.ascii_lower_str(head_raw)
+    let (action, arg_raw) = if first == "cos" {
+        let (a_raw, r_raw) = ctrl_split_head_tail(tail_raw)
+        (std.text.ascii_lower_str(a_raw), r_raw)
+    } else {
+        (first, tail_raw)
+    }
+
+    if action != "open" && action != "close" && action != "toggle"
+        && action != "float" && action != "collapse" && action != "snap"
+        && action != "pin" && action != "unpin" && action != "status" && action != "global"
+    {
+        return .Err("usage: cos <open|close|toggle|float|collapse|snap|pin|unpin|status|global> [arg]")
+    }
+
+    let arg: str = ctrl_sanitize_cos_arg(arg_raw)?
+
+    if action == "float" || action == "collapse" {
+        if arg.is_empty() {
+            return .Ok((action, "toggle"))
+        }
+        let lower: str = std.text.ascii_lower_str(arg)
+        if lower == "on" || lower == "off" || lower == "toggle" {
+            return .Ok((action, lower))
+        }
+        return .Err("usage: cos ${action} [on|off|toggle]")
+    }
+    if action == "snap" {
+        let lower: str = std.text.ascii_lower_str(arg)
+        if lower == "br" || lower == "bl" || lower == "tr" || lower == "tl" {
+            return .Ok((action, lower))
+        }
+        return .Err("usage: cos snap <br|bl|tr|tl>")
+    }
+    if action == "pin" {
+        if arg.is_empty() {
+            return .Err("usage: cos pin <block_id>")
+        }
+        return .Ok((action, arg))
+    }
+    .Ok((action, arg))
+}
+
 /// Parses optional leading `--block <id>` from `args`, returning `(block_id, remaining_args)`.
 priv fn ctrl_strip_opt_block_flag(args: str) -> Result<(str, str), str> {
     let (head, tail) = ctrl_split_head_tail(args)
@@ -1202,7 +1279,7 @@ priv fn ctrl_dispatch_line(mut ctrl: LiveCtrl, conn_fd: i32, raw_line: str, mut 
     if verb == "help" {
         ctrl.reply(
             conn_fd,
-            "commands: ping, state, inspect, view <terminals|mission|logs>, mission <topology|board>, coord <status|post [--block ID]|task [--block ID]>, log emit <level> <source> <msg>, logs [N], layout <smart-split|rebalance>, trace <on|off|dump|clear>, inject <key|text|click|down|move|up|scroll|resize> ..., reload, set <json>, theme <name>, screenshot <path.png>, restart",
+            "commands: ping, state, inspect, view <terminals|mission|logs|cos>, mission <topology|board>, cos <open|close|toggle|float|collapse|snap|pin|unpin|status|global> [arg], coord <status|post [--block ID]|task [--block ID]>, log emit <level> <source> <msg>, logs [N], layout <smart-split|rebalance>, trace <on|off|dump|clear>, inject <key|text|click|down|move|up|scroll|resize> ..., reload, set <json>, theme <name>, screenshot <path.png>, restart",
         )
         return
     }
@@ -1216,11 +1293,18 @@ priv fn ctrl_dispatch_line(mut ctrl: LiveCtrl, conn_fd: i32, raw_line: str, mut 
     }
     if verb == "view" {
         let mode: str = std.text.ascii_lower_str(arg_trimmed)
-        if mode == "terminals" || mode == "mission" || mode == "logs" {
+        if mode == "terminals" || mode == "mission" || mode == "logs" || mode == "cos" {
             out.push(.View { conn_fd, mode })
             return
         }
-        ctrl.reply(conn_fd, "err usage: view <terminals|mission|logs>")
+        ctrl.reply(conn_fd, "err usage: view <terminals|mission|logs|cos>")
+        return
+    }
+    if verb == "cos" {
+        match parse_live_cos_line(rest_raw) {
+            .Ok((action, arg)) => out.push(.Cos { conn_fd, action, arg }),
+            .Err(err) => ctrl.reply(conn_fd, "err ${err}"),
+        }
         return
     }
     if verb == "mission" {
@@ -1601,7 +1685,7 @@ pub fn LiveCtrl.poll(mut ctrl: LiveCtrl, now_ns: u64) -> Vec<LiveCtrlCmd> needs 
         let qob: Vec<u8> = std.mem.replace(mut ctrl.conns[j].out_buf, [])
         let qoo: u64 = ctrl.conns[j].out_off
         if keep.len() >= CTRL_MAX_CONNS {
-            let _ = try std.os.Libc.shutdown(qfd, std.os.SHUT_WR)
+            ctrl_shutdown_write_raw(qfd)
             ctrl_close_raw(qfd)
             continue
         }
@@ -2201,5 +2285,117 @@ test "LiveCtrl.poll accepts exact 16384-byte line and rejects 16385-byte line" {
         assert rn > 0i64
         let rstr: str = ctrl_bytes_to_raw_line(rbuf.view_of(), rn.to_u64())
         assert rstr.contains("err line_too_long")
+    }
+}
+
+test "parse_live_cos_line validates actions, normalizes modes, and sanitizes arg bounds/controls" {
+    let .Ok((a1, g1)) = parse_live_cos_line("open") else { assert false; return }
+    assert a1 == "open" && g1 == ""
+
+    let .Ok((a2, g2)) = parse_live_cos_line("cos float ON") else { assert false; return }
+    assert a2 == "float" && g2 == "on"
+
+    let .Ok((a3, g3)) = parse_live_cos_line("float") else { assert false; return }
+    assert a3 == "float" && g3 == "toggle"
+
+    let .Ok((a4, g4)) = parse_live_cos_line("collapse off") else { assert false; return }
+    assert a4 == "collapse" && g4 == "off"
+
+    let .Ok((a5, g5)) = parse_live_cos_line("snap TL") else { assert false; return }
+    assert a5 == "snap" && g5 == "tl"
+
+    let .Ok((a6, g6)) = parse_live_cos_line("pin block:42") else { assert false; return }
+    assert a6 == "pin" && g6 == "block:42"
+
+    let .Ok((a7, g7)) = parse_live_cos_line("global") else { assert false; return }
+    assert a7 == "global" && g7 == ""
+
+    let .Ok((a8, g8)) = parse_live_cos_line("status") else { assert false; return }
+    assert a8 == "status" && g8 == ""
+
+    // Reject unknown actions, invalid snap/float/pin usage, control chars, and >256B args.
+    assert parse_live_cos_line("") is .Err(_)
+    assert parse_live_cos_line("bogus") is .Err(_)
+    assert parse_live_cos_line("float sideways") is .Err(_)
+    assert parse_live_cos_line("snap center") is .Err(_)
+    assert parse_live_cos_line("pin   ") is .Err(_)
+    assert parse_live_cos_line("pin block:1\x07bad") is .Err(_)
+
+    let long_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(280u64)
+    long_b.push_str("pin ")
+    for _ in 0u64..257u64 {
+        long_b.push_byte('a')
+    }
+    let long_line: str = long_b.to_str() catch { _ => "" }
+    assert parse_live_cos_line(long_line) is .Err(_)
+}
+
+test "LiveCtrl dispatches cos and view cos commands over Unix socket" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let dir: str = "/tmp/vein-ctrl-cos-test-${std.os.current_pid()}"
+        let sock: str = "${dir}/control.sock"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        let ctrl: LiveCtrl = LiveCtrl.open_path(sock)
+        assert ctrl.is_active()
+        defer {
+            ctrl.close()
+            let _ = try std.sys.Fs.remove_tree(dir)
+        }
+
+        let lines: Vec<str> = [
+            "view cos\n",
+            "cos snap br\n",
+            "cos pin block:7\n",
+            "cos float on\n",
+            "cos bogus\n",
+        ]
+        let fds: Vec<i32> = []
+        for i in 0u64..lines.len() {
+            let c_res: Result<std.os.Fd, std.os.Errno> = try std.os.unix_connect(sock)
+            let .Ok(c_fd) = move c_res else { assert false; return }
+            let raw: i32 = std.os.into_raw(move c_fd)
+            let _ = try std.os.Libc.write(raw, std.bytes.of_str(lines[i]).view_of())
+            fds.push(raw)
+        }
+
+        let cmds: Vec<LiveCtrlCmd> = ctrl.poll(1_000_000_000u64)
+        assert cmds.len() == 4u64
+        match cmds[0u64] {
+            .View { conn_fd, mode } => {
+                assert mode == "cos"
+                ctrl.reply(conn_fd, "ok")
+            }
+            _ => { assert false }
+        }
+        match cmds[1u64] {
+            .Cos { conn_fd, action, arg } => {
+                assert action == "snap" && arg == "br"
+                ctrl.reply(conn_fd, "ok")
+            }
+            _ => { assert false }
+        }
+        match cmds[2u64] {
+            .Cos { conn_fd, action, arg } => {
+                assert action == "pin" && arg == "block:7"
+                ctrl.reply(conn_fd, "ok")
+            }
+            _ => { assert false }
+        }
+        match cmds[3u64] {
+            .Cos { conn_fd, action, arg } => {
+                assert action == "float" && arg == "on"
+                ctrl.reply(conn_fd, "ok")
+            }
+            _ => { assert false }
+        }
+
+        let rbuf: Vec<u8> = Vec.filled<u8>(128u64, 0u8)
+        let rn: i64 = try { std.os.Libc.read(fds[4u64], mut rbuf.items.slice_mut(0u64, 128u64))? } catch { _ => -1i64 }
+        assert rn > 3i64 && rbuf[0u64] == 'e' && rbuf[1u64] == 'r' && rbuf[2u64] == 'r'
+
+        for i in 0u64..fds.len() {
+            ctrl_close_raw(fds[i])
+        }
     }
 }
