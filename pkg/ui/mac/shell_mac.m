@@ -4188,6 +4188,11 @@ uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t l
     }
 }
 
+uint64_t blood_ui_drop_take(uint64_t host, uint8_t *out, uint64_t cap) {
+    (void)host; (void)out; (void)cap;
+    return 0uLL;
+}
+
 float blood_ui_measure_text(
     uint64_t host,
     const uint8_t *text, uint64_t text_len,

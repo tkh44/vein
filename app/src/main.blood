@@ -7367,8 +7367,109 @@ priv fn run_app(args: CliArgs) -> u8
                 break
             }
         }
+        if rt.running {
+            drain_pending_drop(mut model, mut rt, mut sh, ev_now)
+        }
     }
     rt.exit_code
+}
+
+/// Parses a Wayland host drop payload formatted as `"<x_pt> <y_pt>\n<text>"`.
+pub fn parse_drop_payload(raw: str) -> Option<(f32, f32, str)> {
+    let bytes: Vec<u8> = std.bytes.of_str(raw)
+    let nl: Option<u64> = .None
+    for i in 0u64..bytes.len() {
+        if bytes[i] == '\n' {
+            nl = .Some(i)
+            break
+        }
+    }
+    let .Some(nl_idx) = nl else { return .None }
+    if nl_idx == 0u64 || nl_idx + 1u64 >= bytes.len() {
+        return .None
+    }
+    let hdr_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(nl_idx)
+    hdr_b.push_bytes(bytes.view_of()[0u64..nl_idx])
+    let hdr: str = hdr_b.to_str() catch { _ => return .None }
+    let sp: Option<u64> = .None
+    let hb: Vec<u8> = std.bytes.of_str(hdr)
+    for i in 0u64..hb.len() {
+        if hb[i] == ' ' {
+            sp = .Some(i)
+            break
+        }
+    }
+    let .Some(sp_idx) = sp else { return .None }
+    let x_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sp_idx)
+    x_b.push_bytes(hb.view_of()[0u64..sp_idx])
+    let y_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hb.len() - sp_idx - 1u64)
+    y_b.push_bytes(hb.view_of()[sp_idx + 1u64..hb.len()])
+    let xs: str = x_b.to_str() catch { _ => return .None }
+    let ys: str = y_b.to_str() catch { _ => return .None }
+    let dx64: f64 = std.num.parse_f64(xs) catch { _ => return .None }
+    let dy64: f64 = std.num.parse_f64(ys) catch { _ => return .None }
+    let dx: f32 = dx64.to_f32()
+    let dy: f32 = dy64.to_f32()
+    let body_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len() - nl_idx - 1u64)
+    body_b.push_bytes(bytes.view_of()[nl_idx + 1u64..bytes.len()])
+    let body: str = body_b.to_str() catch { _ => return .None }
+    if body.is_empty() {
+        return .None
+    }
+    .Some((dx, dy, body))
+}
+
+priv fn drain_pending_drop(
+    mut m: VeinModel,
+    mut rt: RuntimeState,
+    mut sh: ui.Window,
+    now_ns: u64,
+) needs { ui.WindowHost, ui.desktop.Host, std.os.Libc, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let .Some(raw) = sh.drop_take() else { return }
+    let .Some((dx, dy, text)) = parse_drop_payload(raw) else { return }
+    if m.ctx_menu_open || m.palette_open || m.switcher_open || !(m.prompt_kind is .None) || (m.rex.active_prompt is .Some(_)) {
+        return
+    }
+    // 1. Floating or full-canvas CoS terminal rect wins when drop lands inside it.
+    if vein_cos_term_rect(m) is .Some(cr) && cr.contains(dx, dy) {
+        if vein_cos_active_block(m) is .Some(cbid) {
+            m.cos_pane_focused = true
+            paste_text_into_pane(mut m, cbid, text, mut rt, mut sh, now_ns)
+            m.rex.view_dirty = true
+            return
+        }
+    }
+    // 2. Otherwise target the Workers pane card directly under `(dx, dy)` (no fake click!).
+    if m.workspace_mode is .Terminals {
+        let cards = vein_pane_card_rects(m)
+        for ci in 0u64..cards.len() {
+            let c = cards[ci]
+            if dx >= c.x && dx <= c.x + c.w && dy >= c.y && dy <= c.y + c.h {
+                m.cos_pane_focused = false
+                m.rex.focus_block(c.block_id)
+                paste_text_into_pane(mut m, c.block_id, text, mut rt, mut sh, now_ns)
+                m.rex.view_dirty = true
+                return
+            }
+        }
+    }
+    // 3. Fallback: active input terminal pane.
+    if active_input_term_block(m) is .Some(bid) {
+        paste_text_into_pane(mut m, bid, text, mut rt, mut sh, now_ns)
+        m.rex.view_dirty = true
+    }
+}
+
+test "parse_drop_payload extracts coordinates and preserves spaces/quotes" {
+    let .Some((x1, y1, p1)) = parse_drop_payload("412 288\n'/home/tkh/My File.png' ") else {
+        assert false
+        return
+    }
+    assert x1 == 412.0 && y1 == 288.0
+    assert p1 == "'/home/tkh/My File.png' "
+    assert parse_drop_payload("badheader") is .None
+    assert parse_drop_payload("10 20\n") is .None
+    assert parse_drop_payload("x y\n/tmp/a") is .None
 }
 
 priv fn is_cli_subcommand(tok: str) -> bool {

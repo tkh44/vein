@@ -713,6 +713,25 @@ pub fn Window.clipboard_write(sh: ui.Window, text: str) -> bool needs { ui.Windo
     ui.engine.host_clipboard_write(sh.core.host_handle(), text)
 }
 
+/// Takes any pending file drag-and-drop payload formatted as `"<x_pt> <y_pt>\n<text>"`
+/// (Wayland `text/uri-list` paths shell-quoted cleanly). Returns `.None` when nothing is queued.
+pub fn Window.drop_take(sh: ui.Window) -> Option<str> needs { ui.WindowHost } {
+    let host: u64 = sh.core.host_handle()
+    if host == 0u64 { return .None }
+    let empty: Vec<u8> = []
+    let need: u64 = ui.WindowHost.drop_take(host, mut empty)
+    if need == 0u64 || need > 65_536u64 { return .None }
+    let buf: Vec<u8> = Vec.filled<u8>(need, 0u8)
+    let got: u64 = ui.WindowHost.drop_take(host, mut buf)
+    if got == 0u64 || got > need { return .None }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(got)
+    out.push_bytes(buf.view_of()[0u64..got])
+    match try out.to_str() {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
 namespace ui.engine
 
 @derive(Copy, Eq)

@@ -77,6 +77,7 @@ uint64_t blood_linux_layer_active(uint64_t handle) {
 #endif
 
 #define WL_CLIP_MAX                   (4u * 1024u * 1024u)
+#define WL_DROP_MAX                   (64u * 1024u)
 #define WL_KEYMAP_MAX                 (4u * 1024u * 1024u)
 #define WL_CLIP_TIMEOUT_NS            300000000uLL
 #define WL_CLIP_HARD_TIMEOUT_NS       500000000uLL
@@ -91,6 +92,8 @@ typedef struct WlClipOffer {
     struct wl_data_offer *offer;
     char                  mime[WL_CLIP_MIME_CAP];
     int                   rank;
+    char                  dnd_mime[WL_CLIP_MIME_CAP];
+    int                   dnd_rank;
     uint64_t              self_token;
 } WlClipOffer;
 
@@ -108,6 +111,14 @@ typedef struct WlClipState {
     char                           sel_mime[WL_CLIP_MIME_CAP];
     int                            sel_rank;
     struct wl_data_offer          *dnd_offer;
+    char                           dnd_mime[WL_CLIP_MIME_CAP];
+    int                            dnd_rank;
+    uint32_t                       dnd_serial;
+    float                          dnd_x;
+    float                          dnd_y;
+    uint8_t                       *drop_buf;
+    size_t                         drop_len;
+    size_t                         drop_cap;
     WlClipOffer                    pending_offers[WL_CLIP_PENDING_CAP];
     uint32_t                       last_serial;
     bool                           has_serial;
@@ -130,6 +141,7 @@ static uint64_t        g_wl_clip_nonce = 0uLL;
 
 UI_LINUX_INTERNAL uint64_t wayland_clipboard_read(LinuxShell *s, uint8_t *out, uint64_t cap);
 UI_LINUX_INTERNAL uint64_t wayland_clipboard_write(LinuxShell *s, const uint8_t *text, size_t len);
+UI_LINUX_INTERNAL uint64_t wayland_drop_take(LinuxShell *s, uint8_t *out, uint64_t cap);
 
 // Caller holds g_wl_clip_mu.
 static WlClipState *wl_clip_find_locked(const LinuxShell *s) {
@@ -185,6 +197,8 @@ static void wl_clip_destroy_slot(WlClipState *cs) {
     free(cs->buf);
     ui_linux_scrub(cs->pend, cs->pend_cap);
     free(cs->pend);
+    ui_linux_scrub(cs->drop_buf, cs->drop_cap);
+    free(cs->drop_buf);
     memset(cs, 0, sizeof(*cs));
 }
 
@@ -377,6 +391,23 @@ static bool wl_clip_copy_peer(
     return hit;
 }
 
+static int wl_clip_dnd_mime_rank(const char *mime) {
+    if (!mime) return 0;
+    if (strcmp(mime, "text/uri-list") == 0) return 10;
+    if (strcmp(mime, "text/plain;charset=utf-8") == 0) return 2;
+    if (strcmp(mime, "text/plain") == 0) return 1;
+    return 0;
+}
+
+static void wl_clip_record_dnd_mime(char *dst, size_t dst_cap, int *rank_io, const char *mime) {
+    int rk = wl_clip_dnd_mime_rank(mime);
+    if (rk <= *rank_io) return;
+    size_t ml = strlen(mime);
+    if (ml == 0u || ml >= dst_cap) return;
+    memcpy(dst, mime, ml + 1u);
+    *rank_io = rk;
+}
+
 static void wl_clip_record_mime(char *dst, size_t dst_cap, int *rank_io, const char *mime) {
     int rk = wl_clip_mime_rank(mime);
     if (rk <= *rank_io) return;
@@ -395,9 +426,14 @@ static void wl_clip_offer_ev(void *d, struct wl_data_offer *offer, const char *m
     for (uint32_t i = 0u; i < WL_CLIP_PENDING_CAP; i++) {
         if (cs->pending_offers[i].offer == offer) {
             if (tok != 0uLL) cs->pending_offers[i].self_token = tok;
-            else wl_clip_record_mime(
-                cs->pending_offers[i].mime, WL_CLIP_MIME_CAP, &cs->pending_offers[i].rank, mime
-            );
+            else {
+                wl_clip_record_mime(
+                    cs->pending_offers[i].mime, WL_CLIP_MIME_CAP, &cs->pending_offers[i].rank, mime
+                );
+                wl_clip_record_dnd_mime(
+                    cs->pending_offers[i].dnd_mime, WL_CLIP_MIME_CAP, &cs->pending_offers[i].dnd_rank, mime
+                );
+            }
             pthread_mutex_unlock(&g_wl_clip_mu);
             return;
         }
@@ -405,6 +441,9 @@ static void wl_clip_offer_ev(void *d, struct wl_data_offer *offer, const char *m
     if (cs->sel_offer == offer) {
         if (tok != 0uLL) cs->sel_token = tok;
         else wl_clip_record_mime(cs->sel_mime, WL_CLIP_MIME_CAP, &cs->sel_rank, mime);
+    }
+    if (cs->dnd_offer == offer && tok == 0uLL) {
+        wl_clip_record_dnd_mime(cs->dnd_mime, WL_CLIP_MIME_CAP, &cs->dnd_rank, mime);
     }
     pthread_mutex_unlock(&g_wl_clip_mu);
 }
@@ -418,12 +457,20 @@ static const struct wl_data_offer_listener wl_clip_offer_l = {
 
 // Caller holds g_wl_clip_mu.
 static bool wl_clip_take_pending(
-    WlClipState *cs, struct wl_data_offer *id, char *mime_out, int *rank_out, uint64_t *token_out
+    WlClipState *cs,
+    struct wl_data_offer *id,
+    char *mime_out,
+    int *rank_out,
+    char *dnd_mime_out,
+    int *dnd_rank_out,
+    uint64_t *token_out
 ) {
     for (uint32_t i = 0u; i < WL_CLIP_PENDING_CAP; i++) {
         if (cs->pending_offers[i].offer == id) {
             if (mime_out) memcpy(mime_out, cs->pending_offers[i].mime, WL_CLIP_MIME_CAP);
             if (rank_out) *rank_out = cs->pending_offers[i].rank;
+            if (dnd_mime_out) memcpy(dnd_mime_out, cs->pending_offers[i].dnd_mime, WL_CLIP_MIME_CAP);
+            if (dnd_rank_out) *dnd_rank_out = cs->pending_offers[i].dnd_rank;
             if (token_out) *token_out = cs->pending_offers[i].self_token;
             memset(&cs->pending_offers[i], 0, sizeof(cs->pending_offers[i]));
             return true;
@@ -431,6 +478,191 @@ static bool wl_clip_take_pending(
     }
     return false;
 }
+
+static int wl_dnd_hex_val(uint8_t c) {
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'f') return 10 + (int)(c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (int)(c - 'A');
+    return -1;
+}
+
+static bool wl_dnd_needs_shell_quote(const uint8_t *s, size_t len) {
+    if (len == 0u) return true;
+    for (size_t i = 0u; i < len; i++) {
+        uint8_t c = s[i];
+        if (c == ' ' || c == '\t' || c == '\'' || c == '"' || c == '\\' || c == '$' || c == '`'
+            || c == ';' || c == '&' || c == '|' || c == '(' || c == ')' || c == '<' || c == '>'
+            || c == '*' || c == '?' || c == '[' || c == ']' || c == '!' || c == '#' || c == '~'
+            || c == '{' || c == '}') {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool wl_dnd_append_byte(uint8_t **buf, size_t *len, size_t *cap, uint8_t b) {
+    if (*len >= WL_DROP_MAX) return false;
+    if (*len + 1u > *cap) {
+        size_t ncap = *cap > 0u ? (*cap * 2u) : 512u;
+        if (ncap > WL_DROP_MAX) ncap = WL_DROP_MAX;
+        if (ncap <= *len) return false;
+        uint8_t *nb = realloc(*buf, ncap);
+        if (!nb) return false;
+        *buf = nb;
+        *cap = ncap;
+    }
+    (*buf)[(*len)++] = b;
+    return true;
+}
+
+static bool wl_dnd_append_bytes(uint8_t **buf, size_t *len, size_t *cap, const uint8_t *src, size_t n) {
+    for (size_t i = 0u; i < n; i++) {
+        if (!wl_dnd_append_byte(buf, len, cap, src[i])) return false;
+    }
+    return true;
+}
+
+static bool wl_dnd_append_shell_quoted(uint8_t **buf, size_t *len, size_t *cap, const uint8_t *s, size_t n) {
+    if (!wl_dnd_needs_shell_quote(s, n)) {
+        return wl_dnd_append_bytes(buf, len, cap, s, n);
+    }
+    if (!wl_dnd_append_byte(buf, len, cap, '\'')) return false;
+    for (size_t i = 0u; i < n; i++) {
+        if (s[i] == '\'') {
+            static const uint8_t esc[4] = { '\'', '\\', '\'', '\'' };
+            if (!wl_dnd_append_bytes(buf, len, cap, esc, 4u)) return false;
+        } else {
+            if (!wl_dnd_append_byte(buf, len, cap, s[i])) return false;
+        }
+    }
+    return wl_dnd_append_byte(buf, len, cap, '\'');
+}
+
+// Formats a Wayland `text/uri-list` payload into space-separated shell-quoted local file paths.
+static uint8_t *wl_dnd_format_uri_list(
+    const uint8_t *raw, size_t raw_len, float dx, float dy, size_t *out_len, size_t *out_cap
+) {
+    if (out_len) *out_len = 0u;
+    if (out_cap) *out_cap = 0u;
+    uint8_t *out = NULL;
+    size_t olen = 0u, ocap = 0u;
+    char hdr[64];
+    int hn = snprintf(hdr, sizeof(hdr), "%d %d\n", (int)(dx + 0.5f), (int)(dy + 0.5f));
+    if (hn <= 0 || (size_t)hn >= sizeof(hdr)) return NULL;
+    if (!wl_dnd_append_bytes(&out, &olen, &ocap, (const uint8_t *)hdr, (size_t)hn)) {
+        free(out); return NULL;
+    }
+    size_t paths = 0u;
+    size_t i = 0u;
+    while (i < raw_len) {
+        size_t ls = i;
+        while (i < raw_len && raw[i] != '\n' && raw[i] != '\r') i++;
+        size_t le = i;
+        while (i < raw_len && (raw[i] == '\n' || raw[i] == '\r')) i++;
+        if (le <= ls || raw[ls] == '#') continue;
+        // Require `file://` URI scheme (case-sensitive per RFC 8089; handle empty or localhost host).
+        if (le - ls < 8u || memcmp(raw + ls, "file://", 7u) != 0) continue;
+        size_t hs = ls + 7u;
+        size_t p_off = hs;
+        while (p_off < le && raw[p_off] != '/') p_off++;
+        if (p_off >= le) continue;
+        size_t hlen = p_off - hs;
+        if (hlen != 0u && !(hlen == 9u && strncasecmp((const char *)(raw + hs), "localhost", 9u) == 0)) {
+            continue;
+        }
+        uint8_t dec[8192];
+        size_t dlen = 0u;
+        bool bad = false;
+        for (size_t k = p_off; k < le; k++) {
+            uint8_t ch = raw[k];
+            if (ch == '%' && k + 2u < le) {
+                int hi = wl_dnd_hex_val(raw[k + 1u]);
+                int lo = wl_dnd_hex_val(raw[k + 2u]);
+                if (hi >= 0 && lo >= 0) {
+                    ch = (uint8_t)((hi << 4) | lo);
+                    k += 2u;
+                }
+            }
+            if (ch < 0x20u || ch == 0x7Fu || dlen >= sizeof(dec)) { bad = true; break; }
+            dec[dlen++] = ch;
+        }
+        if (bad || dlen == 0u) continue;
+        if (ui_utf8_clamp(dec, dlen, dlen) != dlen) continue;
+        if (paths > 0u && !wl_dnd_append_byte(&out, &olen, &ocap, ' ')) break;
+        if (!wl_dnd_append_shell_quoted(&out, &olen, &ocap, dec, dlen)) break;
+        paths++;
+    }
+    if (paths == 0u) {
+        free(out);
+        return NULL;
+    }
+    (void)wl_dnd_append_byte(&out, &olen, &ocap, ' ');
+    *out_len = olen;
+    if (out_cap) *out_cap = ocap;
+    return out;
+}
+
+static uint8_t *wl_dnd_format_plain(
+    const uint8_t *raw, size_t raw_len, float dx, float dy, size_t *out_len, size_t *out_cap
+) {
+    if (out_len) *out_len = 0u;
+    if (out_cap) *out_cap = 0u;
+    if (raw_len == 0u) return NULL;
+    size_t valid_len = ui_utf8_clamp(raw, raw_len, WL_DROP_MAX - 64u);
+    if (valid_len == 0u) return NULL;
+    uint8_t *out = NULL;
+    size_t olen = 0u, ocap = 0u;
+    char hdr[64];
+    int hn = snprintf(hdr, sizeof(hdr), "%d %d\n", (int)(dx + 0.5f), (int)(dy + 0.5f));
+    if (hn <= 0 || (size_t)hn >= sizeof(hdr)) return NULL;
+    if (!wl_dnd_append_bytes(&out, &olen, &ocap, (const uint8_t *)hdr, (size_t)hn)) {
+        free(out); return NULL;
+    }
+    size_t body = 0u;
+    for (size_t i = 0u; i < valid_len; i++) {
+        uint8_t b = raw[i];
+        if (b == '\r' || b == '\n' || b == '\t') {
+            if (!wl_dnd_append_byte(&out, &olen, &ocap, ' ')) break;
+            body++;
+        } else if (b >= 0x20u && b != 0x7Fu) {
+            if (!wl_dnd_append_byte(&out, &olen, &ocap, b)) break;
+            body++;
+        }
+    }
+    if (body == 0u) {
+        free(out);
+        return NULL;
+    }
+    *out_len = olen;
+    if (out_cap) *out_cap = ocap;
+    return out;
+}
+
+UI_LINUX_INTERNAL uint64_t wayland_drop_take(LinuxShell *s, uint8_t *out, uint64_t cap) {
+    if (!s) return 0uLL;
+    pthread_mutex_lock(&g_wl_clip_mu);
+    WlClipState *cs = wl_clip_find_locked(s);
+    if (!cs || !cs->drop_buf || cs->drop_len == 0u) {
+        pthread_mutex_unlock(&g_wl_clip_mu);
+        return 0uLL;
+    }
+    size_t n = cs->drop_len;
+    if (!out || cap == 0uLL || cap < (uint64_t)n) {
+        pthread_mutex_unlock(&g_wl_clip_mu);
+        return (uint64_t)n;
+    }
+    memcpy(out, cs->drop_buf, n);
+    ui_linux_scrub(cs->drop_buf, cs->drop_cap);
+    free(cs->drop_buf);
+    cs->drop_buf = NULL;
+    cs->drop_len = 0u;
+    cs->drop_cap = 0u;
+    pthread_mutex_unlock(&g_wl_clip_mu);
+    return (uint64_t)n;
+}
+
+static uint8_t *wl_clip_read_fd(int fd, size_t *out_len, size_t *out_cap);
+static bool wl_clip_flush_receive(LinuxShell *s, int read_fd);
 
 static void wl_clip_dd_offer(void *d, struct wl_data_device *dev, struct wl_data_offer *id) {
     (void)dev;
@@ -457,19 +689,46 @@ static void wl_clip_dd_offer(void *d, struct wl_data_device *dev, struct wl_data
 }
 
 static void wl_clip_dd_enter(void *d, struct wl_data_device *dev, uint32_t ser, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *id) {
-    (void)dev; (void)sf; (void)x; (void)y;
+    (void)dev; (void)sf;
     WlClipState *cs = (WlClipState *)d;
     if (!cs) { if (id) wl_data_offer_destroy(id); return; }
     struct wl_data_offer *old_dnd = NULL;
+    char accept_mime[WL_CLIP_MIME_CAP];
+    accept_mime[0] = '\0';
+    float dx = 0.0f, dy = 0.0f;
     pthread_mutex_lock(&g_wl_clip_mu);
     if (cs->dnd_offer && cs->dnd_offer != id && cs->dnd_offer != cs->sel_offer) {
         old_dnd = cs->dnd_offer;
     }
     cs->dnd_offer = id;
-    if (id) (void)wl_clip_take_pending(cs, id, NULL, NULL, NULL);
+    cs->dnd_mime[0] = '\0';
+    cs->dnd_rank = 0;
+    cs->dnd_serial = ser;
+    if (cs->owner) {
+        float sc = ui_scale_of(cs->owner);
+        if (sc <= 0.0f) sc = 1.0f;
+        dx = (float)(wl_fixed_to_double(x) / (double)sc);
+        dy = (float)(wl_fixed_to_double(y) / (double)sc);
+    }
+    cs->dnd_x = dx;
+    cs->dnd_y = dy;
+    if (id) {
+        (void)wl_clip_take_pending(cs, id, NULL, NULL, cs->dnd_mime, &cs->dnd_rank, NULL);
+        memcpy(accept_mime, cs->dnd_mime, sizeof(accept_mime));
+        accept_mime[WL_CLIP_MIME_CAP - 1u] = '\0';
+    }
     pthread_mutex_unlock(&g_wl_clip_mu);
     if (old_dnd) wl_data_offer_destroy(old_dnd);
-    if (id) wl_data_offer_accept(id, ser, NULL);
+    if (id) {
+        wl_data_offer_accept(id, ser, accept_mime[0] ? accept_mime : NULL);
+        if (accept_mime[0] && wl_data_offer_get_version(id) >= 3u) {
+            wl_data_offer_set_actions(
+                id,
+                WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY,
+                WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY
+            );
+        }
+    }
 }
 
 static void wl_clip_dd_leave(void *d, struct wl_data_device *dev) {
@@ -482,13 +741,123 @@ static void wl_clip_dd_leave(void *d, struct wl_data_device *dev) {
         if (cs->dnd_offer != cs->sel_offer) old_dnd = cs->dnd_offer;
         cs->dnd_offer = NULL;
     }
+    cs->dnd_mime[0] = '\0';
+    cs->dnd_rank = 0;
     pthread_mutex_unlock(&g_wl_clip_mu);
     if (old_dnd) wl_data_offer_destroy(old_dnd);
 }
+
 static void wl_clip_dd_motion(void *d, struct wl_data_device *dev, uint32_t tm, wl_fixed_t x, wl_fixed_t y) {
-    (void)d; (void)dev; (void)tm; (void)x; (void)y;
+    (void)dev; (void)tm;
+    WlClipState *cs = (WlClipState *)d;
+    if (!cs) return;
+    struct wl_data_offer *offer = NULL;
+    uint32_t ser = 0u;
+    char accept_mime[WL_CLIP_MIME_CAP];
+    accept_mime[0] = '\0';
+    pthread_mutex_lock(&g_wl_clip_mu);
+    offer = cs->dnd_offer;
+    ser = cs->dnd_serial;
+    if (cs->owner) {
+        float sc = ui_scale_of(cs->owner);
+        if (sc <= 0.0f) sc = 1.0f;
+        cs->dnd_x = (float)(wl_fixed_to_double(x) / (double)sc);
+        cs->dnd_y = (float)(wl_fixed_to_double(y) / (double)sc);
+    }
+    memcpy(accept_mime, cs->dnd_mime, sizeof(accept_mime));
+    accept_mime[WL_CLIP_MIME_CAP - 1u] = '\0';
+    pthread_mutex_unlock(&g_wl_clip_mu);
+    if (offer) {
+        wl_data_offer_accept(offer, ser, accept_mime[0] ? accept_mime : NULL);
+        if (accept_mime[0] && wl_data_offer_get_version(offer) >= 3u) {
+            wl_data_offer_set_actions(
+                offer,
+                WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY,
+                WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY
+            );
+        }
+    }
 }
-static void wl_clip_dd_drop(void *d, struct wl_data_device *dev) { (void)d; (void)dev; }
+
+static void wl_clip_dd_drop(void *d, struct wl_data_device *dev) {
+    (void)dev;
+    WlClipState *cs = (WlClipState *)d;
+    if (!cs) return;
+    LinuxShell *s = NULL;
+    struct wl_data_offer *offer = NULL;
+    char mime[WL_CLIP_MIME_CAP];
+    mime[0] = '\0';
+    float dx = 0.0f, dy = 0.0f;
+    bool is_sel = false;
+    pthread_mutex_lock(&g_wl_clip_mu);
+    s = cs->owner;
+    offer = cs->dnd_offer;
+    cs->dnd_offer = NULL;
+    memcpy(mime, cs->dnd_mime, sizeof(mime));
+    mime[WL_CLIP_MIME_CAP - 1u] = '\0';
+    cs->dnd_mime[0] = '\0';
+    cs->dnd_rank = 0;
+    dx = cs->dnd_x;
+    dy = cs->dnd_y;
+    is_sel = (offer && offer == cs->sel_offer);
+    pthread_mutex_unlock(&g_wl_clip_mu);
+    if (!offer) return;
+    if (!s || !s->wl_dpy || mime[0] == '\0') {
+        if (!is_sel) wl_data_offer_destroy(offer);
+        return;
+    }
+    int fds[2];
+    if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) {
+        if (!is_sel) wl_data_offer_destroy(offer);
+        return;
+    }
+    wl_data_offer_receive(offer, mime, fds[1]);
+    close(fds[1]);
+    uint8_t *formatted = NULL;
+    size_t flen = 0u, fcap = 0u;
+    if (wl_clip_flush_receive(s, fds[0])) {
+        size_t rlen = 0u, rcap = 0u;
+        uint8_t *raw = wl_clip_read_fd(fds[0], &rlen, &rcap);
+        close(fds[0]);
+        if (raw && rlen > 0u) {
+            if (strcmp(mime, "text/uri-list") == 0) {
+                formatted = wl_dnd_format_uri_list(raw, rlen, dx, dy, &flen, &fcap);
+            } else {
+                formatted = wl_dnd_format_plain(raw, rlen, dx, dy, &flen, &fcap);
+            }
+        }
+        ui_linux_scrub(raw, rcap);
+        free(raw);
+    }
+    if (wl_data_offer_get_version(offer) >= 3u) {
+        wl_data_offer_finish(offer);
+    }
+    if (!is_sel) {
+        wl_data_offer_destroy(offer);
+    }
+    if (formatted && flen > 0u) {
+        pthread_mutex_lock(&g_wl_clip_mu);
+        if (cs->owner == s) {
+            ui_linux_scrub(cs->drop_buf, cs->drop_cap);
+            free(cs->drop_buf);
+            cs->drop_buf = formatted;
+            cs->drop_len = flen;
+            cs->drop_cap = fcap;
+            formatted = NULL;
+        }
+        pthread_mutex_unlock(&g_wl_clip_mu);
+        // Emit an EV_MOVE at the drop coordinates to wake the Blood loop immediately.
+        ui_linux_push(s, (HostEvent){
+            .kind = EV_MOVE,
+            .mods = 0u,
+            .a = clamp_fp16((double)dx),
+            .b = clamp_fp16((double)dy),
+            .t_ns = mono_ns(),
+        });
+    }
+    ui_linux_scrub(formatted, fcap);
+    free(formatted);
+}
 
 static void wl_clip_dd_selection(void *d, struct wl_data_device *dev, struct wl_data_offer *id) {
     (void)dev;
@@ -505,7 +874,7 @@ static void wl_clip_dd_selection(void *d, struct wl_data_device *dev, struct wl_
     cs->sel_token = 0uLL;
     if (id) {
         cs->sel_offer = id;
-        (void)wl_clip_take_pending(cs, id, cs->sel_mime, &cs->sel_rank, &cs->sel_token);
+        (void)wl_clip_take_pending(cs, id, cs->sel_mime, &cs->sel_rank, NULL, NULL, &cs->sel_token);
     }
     wl_clip_clear_pend(cs);
     if (!cs->owns_sel) {
